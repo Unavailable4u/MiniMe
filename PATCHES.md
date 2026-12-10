@@ -1,0 +1,298 @@
+# PATCHES.md
+
+Log for the provider consolidation (`provider_consolidation_guide.md`, version 2026-11-18).
+Branch `provider-consolidation`; rollback tag `pre-provider-consolidation` (set in PV-00, **before** this file is committed).
+
+Rules that every patch obeys, in one line each: one patch is one commit, tests first; the suite must not be worse than the
+baseline below; no key value ever enters git, logs, tests or chat; every deletion is listed under "Deletions" with the two
+proofs (zero callers by grep, full suite green).
+
+## Patch log
+
+Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test cells when the patch is committed.
+
+| Patch | Title | Date | Commit | Tests passed/failed |
+| --- | --- | --- | --- | --- |
+| PV-00 | Baseline, tag, leak scan, counts | 2026-12-10 | _(this commit)_ | see Baseline |
+| PV-01 | Model catalog, key pools and legacy alias function | | | |
+| PV-02 | Anthropic native step in `llm_client.py`, and the six pins | | | |
+| PV-03 | Anthropic adapter for the code agent | | | |
+| PV-04 | Local embeddings behind `utils/embedding.py` | | | |
+| PV-05 | Perplexity search behind `utils/web_search.search()` | | | |
+| PV-06 | Prices, credits, credit pools | | | |
+| PV-07 | Key balancer, the rate-limit manager | | | |
+| PV-08 | Reasoning effort by run mode | | | |
+| PV-09 | Registry becomes a view of the catalog | | | |
+| PV-10 | Chain builders on the catalog | | | |
+| PV-11a | Replace hardcoded chains, batch a | | | |
+| PV-11b | Replace hardcoded chains, batch b | | | |
+| PV-11c | Replace hardcoded chains, batch c | | | |
+| PV-11d | Replace hardcoded chains, batch d | | | |
+| PV-11e | Replace hardcoded chains, batch e | | | |
+| PV-12 | Committees, reviewers and the role-coverage test | | | |
+| PV-13 | Code agent endpoints, leases and effort | | | |
+| PV-14 | Gut the retry engine; wire in the balancer and the effort | | | |
+| PV-15 | Retire the pool machinery | | | |
+| PV-16 | API routes, Token Usage tab, frontend | | | |
+| PV-17 | Residue gate and test cleanup | | | |
+| PV-18 | Env, CI, MCP, docs; flip defaults; remove keys except rollback ones | | | |
+| PV-19 | Staging soak, canary, rate-limit measurement, spend limits, go-live | | | |
+| PV-20 | Remove rollback paths, revoke old keys (14 days after go-live) | | | |
+
+## Baseline (PV-00)
+
+Measured on 2026-12-10 against `main` at `121e06c`. The guide was verified at `3727ae3` (2026-11-17), which is an ancestor of
+this `HEAD`; 33 commits have landed since. Every count in the guide's section 3 was re-measured and is identical (see "Notes").
+
+```text
+== Repo ==
+date          : 2026-12-10
+HEAD          : 121e06c
+HEAD message  : 2026-11-25 small fix
+branch        : main
+shallow clone : false
+python        : 3.12.3
+tracked files : unmodified
+```
+
+### Test suite
+
+Command (what `.github/workflows/ci.yml` runs, from `backend/`): `pytest tests/unit tests/integration tests/static -rs`,
+on Python 3.12.3 (the version `backend.Dockerfile` ships; CI also runs 3.11).
+
+| Target | Collected | Passed | Failed/errors | Skipped | Expected failures (xfail) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| tests/unit | 7226 | 7210 | 0 | 7 | 9 |
+| tests/integration | 310 | 210 | 0 | 100 | 0 |
+| tests/static | 131 | 131 | 0 | 0 | 0 |
+| **unit + integration** (the guide's command) | 7536 | 7420 | 0 | 107 | 9 |
+| **all three** (what CI runs) | 7667 | 7551 | 0 | 107 | 9 |
+
+Failing tests (**no later patch may add to this list**):
+
+- none
+
+Skips by reason (CI's skip gate allow-list is `.github/scripts/skip-allowlist.txt`):
+
+- 100 x MINIME_TEST_DATABASE_URL not set
+- 7 x real FreeCAD install required for geometry-kernel tests
+
+Expected failures (xfail), unchanged by this patch:
+
+- 7 x `tests/unit/test_api_deps_alg_none.py` (SX-15 scaffold: api/deps.py::_verify_supabase_jwt sends alg 'none' (an...)
+- 1 x `tests/unit/test_task_routes_full_payload.py` (Real finding, not a test bug: a genuine tier-3 run never scopes its st...)
+- 1 x `tests/unit/test_task_routes_full_payload.py` (Same underlying finding as the dock-dispatched case above, for the OTH...)
+
+How this was run: 2 pytest-xdist workers (`-n 2`), 16m42s, in a fresh virtualenv built from `backend/requirements.txt`,
+no `DATABASE_URL` / `MINIME_TEST_DATABASE_URL`, no provider keys. There were no failures, so no serial re-run was needed.
+The Postgres-backed tests skip because no test database is configured here (the same skips CI allow-lists). Run the
+suite once on your own machine too and write any difference here: the guide wants **your** baseline, and a Windows
+checkout can differ (line endings, paths, symlinks).
+
+### Measurements (Appendix A.1, A.2 and the `.env.example` count)
+
+```text
+== A.1 measurements ==
+lines per file (wc -l):
+     496  .env.example
+    4294  utils/llm_client.py
+    2183  eo/registry.py
+     458  eo/dynamic_chain.py
+    1178  agents/generic_worker.py
+    1401  utils/rate_ledger.py
+     531  eo/quota_sentinel.py
+     385  eo/concurrency_gate.py
+      86  eo/worker_pool.py
+time.sleep lines in utils/llm_client.py : 6
+non-test files using the chain builders  : 32
+non-test files using embed_text          : 16
+importers of rate_ledger (non-test):
+  ./api/routes/system.py:249: # dashboard the live minute/daily headroom state from rate_ledger.py
+  ./eo/concurrency_gate.py:54: from utils import rate_ledger
+  ./eo/dynamic_chain.py:121: from utils import rate_ledger  # deferred — see module docstring
+  ./eo/quota_sentinel.py:28: from utils.rate_ledger import daily_neurons_used, headroom_snapshot, is_unmetered_provider
+  ./eo/quota_sentinel.py:264: account in AGENT_CAPABILITIES, read straight from rate_ledger.py's
+  ./utils/llm_client.py:123: from utils import rate_ledger
+importers of product_tier_map (non-test):
+  (none)
+quota_sentinel mentions per non-test file (lines):
+    2  ./agents/code_writers.py
+    1  ./agents/extraction_table_builder.py
+    3  ./agents/generic_worker.py
+    1  ./agents/note_table_builder.py
+    1  ./agents/reviewer.py
+    1  ./agents/security_scanner.py
+    2  ./api/routes/system.py
+    1  ./api/routes/tasks.py
+    2  ./api/task_runner.py
+    3  ./eo/dynamic_chain.py
+    2  ./eo/executor.py
+    4  ./eo/panel.py
+    4  ./eo/quota_sentinel.py
+    2  ./eo/worker_pool.py
+    1  ./evals/promptfoo/providers/role_provider.py
+    2  ./memory/bus.py
+   11  ./utils/llm_client.py
+    6  ./utils/rate_ledger.py
+
+== A.2 retired key names== A.2 retired key names used as code (non-test .py under backend/) ==
+51 non-test files with code-level hits; 270 hits
+     2  agents/architecture_diagrammer.py
+     4  agents/code_writer_lean.py
+     2  agents/code_writers.py
+    20  agents/component_spec_lookup.py
+     2  agents/content_adapter_pool.py
+     3  agents/dataset_analyst.py
+     2  agents/dependency_mapper.py
+     3  agents/deploy_config_writer.py
+     4  agents/documentation_agent.py
+     7  agents/fixer_pool.py
+     5  agents/generic_worker.py
+     2  agents/hardware_speccer.py
+     3  agents/idea_planner.py
+     4  agents/output_organizer.py
+     1  agents/overlapping_checker.py
+     3  agents/part_price_finder.py
+     2  agents/performance_reviewer.py
+     2  agents/prompt_writer.py
+     6  agents/prompt_writer_lean.py
+     3  agents/report_writer.py
+     4  agents/responder.py
+     4  agents/reviewer.py
+     6  agents/reviewer_fixer_lean.py
+     2  agents/schema_diagrammer.py
+     5  agents/security_scanner.py
+     1  agents/source_quality_flagger.py
+     7  agents/structure_architect.py
+     1  agents/test_writer.py
+     2  check_hf_embedding.py
+     3  codeagent/hello.py
+     1  codeagent/wiring.py
+     5  eo/dynamic_chain.py
+     3  eo/fact_summarizer.py
+     1  eo/hw_reference.py
+     4  eo/inspector.py
+     2  eo/knowledge_graph.py
+     1  eo/mech_mass.py
+     1  eo/mech_motion.py
+     1  eo/mech_thermal.py
+    11  eo/panel.py
+     5  eo/quota_sentinel.py
+    61  eo/registry.py
+     9  eo/sga.py
+     3  eo/skill_library.py
+     1  evals/promptfoo/providers/output_organizer_provider.py
+     4  evals/promptfoo/providers/role_provider.py
+    20  scripts/test_all_keys.py
+     4  scripts/test_digikey_debug_fix.py
+     7  utils/embedding.py
+     1  utils/llm_client.py
+    10  utils/web_search.py
+
+== .env.example ==
+names listed            : 145
+retired names listed    : 106   (the guide expects 106)
+```
+
+### Secrets scan (PV-00 step 4)
+
+Full history (614 commits at the time of the scan), all branches. Nothing printed, so nothing leaked.
+
+```text
+== Secrets scan (PV-00 step 4) ==
+working tree (file:line and key family only; empty = clean):
+  -> 0 match(es)
+history, key-shaped strings ever added (empty = clean):
+  (none)
+history, NAME=value assignments (Mistral/Cloudflare/OpenRouter/Exa/DigiKey/Mouser):
+  (none)
+history, .env files ever committed (anything except *.example):
+  (none)
+If anything printed above: that key is leaked. Revoke it at the provider first, then continue.
+```
+
+### Provider keys: free or paid (names only, never values)
+
+Per the guide, every old name holds a **free-tier** key today, the bare `GROQ_API_KEY` included. Confirm each row in the
+provider console and write the date. Paid production keys get **new** names (`PROD_*`, created in PV-19), so an old free key
+can never be picked up by name. Dev, eval and CI keep using free keys under `DEV_*`.
+
+| Provider | Old names (retired by this guide) | Count | Tier today (guide) | Confirmed in console (date) |
+| --- | --- | ---: | --- | --- |
+| Groq | `GROQ_API_KEY`, `GROQ_API_KEY_6` to `_14`, `GROQ_RESERVE_1`, `_2`, `SGA_GROQ_1` to `_3`, `EO_INSPECTOR_GROQ_KEY_1`, `_2` | 17 | free | |
+| Gemini | `GEMINI_API_KEY_1` to `_18` | 18 | free | |
+| OpenRouter | `OPENROUTER_API_KEY_1` to `_9`, `OPENROUTER_RESERVE_1` to `_3`, `EO_PANEL_OPENROUTER_KEY` | 13 | free | |
+| Cloudflare | `CLOUDFLARE_API_KEY_1` to `_8`, `CLOUDFLARE_ACCOUNT_ID_1` to `_8`, `CF_SCANNER_RESERVE_1` to `_3` (each `_ACCOUNT_ID` and `_API_TOKEN`), `EO_PANEL_CLOUDFLARE_*` | 24 | free | |
+| Mistral | `MISTRAL_API_KEY`, `MISTRAL_API_KEY_2` to `_10` | 10 | free | |
+| HuggingFace | `HUGGINGFACE_API_KEY`, `HUGGINGFACE_API_KEY_2` to `_10` | 10 | free | |
+| Search | `TAVILY_API_KEY`, `TAVILY_API_KEY_2` to `_10`, `EXA_API_KEY`, `BRAVE_API_KEY` | 12 | free | |
+| Part lookup | `DIGIKEY_CLIENT_ID`, `DIGIKEY_CLIENT_SECRET` | 2 | free | |
+| **Total retired** | | **106** | | |
+
+New names, not created yet: `PROD_GROQ_120B_KEY_1`, `PROD_GROQ_20B_KEY_1`, `PROD_GEMINI_KEY_1`, `PROD_ANTHROPIC_KEY_1`,
+`PERPLEXITY_API_KEY` (paid, PV-19); `DEV_GROQ_API_KEY`, `DEV_GEMINI_API_KEY`, optional `DEV_ANTHROPIC_API_KEY` (free).
+
+### Notes (where the repo differs from the guide, or the guide is loose)
+
+1. **`HEAD` moved by 33 commits.** The guide was verified at `3727ae3`; this baseline is `121e06c`. Every number in section 3
+   matches (496 / 4,294 / 2,183 / 458 / 1,178 / 1,401 / 531 / 385 / 86 lines, 6 `time.sleep`, 32 chain-builder files, 16
+   `embed_text` files, 51 files / 270 hits, 106 retired names). None of the files the guide rewrites changed, except the
+   two in note 2.
+2. **Two shared files changed since the guide was verified.** `backend/requirements.txt`: 14 routine version bumps, no
+   package added or removed (for example `cryptography` 49.0.0 to 50.0.0, `filelock` 3.29.7 to 4.2.1, `urllib3` 2.7.0 to
+   2.8.0). The guide's claim that the six new `anthropic` pins resolve against the existing pins was checked on the old
+   file, so **re-run the PV-02 dry-run and age check on the day you apply PV-02**. `.github/workflows/ci.yml`: a pip-audit /
+   npm-audit gate was added; PV-18 edits this file, so rebase onto it.
+3. **PV-00 step 2 omits `tests/static`.** The guide says `pytest tests/unit tests/integration -q`; CI also runs
+   `tests/static` (and a skip gate). The table above reports both, so later patches can compare against either.
+4. **`torch` and `transformers` are not pinned directly.** The guide (section 3, PD-3) says they are "already pinned".
+   In `backend/requirements.txt` they arrive transitively through `laya==0.3.20` (see the comment above that line).
+   PV-04 depends on them being present, so check that in PV-04 and consider pinning them explicitly.
+5. **The baseline script lives in `scripts/`, not `backend/`.** `scripts/pv00_baseline.py` names the retired keys and the
+   chain builders as strings, so inside `backend/` the guide's own greps and the PV-11 / PV-20 key lint would count it.
+   Re-run it after PV-20 and paste the output again (Appendix A).
+6. **A shallow clone cannot scan history.** If `git rev-parse --is-shallow-repository` prints `true`, run
+   `git fetch --unshallow` before the secrets scan.
+
+## PV-01 notes (model catalog)
+
+Adds `backend/eo/model_catalog.py`, `backend/tests/unit/test_model_catalog.py` and the Appendix C names in
+`backend/.env.example` (appended, nothing removed). Nothing imports the catalog yet except its test.
+
+1. **Groq has no `base_url` to copy.** The guide says to copy each `base_url` from `_get_groq` and `_get_gemini`.
+   `_get_gemini` uses `GEMINI_BASE_URL` (copied); `_get_groq` builds `Groq(api_key=...)` with no URL, so the catalog
+   holds the groq SDK's own default (`https://api.groq.com`, groq 1.5.0). A unit test pins both URLs, so a drift fails.
+2. **One field beyond the guide: `context_window`** on every model. The `long` slot says gpt-oss-120b is usable "only if it
+   fits"; PV-10 needs the number to decide that, and it was on the same provider pages.
+3. **Limits were checked on the providers' own pages on 2026-12-10**, and the sources are written beside the numbers in
+   the file. Two values carry an `UNVERIFIED` note: Haiku 5.5's max output (the page says "128K tokens", so the file uses
+   the conservative 128,000, not 131,072) and Gemini's OpenAI-compatible `response_format` JSON mode (Google's page confirms
+   native structured outputs only; the current code already sends it to Gemini steps). The fetch tool served stored copies
+   dated 2026-12-08 (Groq) and 2026-11-02 (Gemini), so re-read those two pages on the day you go live.
+4. **`ROLE_TO_SLOT` and `ROLE_EFFORT_CLASS` start empty.** `ROLE_TO_SLOT` is filled by PV-11, as the guide says. The guide
+   recommends marking the Panel `heavy`, but the Panel names its calls with free-form `agent_name` strings
+   (`"EO Panel (<label>)"`), not role keys, so that entry waits until PV-08/PV-11 know the real key.
+5. **Choices the guide leaves open.** The vote slots rotate (`vote-a` 120b first, `vote-b` Haiku first, `vote-c` Gemini
+   first, the rest after, gpt-oss-20b in the tail). An unknown run mode falls back to the `auto` row with one warning. An
+   unknown slot given to `resolve_legacy_key_env` is treated as no slot. Warnings are logged once per distinct role,
+   mode, retired key name or stored step, so a loop cannot flood the log.
+6. **`resolve_legacy_step` goes slightly beyond the guide's sentence.** For a step outside the catalog it returns the
+   slot's primary step and carries `timeout`, `json_mode` (only if the new model supports it) and `max_tokens` (capped at
+   the new model's limit) over, because dropping `json_mode` would silently turn JSON answers into prose. For a step
+   already in the catalog it keeps every field and only swaps a `key_env` that is not a key of its pool.
+7. **Tests:** 364 new, all green. Full suite on Python 3.12: **7,915 passed, 0 failed, 107 skipped, 9 xfailed** (the
+   7,551 baseline plus the 364 new). A mutation check (nine deliberate breakages: no tail rule, name-sorted keys, wrong
+   Groq pool for `fast`, wrong Gemini `min`, drifted base URL, an `llm_client` import, no whitespace strip, a raising
+   unknown role, a literal `PROD_` read) failed the tests every time.
+8. **A flaky test that already exists: `tests/integration/test_hello_run_e2e.py::test_a_message_gets_a_streamed_reply_and_one_ledger_row`.**
+   It failed once in the first full run of PV-01 (the assistant message was not in the buffer yet) and passed in the
+   next full run. Cause, from `codeagent/hello.py` `_turn`: the reply is sent to the device (`text_done` and `usage`,
+   lines 265 to 268) BEFORE it is appended to the buffer (line 269, in a thread), but the test reads the buffer as soon
+   as the client has the reply, so it can read too early, more often on a busy machine. It does not touch the catalog.
+   Not fixed here, because the guide's patches do not own it; if it fails for you, rerun it before suspecting a patch.
+   Also: that test file imports `m2c` on line 19, before the testkit that puts `m2c/src` on the path (line 23), so it
+   only works when another test imported the testkit first. Run alone it needs `PYTHONPATH=../m2c/src`.
+
+## Deletions
+
+Every deletion is listed here by file, with the date and the commit. None yet.

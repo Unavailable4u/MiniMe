@@ -1,0 +1,122 @@
+== Repo ==
+date          : 2026-12-10
+HEAD          : 7d0c46b
+HEAD message  : 2026-12-10 PV-00: baseline, leak scan, counts
+branch        : provider-consolidation
+shallow clone : false
+python        : 3.14.2
+tracked files : unmodified
+
+== A.1 measurements ==
+lines per file (wc -l):
+     496  .env.example
+    4294  utils/llm_client.py
+    2183  eo/registry.py
+     458  eo/dynamic_chain.py
+    1178  agents/generic_worker.py
+    1401  utils/rate_ledger.py
+     531  eo/quota_sentinel.py
+     385  eo/concurrency_gate.py
+      86  eo/worker_pool.py
+time.sleep lines in utils/llm_client.py : 6
+non-test files using the chain builders  : 32
+non-test files using embed_text          : 16
+importers of rate_ledger (non-test):
+  ./api/routes/system.py:249: # dashboard the live minute/daily headroom state from rate_ledger.py
+  ./eo/concurrency_gate.py:54: from utils import rate_ledger
+  ./eo/dynamic_chain.py:121: from utils import rate_ledger  # deferred — see module docstring
+  ./eo/quota_sentinel.py:28: from utils.rate_ledger import daily_neurons_used, headroom_snapshot, is_unmetered_provider
+  ./eo/quota_sentinel.py:264: account in AGENT_CAPABILITIES, read straight from rate_ledger.py's
+  ./utils/llm_client.py:123: from utils import rate_ledger
+importers of product_tier_map (non-test):
+  (none)
+quota_sentinel mentions per non-test file (lines):
+    2  ./agents/code_writers.py
+    1  ./agents/extraction_table_builder.py
+    3  ./agents/generic_worker.py
+    1  ./agents/note_table_builder.py
+    1  ./agents/reviewer.py
+    1  ./agents/security_scanner.py
+    2  ./api/routes/system.py
+    1  ./api/routes/tasks.py
+    2  ./api/task_runner.py
+    3  ./eo/dynamic_chain.py
+    2  ./eo/executor.py
+    4  ./eo/panel.py
+    4  ./eo/quota_sentinel.py
+    2  ./eo/worker_pool.py
+    1  ./evals/promptfoo/providers/role_provider.py
+    2  ./memory/bus.py
+   11  ./utils/llm_client.py
+    6  ./utils/rate_ledger.py
+
+== A.2 retired key names used as code (non-test .py under backend/) ==
+51 non-test files with code-level hits; 270 hits
+     2  agents/architecture_diagrammer.py
+     4  agents/code_writer_lean.py
+     2  agents/code_writers.py
+    20  agents/component_spec_lookup.py
+     2  agents/content_adapter_pool.py
+     3  agents/dataset_analyst.py
+     2  agents/dependency_mapper.py
+     3  agents/deploy_config_writer.py
+     4  agents/documentation_agent.py
+     7  agents/fixer_pool.py
+     5  agents/generic_worker.py
+     2  agents/hardware_speccer.py
+     3  agents/idea_planner.py
+     4  agents/output_organizer.py
+     1  agents/overlapping_checker.py
+     3  agents/part_price_finder.py
+     2  agents/performance_reviewer.py
+     2  agents/prompt_writer.py
+     6  agents/prompt_writer_lean.py
+     3  agents/report_writer.py
+     4  agents/responder.py
+     4  agents/reviewer.py
+     6  agents/reviewer_fixer_lean.py
+     2  agents/schema_diagrammer.py
+     5  agents/security_scanner.py
+     1  agents/source_quality_flagger.py
+     7  agents/structure_architect.py
+     1  agents/test_writer.py
+     2  check_hf_embedding.py
+     3  codeagent/hello.py
+     1  codeagent/wiring.py
+     5  eo/dynamic_chain.py
+     3  eo/fact_summarizer.py
+     1  eo/hw_reference.py
+     4  eo/inspector.py
+     2  eo/knowledge_graph.py
+     1  eo/mech_mass.py
+     1  eo/mech_motion.py
+     1  eo/mech_thermal.py
+    11  eo/panel.py
+     5  eo/quota_sentinel.py
+    61  eo/registry.py
+     9  eo/sga.py
+     3  eo/skill_library.py
+     1  evals/promptfoo/providers/output_organizer_provider.py
+     4  evals/promptfoo/providers/role_provider.py
+    20  scripts/test_all_keys.py
+     4  scripts/test_digikey_debug_fix.py
+     7  utils/embedding.py
+     1  utils/llm_client.py
+    10  utils/web_search.py
+
+== .env.example ==
+names listed            : 145
+retired names listed    : 106   (the guide expects 106)
+
+== Secrets scan (PV-00 step 4) ==
+working tree (file:line and key family only; empty = clean):
+  -> 0 match(es)
+history, key-shaped strings ever added (empty = clean):
+  (none)
+history, NAME=value assignments (Mistral/Cloudflare/OpenRouter/Exa/DigiKey/Mouser):
+  (none)
+history, .env files ever committed (anything except *.example):
+  (none)
+If anything printed above: that key is leaked. Revoke it at the provider first, then continue.
+
+== Test suite == SKIPPED (--skip-tests)
