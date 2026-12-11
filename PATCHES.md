@@ -14,10 +14,10 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | Patch | Title | Date | Commit | Tests passed/failed |
 | --- | --- | --- | --- | --- |
 | PV-00 | Baseline, tag, leak scan, counts | 2026-12-10 | _(this commit)_ | see Baseline |
-| PV-01 | Model catalog, key pools and legacy alias function | | | |
-| PV-02 | Anthropic native step in `llm_client.py`, and the six pins | | | |
-| PV-03 | Anthropic adapter for the code agent | | | |
-| PV-04 | Local embeddings behind `utils/embedding.py` | | | |
+| PV-01 | Model catalog, key pools and legacy alias function | 2026-12-10 | fba75c5 | 7915/0 |
+| PV-02 | Anthropic native step in `llm_client.py`, and the six pins | 2026-12-10 | _(this commit)_ | 8012/0 (note 9) |
+| PV-03 | Anthropic adapter for the code agent | 2026-12-11 | _(this commit)_ | 19 new adapter tests pass; nothing selects it |
+| PV-04 | Local embeddings behind `utils/embedding.py` | 2026-12-11 | _(this commit)_ | 16 new tests pass; parity gate NOT run; default stays `hf` |
 | PV-05 | Perplexity search behind `utils/web_search.search()` | | | |
 | PV-06 | Prices, credits, credit pools | | | |
 | PV-07 | Key balancer, the rate-limit manager | | | |
@@ -293,6 +293,78 @@ Adds `backend/eo/model_catalog.py`, `backend/tests/unit/test_model_catalog.py` a
    Also: that test file imports `m2c` on line 19, before the testkit that puts `m2c/src` on the path (line 23), so it
    only works when another test imported the testkit first. Run alone it needs `PYTHONPATH=../m2c/src`.
 
+## PV-02 notes (Anthropic native step, six pins)
+
+Changes `backend/utils/llm_client.py` and `backend/requirements.txt`; adds `backend/tests/unit/test_llm_client_anthropic.py` and
+`backend/tests/manual/test_anthropic.py`; corrects two comments and the docstring in `backend/eo/model_catalog.py`. Nothing
+selects the Anthropic step yet: no chain names `"provider": "anthropic"` before PV-09/PV-10, so production behaviour is
+unchanged.
+
+1. **The guide's pins are stale; the six are the newest eligible on 2026-12-10.** `anthropic==2.14.0` (uploaded 2026-11-24,
+   16 days old), `docstring_parser==0.18.0` (2026-04-14), `httpcore2==2.16.2` and `httpx2==2.16.2` (2026-11-16, 24 days),
+   `opentelemetry-api==1.45.2` (2026-10-29), `truststore==0.10.5` (2026-10-12). Upload dates read from PyPI's own JSON on
+   2026-12-10; none is yanked and PyPI lists no known vulnerabilities for any of them. `anthropic` 2.x talks through
+   `httpx2` / `httpcore2`, not `httpx`, which is why those two are in the list; the existing `httpx==0.28.1` and
+   `httpcore==1.0.9` pins stay. All six accept Python 3.11 (`httpx2` and `httpcore2` need >=3.11, which is what `ci.yml`
+   runs). No existing pin changed. `pip install --dry-run -r backend/requirements.txt` resolved and `pip check` was clean
+   in the test venv. **Re-check the 14-day age on the day you merge**, as note 2 of the baseline says.
+2. **The guide's 429 test ("waits 3 s") does not match the code.** Since the audit fix of 2026-09-25 a 429 never sleeps: the
+   key gets a cooldown of at least `LLM_RATE_LIMIT_COOLDOWN_MIN` (15 s by default; a 3 s Retry-After is below it, so the floor wins) and the chain moves to the next step; with no next step the
+   call fails fast with `ChainExhaustedError`. The new tests assert that real behaviour (`sleep_calls == []`). Waiting for a
+   Retry-After arrives with the balancer in PV-14.
+3. **A comment in the catalog was wrong, and is corrected.** It said the current code sends `response_format` to Gemini steps.
+   `_call_step()` does not send it for any provider; only the Cloudflare REST path does. Nothing relies on Gemini's
+   `supports_json_mode` yet; verify it before a later patch does. (PV-01 note 3 repeats the old claim; this note supersedes it.)
+   The catalog docstring ("Nothing imports this module yet") now says `llm_client.py` imports it.
+4. **`anthropic.APIConnectionError` and `APITimeoutError` are not in `_TRANSIENT_SDK_ERRORS`.** Only the status errors are,
+   the same as Groq and OpenAI today, so a dropped connection to Anthropic is not retried on the next step. Left for PV-14.
+5. **In the streaming walker every SDK status error is "transient", a 400 included.** A 400 before the first chunk falls through
+   to the next step instead of raising (the non-streaming path classifies it as `MALFORMED_REQUEST` and raises). Existing
+   behaviour for Groq and OpenAI too, outside PV-02; the tests only pin that a non-SDK error is not masked.
+6. **`_EmptyReasoningBudgetError`'s message said "openrouter model" for every provider.** Reworded to "model" so an Anthropic
+   log line is not misleading. No test pinned the old text.
+7. **Explicit step `max_tokens` also gets thinking headroom** for Anthropic (`low` +0, `medium` +2,048, `high` +6,144, capped at
+   the catalog's 128,000). The headroom numbers are starting guesses; PV-19 measures the real thinking tokens.
+   An empty text with `stop_reason: max_tokens` retries once at 4x the budget, also capped; the streaming path instead falls
+   through to the next step when nothing was streamed.
+8. **What the tests prove, and one limit.** 97 new unit tests (fake client at the edge, plus a wire-level group that runs the
+   REAL `anthropic` SDK against a mock HTTP transport, so the request body, the SDK's own parameter names, the explicit-timeout
+   guard for large non-streaming `max_tokens`, `max_retries=0` and SSE streaming are exercised for real). The installed SDK's
+   `Messages.create` has no `temperature` parameter at all. A mutation check (ten deliberate breakages: send `temperature`,
+   read non-text blocks, map `max_tokens` to `stop`, leave cache out of the prompt total, SDK retries on, uncapped retry
+   budget, Anthropic errors not transient, no explicit timeout, no thinking headroom, no streaming fall-through) failed the
+   tests every time. `tests/manual/test_anthropic.py` (8 tests, skipped without `DEV_ANTHROPIC_API_KEY`) is the only thing
+   that talks to the real API, and **has not been run yet**: that needs your key.
+9. **Suite numbers.** 7,915 (PV-01) + 97 = 8,012 tests; one full run on Python 3.13 in a reduced environment (no torch, CUDA or
+   `laya`; `guardrails-ai` installed with `--no-deps`) gave 8,011 passed, 107 skipped, 9 xfailed and 1 failed:
+   `tests/integration/test_hello_run_e2e.py::test_disconnect_mid_reply_then_resume_writes_the_reply_again`, the same race as
+   PV-01 note 8 (the reply is read from the buffer before it is written), here under 4 xdist workers on 2 cores. It passed in
+   all 3 solo runs with the patch and in 3 runs on the PV-01 base. The torch-dependent tests were not run here. **Replace this
+   row's numbers with your own full run** (`cd backend && pytest tests/unit tests/integration tests/static`), as the
+   baseline note asks.
+10. **Not done in this environment:** a clean Python 3.12 virtualenv with the whole of `requirements.txt` installed and
+    `pip check` (the resolver dry run was clean), and the backend image build (`backend.Dockerfile`).
+
 ## Deletions
 
 Every deletion is listed here by file, with the date and the commit. None yet.
+
+
+## Notes PV-03 (2026-12-11)
+
+- Raw assistant blocks (incl. thinking) are replayed exactly, remembered per adapter instance (LRU 512). After a restart the turn is rebuilt from text + tool_use without thinking blocks: unverified against the live API.
+- `tool_choice` required/named tool together with adaptive thinking may be rejected by the API: unverified, check in PV-13 staging.
+- The adapter ignores `request.temperature` (Haiku 5.5 rejects it); effort via `provider_options={"effort": ...}`.
+- Keep the code agent's context under `LONG_CONTEXT_TOKEN_LIMIT` (75,000 est. tokens) or route to the `long` slot (PV-10).
+
+## Notes PV-04 (2026-12-11)
+
+- **Default stays `EMBEDDING_BACKEND=hf`.** Nothing changes at runtime until the gate passes in staging and the env var is flipped. Rollback = `EMBEDDING_BACKEND=hf`.
+- **`EMBEDDING_REVISION` was written from memory, offline.** Replace it with the current `main` commit hash from the model page, in BOTH `utils/embedding.py` and `backend.Dockerfile` (a test checks they match). A wrong hash fails the image build loudly.
+- **Gate not run** (needs a HuggingFace key, the real index and the model): `python -m scripts.embedding_parity --texts texts.txt --queries queries.txt --index`. Record min/mean cosine, top-5 overlap, norms (step 1) and p50/p95 latency here. Gate: min >= 0.98, mean >= 0.995, overlap >= 0.9.
+- Step 1 (is the old endpoint normalised?) is answered by the script's section [1]. The Upstash index is COSINE (per `utils/embedding.py`'s own comment), where normalisation does not change ranking, so `EMBEDDING_NORMALIZE` defaults to on; set `0` only if the gate wants raw-number parity.
+- Deviation from the guide: the image sets `EMBEDDING_OFFLINE=1` (read only by `utils/embedding.py`, passed as `local_files_only`) instead of a global `HF_HUB_OFFLINE=1`, so the laya guard's own huggingface_hub use is not cut off. `HF_HOME=/opt/hf` is chowned to the `app` user.
+- torch and transformers are not pinned in requirements.txt; they arrive through `laya` (torch 2.15.0, transformers 5.17.0 in my dry-run). Consider pinning them if laya is ever dropped.
+- Empty string: the old path sends it to HuggingFace as-is (behaviour unknown offline; the script's section [4] prints it). The local path returns a vector for it.
+- Callers of `embed_text_with_fallback()` log usage against the returned label; with the local backend that label is `"local"` (log_usage("huggingface", "local", ...)), which is harmless but will show a bogus `usage:huggingface:local` counter until PV-15/PV-20 clean up.
+- Local model concurrency is not limited: simultaneous embeds each run a forward pass (EMBED_THREADS=2 each). Measure under load in staging.
