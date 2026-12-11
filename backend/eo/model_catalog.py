@@ -11,7 +11,9 @@ It must NEVER import utils.llm_client, eo.registry or eo.dynamic_chain: those
 modules will import this one (PV-09 onward), so doing it the other way round
 would create an import cycle.
 
-Nothing imports this module yet (PV-01 is additive); only its unit test does.
+Imported today only by utils/llm_client.py (PV-02: `api_key()` for the Anthropic
+client and the catalog's max_output_tokens as the Anthropic output ceiling) and by
+its own unit test. The registry and the chain builders follow in PV-09 and PV-10.
 
 Key rules (guide section 6):
   * No key VALUE appears here or in git. Only variable NAMES.
@@ -105,9 +107,12 @@ USE_DEV_KEYS_ENV = "MINIME_USE_DEV_KEYS"
 #                  (stable, not preview; input 1,048,576; output 65,536).
 #                  Stored copy dated 2026-11-02.
 #
-# supports_json_mode means: the OpenAI-shaped `response_format={"type":
-# "json_object"}` that llm_client.py sends for a step with "json_mode": True.
-# The Anthropic native path has no such parameter (PV-02 handles JSON there).
+# supports_json_mode means: the model accepts the OpenAI-shaped
+# `response_format={"type": "json_object"}`. Today only the Cloudflare REST
+# path in llm_client.py sends it (for a step with "json_mode": True); the
+# OpenAI-shaped _call_step() used for Groq and Gemini does not send it at all
+# (checked in PV-02). The native Anthropic path has no such parameter: PV-02
+# adds one system line instead ("Respond with one JSON object and nothing else.").
 # ---------------------------------------------------------------------------
 MODELS = {
     "gpt-oss-120b": {
@@ -144,8 +149,9 @@ MODELS = {
         "context_window": 1_048_576,
         # UNVERIFIED: Google's page confirms structured outputs through the
         # native API (response_mime_type); it does not mention the OpenAI-
-        # compatible `response_format` json_object that llm_client.py sends.
-        # The current code already sends it to Gemini steps.
+        # compatible `response_format` json_object. llm_client.py's
+        # _call_step() does not send it to Gemini today (PV-02 checked), so
+        # nothing relies on this flag yet; verify it before a later patch does.
         "supports_json_mode": True,
     },
 }
