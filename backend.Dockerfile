@@ -23,6 +23,18 @@ WORKDIR /app
 COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# PV-04 -- bake the local embedding model into the image (anonymous download:
+# no HuggingFace key needed). Pinned to a commit, not `main`. Keep
+# EMBEDDING_REVISION equal to utils/embedding.py's default. EMBEDDING_OFFLINE=1
+# makes only utils/embedding.py read this copy without network access (a global
+# HF_HUB_OFFLINE=1 would also cut off the laya guard's own huggingface_hub use).
+# Runs before `USER app`; the chown below hands /opt/hf to the app user.
+ARG EMBEDDING_REVISION=c9745ed1d9f207416be6d2e6f8de32d1f16199bf
+ENV HF_HOME=/opt/hf
+RUN python -c "import os; from huggingface_hub import snapshot_download; snapshot_download('sentence-transformers/all-MiniLM-L6-v2', revision=os.environ['EMBEDDING_REVISION'], allow_patterns=['config.json', 'tokenizer.json', 'tokenizer_config.json', 'vocab.txt', 'special_tokens_map.json', 'model.safetensors'])"
+ENV EMBEDDING_OFFLINE=1 \
+    EMBEDDING_REVISION=${EMBEDDING_REVISION}
+
 COPY backend/ .
 
 # S04b -- protocol/ is the wire contract between the device client (m2c/) and
@@ -57,7 +69,7 @@ RUN mkdir -p data/exports apps
 # does, so create one explicitly and hand it ownership of /app (it
 # needs to write into data/exports at runtime, not just read code).
 RUN groupadd --system app && useradd --system --gid app --no-create-home app \
-    && chown -R app:app /app
+    && chown -R app:app /app /opt/hf
 USER app
 
 EXPOSE 8000

@@ -12,8 +12,17 @@ This module has exactly the dependencies embed_text() actually needs
 (os, requests) and nothing else, so both llm_client.py and
 routing_memory.py can import the real thing instead of one of them
 carrying a duplicate.
+
+PV-04 -- EMBEDDING_BACKEND ("hf" or "local"). "hf" (the DEFAULT, and the
+rollback) is the HuggingFace HTTP call below, unchanged. "local" runs the
+SAME model (all-MiniLM-L6-v2, 384 dimensions) in this process with torch +
+transformers, so no HuggingFace key is needed. torch and transformers are
+imported lazily inside _load_local(): importing this module stays as cheap as
+it was. The default only moves to "local" after backend/scripts/
+embedding_parity.py passes in staging (see PATCHES.md, PV-04).
 """
 import os
+import threading
 
 import requests
 
@@ -24,6 +33,14 @@ import requests
 # different dimension, this model string must change to match, or every
 # upsert/query call will fail with a dimension-mismatch error.
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+# PV-04: the model commit the local backend loads and the image bakes (never
+# "main", so a silent upstream change cannot change the vectors).
+# !! VERIFY BEFORE BUILDING: copy the current `main` commit hash from
+# https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2 (Files and
+# versions -> the commit shown) and set it here AND as EMBEDDING_REVISION in
+# backend.Dockerfile. This value was written from memory, offline.
+EMBEDDING_REVISION = os.getenv("EMBEDDING_REVISION", "c9745ed1d9f207416be6d2e6f8de32d1f16199bf")
+EMBEDDING_MAX_LENGTH = 256  # the model's own limit
 HF_FEATURE_EXTRACTION_URL = "https://router.huggingface.co/hf-inference/models"
 
 # Gemini/Mistral/HF rollout, Patch 7 (§4b/§5 of the rollout guide): the
@@ -51,6 +68,68 @@ HF_EMBEDDING_KEY_ENVS = [
 ]
 
 
+def _backend() -> str:
+    """"local" or "hf" (the default; anything else falls back to "hf")."""
+    value = os.getenv("EMBEDDING_BACKEND", "hf").strip().lower()
+    return value if value in ("local", "hf") else "hf"
+
+
+_local_lock = threading.Lock()
+_local_state: dict = {}
+
+
+def _load_local():
+    """(tokenizer, model, torch) -- built once, under a lock. Pinned to
+    EMBEDDING_REVISION; with HF_HUB_OFFLINE=1 (set in the image) it reads the
+    copy baked at build time and never touches the network."""
+    with _local_lock:
+        if not _local_state:
+            import torch
+            from transformers import AutoModel, AutoTokenizer
+
+            torch.set_num_threads(int(os.getenv("EMBED_THREADS", "2")))
+            # EMBEDDING_OFFLINE=1 (set in backend.Dockerfile) = read only the copy baked at
+            # build time. Used instead of a global HF_HUB_OFFLINE=1 so the other
+            # huggingface_hub users in the image (the laya guard) keep working.
+            offline = os.getenv("EMBEDDING_OFFLINE", "0").strip() == "1"
+            tokenizer = AutoTokenizer.from_pretrained(EMBEDDING_MODEL, revision=EMBEDDING_REVISION,
+                                                      local_files_only=offline)
+            model = AutoModel.from_pretrained(EMBEDDING_MODEL, revision=EMBEDDING_REVISION,
+                                              local_files_only=offline)
+            model.eval()
+            _local_state.update(tokenizer=tokenizer, model=model, torch=torch)
+        return _local_state["tokenizer"], _local_state["model"], _local_state["torch"]
+
+
+def _normalize_enabled() -> bool:
+    """L2-normalise the local vectors? Default yes: the sentence-transformers
+    model card pipeline ends in a Normalize layer, and the Upstash index is
+    COSINE, where it changes no ranking. Set EMBEDDING_NORMALIZE=0 only if
+    embedding_parity.py shows the old endpoint returns UNnormalised vectors
+    AND you want identical raw numbers (PV-04 step 1)."""
+    return os.getenv("EMBEDDING_NORMALIZE", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _local_embed(texts: list) -> list:
+    """Embeds a batch locally: the model's token vectors, mean-pooled over the
+    attention mask (padding never counts), then L2-normalised. Returns one
+    384-float list per text, same order. A text longer than
+    EMBEDDING_MAX_LENGTH tokens is truncated, not an error. An empty string
+    gets a vector (the [CLS]/[SEP] tokens)."""
+    import numpy as np
+
+    tokenizer, model, torch = _load_local()
+    enc = tokenizer(list(texts), padding=True, truncation=True, max_length=EMBEDDING_MAX_LENGTH,
+                    return_tensors="pt")
+    with torch.inference_mode():
+        hidden = model(**enc).last_hidden_state.detach().cpu().numpy()
+    mask = enc["attention_mask"].detach().cpu().numpy().astype(hidden.dtype)[:, :, None]
+    pooled = (hidden * mask).sum(axis=1) / np.clip(mask.sum(axis=1), 1e-9, None)
+    if _normalize_enabled():
+        pooled = pooled / np.clip(np.linalg.norm(pooled, axis=1, keepdims=True), 1e-12, None)
+    return pooled.astype("float64").tolist()
+
+
 def embed_text(text: str, key_env: str = "HUGGINGFACE_API_KEY") -> list:
     """Embeds `text` via HuggingFace Inference API, returns a 384-dim
     vector (list[float]) ready for Upstash Vector's upsert()/query().
@@ -67,6 +146,10 @@ def embed_text(text: str, key_env: str = "HUGGINGFACE_API_KEY") -> list:
     contract. It exists so embed_text_with_fallback() below can point a
     single attempt at a specific account without embed_text() needing to
     know anything about fallback chains itself."""
+    if _backend() == "local":
+        # PV-04: key_env is ignored -- no key is needed.
+        return _local_embed([text])[0]
+
     api_key = os.getenv(key_env)
     if not api_key:
         raise RuntimeError(f"{key_env} not set — required for embed_text().")
@@ -110,6 +193,8 @@ def embed_text_with_fallback(text: str, key_envs: list = None) -> tuple:
     embed_text() in a broad try/except (memory_search.py,
     duplication_checker.py) don't need to change that handling at all,
     only what they call and what they log."""
+    if _backend() == "local":
+        return embed_text(text), "local"   # PV-04: same tuple shape; "local" is the account label
     keys = key_envs or HF_EMBEDDING_KEY_ENVS
     last_exc = None
     for key_env in keys:

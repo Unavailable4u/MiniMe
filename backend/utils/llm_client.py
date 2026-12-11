@@ -8,7 +8,7 @@ stepped through it has since been moved onto a different provider or had
 that step removed outright; nothing in this module routes to it anymore.
 This module provides one generic generate_text() function that any agent
 can call with its own ordered fallback chain, drawn from: Groq,
-Mistral, Gemini, HuggingFace, Cloudflare Workers AI.
+Mistral, Gemini, HuggingFace, Cloudflare Workers AI, and (PV-02) Anthropic.
 
 Each agent defines its own chain as a list of steps. Most providers
 (groq, openrouter, mistral, gemini, huggingface) are OpenAI-SDK-shaped
@@ -19,6 +19,18 @@ and use "key_env":
         {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY"},
         {"provider": "openrouter", "model": "openrouter/free", "key_env": "OPENROUTER_API_KEY_9"},
     ]
+
+Anthropic (PV-02, provider "anthropic") is the one native-SDK provider: the
+`anthropic` package, not the OpenAI shape. A step is the usual
+{"provider": "anthropic", "model": "claude-haiku-5-5", "key_env": ...} plus
+an optional "effort" ("low" / "medium" / "high", default "medium"), and
+"max_tokens", "timeout" and "json_mode" like any other step. Its own
+functions (_call_anthropic_step / _stream_anthropic_step) never send
+temperature, top_p, top_k, an assistant prefill or a `thinking` parameter,
+which Haiku 5.5 rejects or does not need; only "text" content blocks are
+read; max_tokens carries extra room for hidden thinking (see
+_anthropic_max_tokens_for). The client is built with max_retries=0 so this
+module stays the only place that retries. No chain selects it before PV-09.
 
 Cloudflare Workers AI is a plain REST call needing two credentials, so
 its step shape is different -- "account_id_env" and "token_env" instead
@@ -99,6 +111,9 @@ import time
 from datetime import UTC, date, datetime
 
 import requests
+from anthropic import Anthropic
+from anthropic import APIStatusError as AnthropicAPIStatusError
+from anthropic import RateLimitError as AnthropicRateLimitError
 from groq import APIStatusError as GroqAPIStatusError
 from groq import Groq
 from groq import RateLimitError as GroqRateLimitError
@@ -107,6 +122,7 @@ from openai import OpenAI
 from openai import RateLimitError as OpenAIRateLimitError
 
 from eo import db as _call_log_db
+from eo import model_catalog as _model_catalog  # PV-02: api_key() reader, Anthropic output cap
 from eo import usage_ledger as _usage_ledger  # NEW — S01: shared usage ledger hook, see _record_usage_ledger()
 from eo.tracing import get_tracer, truncate_for_trace
 from memory.bus import incr as bus_incr
@@ -430,6 +446,11 @@ _GROQ_REASONING_EFFORT_BY_MODEL = {
 _TRANSIENT_SDK_ERRORS = (
     GroqRateLimitError, GroqAPIStatusError,
     OpenAIRateLimitError, OpenAIAPIStatusError,
+    # PV-02: the native Anthropic SDK. Its status errors expose the same
+    # `.status_code` / `.response.headers` / `.body` that classify_error(),
+    # _status_code_from_exc() and _retry_after_seconds() already read, so
+    # they flow through the existing error buckets unchanged.
+    AnthropicRateLimitError, AnthropicAPIStatusError,
 )
 
 
@@ -1008,6 +1029,37 @@ def _get_gemini(key_env: str, timeout: float = None) -> OpenAI:
     return _client_cache[cache_key]
 
 
+# PV-02: Anthropic's SDK refuses a non-streaming call whose max_tokens could
+# take more than 10 minutes unless the client or the call sets an explicit
+# timeout (anthropic/_base_client.py `_calculate_nonstreaming_timeout`, which
+# only runs while the client still has the SDK's own default timeout). This
+# module sizes max_tokens per call, so the client always gets an explicit
+# timeout and that check can never fire. 180 s is a starting value for Haiku
+# 5.5 replies of up to ~16K tokens; a step's own "timeout" overrides it.
+_ANTHROPIC_DEFAULT_TIMEOUT_S = 180.0
+
+
+def _get_anthropic(key_env: str, timeout: float = None) -> "Anthropic | None":
+    """Native Anthropic client (PD-2). Unlike _get_groq()/_get_gemini() it
+    reads the key through the model catalog (`api_key()`), the one reader of
+    key variables from PV-01 on.
+
+    max_retries=0 is REQUIRED: this module already retries (and rotates keys
+    and steps); the SDK's own retries on top would multiply attempts and
+    cost, and would hide 429s from the retry/cooldown logic that needs to
+    see them. Returns None when the key is unset, like the other getters, so
+    the chain walker skips the step."""
+    key = _model_catalog.api_key(key_env)
+    if not key:
+        return None
+    effective_timeout = timeout if timeout is not None else _ANTHROPIC_DEFAULT_TIMEOUT_S
+    cache_key = ("anthropic", key_env, effective_timeout)
+    if cache_key not in _client_cache:
+        _client_cache[cache_key] = Anthropic(
+            api_key=key, timeout=effective_timeout, max_retries=0)
+    return _client_cache[cache_key]
+
+
 def _get_huggingface(key_env: str, timeout: float = None) -> OpenAI:
     """Same trick again, pointed at HF's Inference Providers router. Note
     this is a genuinely different HF product surface than
@@ -1314,12 +1366,188 @@ class _EmptyReasoningBudgetError(RuntimeError):
             "reasoning_tokens", None,
         )
         super().__init__(
-            f"openrouter model '{model}' returned empty text with "
+            f"model '{model}' returned empty text with "
             f"finish_reason=length (reasoning_tokens={reasoning_tokens!r}, "
             f"full usage={usage!r}) -- entire max_tokens budget was likely "
             f"consumed by hidden reasoning; caller should retry with a "
             f"larger max_tokens"
         )
+
+
+# --------------------------------------------------------------------------
+# PV-02 -- native Anthropic step (claude-haiku-5-5), see the provider
+# consolidation guide section 4.3. Nothing in any chain selects it yet.
+#
+# What Haiku 5.5 does NOT accept, so this path never sends it: temperature,
+# top_p, top_k, and an assistant-message prefill (all are HTTP 400). Effort
+# goes in output_config={"effort": ...}; thinking is adaptive and its blocks
+# come back empty unless a summary is requested, so ONLY blocks whose type is
+# "text" are read. Prompts over 100,000 tokens (cache reads and writes
+# included) are billed at the higher rate for the whole request -- that is
+# priced in PV-06, and routed away from in PV-10 (LONG_PROMPT_EST_TOKENS).
+# --------------------------------------------------------------------------
+
+_ANTHROPIC_EFFORTS = ("low", "medium", "high")
+_ANTHROPIC_DEFAULT_EFFORT = "medium"  # until PV-08 sets step["effort"] from the run mode
+
+# Extra output budget for hidden thinking at each effort. STARTING GUESSES,
+# the same numbers PV-08 uses for REASONING_HEADROOM; PV-19 measures the real
+# reasoning tokens and corrects them. Thinking tokens are billed as output
+# and come out of max_tokens, so without this room a medium/high call can
+# end with an empty text block.
+_ANTHROPIC_THINKING_HEADROOM = {"low": 0, "medium": 2048, "high": 6144}
+
+_ANTHROPIC_JSON_INSTRUCTION = "Respond with one JSON object and nothing else."
+
+# Messages API stop_reason -> the finish_reason strings the rest of this
+# module already understands (_handle_finish_reason() continues on "length").
+_ANTHROPIC_STOP_REASON_MAP = {
+    "end_turn": "stop",
+    "stop_sequence": "stop",
+    "max_tokens": "length",
+    "tool_use": "tool_calls",
+}
+_anthropic_unknown_stop_reasons_logged: set = set()
+
+
+def _anthropic_effort(step: "dict | None") -> str:
+    """The effort for an Anthropic step: step["effort"] when it is one of
+    low/medium/high (PV-08 puts it there), otherwise medium."""
+    effort = (step or {}).get("effort")
+    return effort if effort in _ANTHROPIC_EFFORTS else _ANTHROPIC_DEFAULT_EFFORT
+
+
+def _catalog_max_output_tokens(provider: str, model: str) -> "int | None":
+    """The catalog's max_output_tokens for a provider/model id, or None for
+    a model the catalog does not know."""
+    for spec in _model_catalog.MODELS.values():
+        if spec["provider"] == provider and spec["id"] == model:
+            return spec["max_output_tokens"]
+    return None
+
+
+class _AnthropicUsage:
+    """Anthropic's usage object re-shaped like the OpenAI-compatible one every
+    consumer in this module (and eo/usage_ledger, eo/credits) already reads.
+
+    Anthropic reports cache reads and writes SEPARATELY from input_tokens, so
+    prompt_tokens here is the TOTAL prompt (input + cache writes + cache
+    reads) and the cache-read part is exposed as
+    prompt_tokens_details.cached_tokens -- exactly the adaptation eo/credits.py
+    documents. The total also drives Haiku's 100,000-token billing threshold.
+    Thinking tokens are already inside output_tokens; they are surfaced as
+    completion_tokens_details.reasoning_tokens for the [TIMING] diagnostic."""
+
+    def __init__(self, usage):
+        def _n(name):
+            value = getattr(usage, name, None)
+            return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+        self.input_tokens = _n("input_tokens")
+        self.cache_creation_input_tokens = _n("cache_creation_input_tokens")
+        self.cache_read_input_tokens = _n("cache_read_input_tokens")
+        self.output_tokens = _n("output_tokens")
+        self.prompt_tokens = (self.input_tokens + self.cache_creation_input_tokens
+                              + self.cache_read_input_tokens)
+        self.completion_tokens = self.output_tokens
+        self.total_tokens = self.prompt_tokens + self.completion_tokens
+        self.prompt_tokens_details = type(
+            "PromptTokensDetails", (), {"cached_tokens": self.cache_read_input_tokens})()
+        details = getattr(usage, "output_tokens_details", None)
+        thinking = getattr(details, "thinking_tokens", None) if details is not None else None
+        self.completion_tokens_details = type(
+            "CompletionTokensDetails", (),
+            {"reasoning_tokens": thinking if isinstance(thinking, int) else None})()
+
+    def __repr__(self):
+        return (f"_AnthropicUsage(prompt={self.prompt_tokens}, "
+                f"cache_read={self.cache_read_input_tokens}, "
+                f"output={self.completion_tokens})")
+
+
+def _anthropic_text(message) -> str:
+    """Concatenated text of the content blocks whose type is "text". Thinking
+    (and every other block type) is ignored."""
+    parts = []
+    for block in getattr(message, "content", None) or []:
+        if getattr(block, "type", None) == "text":
+            parts.append(getattr(block, "text", "") or "")
+    return "".join(parts).strip()
+
+
+def _anthropic_finish_reason(stop_reason) -> str:
+    """Maps stop_reason to this module's finish_reason vocabulary. Anything
+    unrecognised (refusal, pause_turn, model_context_window_exceeded, ...)
+    becomes "stop" and is logged once per reason."""
+    mapped = _ANTHROPIC_STOP_REASON_MAP.get(stop_reason)
+    if mapped is not None:
+        return mapped
+    if stop_reason not in _anthropic_unknown_stop_reasons_logged:
+        _anthropic_unknown_stop_reasons_logged.add(stop_reason)
+        print(f"  [llm_client] anthropic stop_reason {stop_reason!r} has no mapping; "
+              f"treating it as 'stop' (logged once per reason).")
+    return "stop"
+
+
+def _anthropic_request_kwargs(model: str, system_prompt: str, user_content: str,
+                              max_tokens, effort: str, json_mode: bool) -> dict:
+    """The one place the Messages API request is built, shared by the
+    blocking and streaming paths. Deliberately has NO temperature, top_p,
+    top_k or assistant prefill (Haiku 5.5 rejects them) and no `thinking`
+    parameter (adaptive is the default)."""
+    system = system_prompt or ""
+    if json_mode:
+        system = f"{system}\n\n{_ANTHROPIC_JSON_INSTRUCTION}" if system else _ANTHROPIC_JSON_INSTRUCTION
+    kwargs = {
+        "model": model,
+        "max_tokens": max_tokens or DEFAULT_MAX_TOKENS,
+        "messages": [{"role": "user", "content": user_content}],
+        "output_config": {"effort": effort if effort in _ANTHROPIC_EFFORTS
+                          else _ANTHROPIC_DEFAULT_EFFORT},
+    }
+    if system:
+        kwargs["system"] = system
+    return kwargs
+
+
+def _call_anthropic_step(client, model: str, system_prompt: str, user_content: str,
+                         max_tokens: int = None, effort: str = _ANTHROPIC_DEFAULT_EFFORT,
+                         json_mode: bool = False):
+    """Blocking native-Anthropic call. Returns the same 4-tuple every step
+    function returns, (text, usage, finish_reason, headroom_headers); the
+    last element is always None (rate limits are the balancer's job from
+    PV-14 on, not response headers').
+
+    A reply with no text and finish_reason "length" means thinking used the
+    whole budget; it raises _EmptyReasoningBudgetError so the dispatch
+    closure in _walk_chain_once() retries once with a larger budget instead
+    of returning an empty string as if it were an answer."""
+    kwargs = _anthropic_request_kwargs(model, system_prompt, user_content,
+                                       max_tokens, effort, json_mode)
+    message = client.messages.create(**kwargs)
+    text = _anthropic_text(message)
+    usage = _AnthropicUsage(getattr(message, "usage", None))
+    finish_reason = _anthropic_finish_reason(getattr(message, "stop_reason", None))
+    if not text and finish_reason == "length":
+        raise _EmptyReasoningBudgetError(model=model, usage=usage, finish_reason=finish_reason)
+    return text, usage, finish_reason, None
+
+
+def _stream_anthropic_step(client, model: str, system_prompt: str, user_content: str,
+                           max_tokens, effort: str, json_mode: bool, on_text):
+    """Streaming twin of _call_anthropic_step(): calls on_text(delta) for each
+    text delta and returns (usage, finish_reason) once the stream ends. Uses
+    messages.stream() as a context manager, so the HTTP stream is closed on
+    every exit including an exception or a cancelled run."""
+    kwargs = _anthropic_request_kwargs(model, system_prompt, user_content,
+                                       max_tokens, effort, json_mode)
+    with client.messages.stream(**kwargs) as stream:
+        for delta in stream.text_stream:
+            if delta:
+                on_text(delta)
+        final = stream.get_final_message()
+    return (_AnthropicUsage(getattr(final, "usage", None)),
+            _anthropic_finish_reason(getattr(final, "stop_reason", None)))
 
 
 # --------------------------------------------------------------------------
@@ -2288,6 +2516,21 @@ _REASONING_MODEL_HINTS = ("qwen3.6", "qwen/qwen3.6", "-thinking", "r1", "deepsee
 _MAX_TOKENS_SAFETY_MARGIN = 1500
 
 
+def _anthropic_max_tokens_for(model: str, step: "dict | None") -> int:
+    """PV-02: the max_tokens budget for an Anthropic step. The caller's
+    step["max_tokens"] (or DEFAULT_MAX_TOKENS) plus room for hidden thinking
+    at the step's effort (_ANTHROPIC_THINKING_HEADROOM), never above the
+    catalog's max_output_tokens for the model. The catalog figure is a
+    CEILING, not the default: Anthropic output-token rate limits are
+    estimated from max_tokens at dispatch, and a non-streaming request with
+    a huge max_tokens is slower to time out. A model the catalog does not
+    know gets no ceiling."""
+    base = (step or {}).get("max_tokens") or DEFAULT_MAX_TOKENS
+    budget = base + _ANTHROPIC_THINKING_HEADROOM.get(_anthropic_effort(step), 0)
+    ceiling = _catalog_max_output_tokens("anthropic", model)
+    return min(budget, ceiling) if ceiling else budget
+
+
 def _max_tokens_for(provider: str, model: str, step: dict) -> int:
     """Resolves the max_tokens budget for one chain step. An explicit
     step["max_tokens"] (set by the caller's chain definition) always
@@ -2307,6 +2550,8 @@ def _max_tokens_for(provider: str, model: str, step: dict) -> int:
 
     See the Root Cause A comment above _MAX_CONTINUATIONS for why this
     function exists in the first place."""
+    if provider == "anthropic":
+        return _anthropic_max_tokens_for(model, step)
     explicit = step.get("max_tokens") if step else None
     if explicit:
         return explicit
@@ -3649,6 +3894,7 @@ def _walk_chain_once(system_prompt: str, user_content: str, chain: list, agent_n
             "mistral": _get_mistral, "gemini": _get_gemini,
             "huggingface": _get_huggingface,
             "openrouter": _get_openrouter,  # OR-1a
+            "anthropic": _get_anthropic,  # PV-02
         }.get(provider)
         if getter is None:
             raise ValueError(f"[{agent_name}] Unknown provider '{provider}' in chain.")
@@ -3675,8 +3921,34 @@ def _walk_chain_once(system_prompt: str, user_content: str, chain: list, agent_n
         # the ceiling that just produced an empty response" should scale
         # from that shrunk value, not silently discard the shrink and
         # jump back to 4x the pre-shrink number.
+        # PV-02: an Anthropic step goes to its own native function (the
+        # OpenAI-shaped _call_step() cannot send what Haiku 5.5 needs and
+        # would send what it rejects). Effort and json_mode come from the
+        # step; the empty-text-after-thinking retry below applies to it too,
+        # capped at the model's real output limit.
+        _anthropic_effort_for_step = _anthropic_effort(step)
+        _anthropic_json_mode = bool(step.get("json_mode", False))
+
         def _call_fn(prompt_for_step, _max_tokens=None, _client=client, _model=model, _mt=_max_tok, _provider=provider):
             active_mt = _max_tokens if _max_tokens is not None else _mt
+            if _provider == "anthropic":
+                try:
+                    return _call_anthropic_step(_client, _model, system_prompt, prompt_for_step,
+                                                max_tokens=active_mt,
+                                                effort=_anthropic_effort_for_step,
+                                                json_mode=_anthropic_json_mode)
+                except _EmptyReasoningBudgetError:
+                    _retry_mt = active_mt * 4
+                    _cap = _catalog_max_output_tokens(_provider, _model)
+                    if _cap:
+                        _retry_mt = min(_retry_mt, _cap)
+                    print(f"  [{agent_name}] {label} returned empty text "
+                          f"(thinking used the whole budget) — retrying once with "
+                          f"max_tokens={_retry_mt} instead of {active_mt}.")
+                    return _call_anthropic_step(_client, _model, system_prompt, prompt_for_step,
+                                                max_tokens=_retry_mt,
+                                                effort=_anthropic_effort_for_step,
+                                                json_mode=_anthropic_json_mode)
             try:
                 return _call_step(_client, _model, system_prompt, prompt_for_step,
                                    max_tokens=active_mt, provider=_provider)
@@ -4017,6 +4289,7 @@ async def _walk_chain_once_stream(system_prompt: str, user_content: str, chain: 
             "mistral": _get_mistral, "gemini": _get_gemini,
             "huggingface": _get_huggingface,
             "openrouter": _get_openrouter,  # OR-1c-stream
+            "anthropic": _get_anthropic,  # PV-02
         }.get(provider)
         if getter is None:
             raise ValueError(f"[{agent_name}] Unknown provider '{provider}' in chain.")
@@ -4054,6 +4327,23 @@ async def _walk_chain_once_stream(system_prompt: str, user_content: str, chain: 
             # generate_text() now uses -- this streaming path had the
             # identical "max_tokens never set" gap.
             _stream_max_tokens = _max_tokens_for(provider, model, step)
+            if provider == "anthropic":
+                # PV-02: native Anthropic stream (messages.stream()); same
+                # queue protocol as the OpenAI-shaped path below, same two
+                # error branches. usage comes from the final message, so no
+                # stream_options / TypeError fallback is needed here.
+                try:
+                    _a_usage, _a_finish = _stream_anthropic_step(
+                        client, model, system_prompt, user_content, _stream_max_tokens,
+                        _anthropic_effort(step), bool(step.get("json_mode", False)),
+                        lambda _delta: loop.call_soon_threadsafe(
+                            chunk_queue.put_nowait, ("chunk", _delta)))
+                    loop.call_soon_threadsafe(chunk_queue.put_nowait, ("done", (_a_usage, _a_finish)))
+                except _TRANSIENT_ERRORS as exc:
+                    loop.call_soon_threadsafe(chunk_queue.put_nowait, ("error", exc))
+                except Exception as exc:
+                    loop.call_soon_threadsafe(chunk_queue.put_nowait, ("error", exc))
+                return
             # OR-1c-stream: see docstring point 6 -- suppress reasoning-
             # token spend for openrouter steps the same way _call_step()
             # does for the non-streaming path. `create_kwargs` built once
@@ -4153,7 +4443,7 @@ async def _walk_chain_once_stream(system_prompt: str, user_content: str, chain: 
                 # fall through to the next chain step (Fix-A's own "before
                 # first chunk" scope, see docstring point 2) instead of
                 # ending the stream having yielded nothing at all.
-                if provider == "openrouter" and not started and finish_reason == "length":
+                if provider in ("openrouter", "anthropic") and not started and finish_reason == "length":
                     print(f"  [{agent_name}] {label} yielded no output before "
                           f"exhausting its budget (reasoning-token burn) -- "
                           f"falling back to next in chain instead of ending "

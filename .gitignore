@@ -41,3 +41,5 @@ backend/data
 
 backend/.env.bak-*
 graphify-out/
+.venv/
+backend/.venv/

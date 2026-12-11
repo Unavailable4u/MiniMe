@@ -1,0 +1,1280 @@
+diff --git a/PATCHES.md b/PATCHES.md
+index 4ca0376..dea9f9e 100644
+--- a/PATCHES.md
++++ b/PATCHES.md
+@@ -254,6 +254,45 @@ New names, not created yet: `PROD_GROQ_120B_KEY_1`, `PROD_GROQ_20B_KEY_1`, `PROD
+ 6. **A shallow clone cannot scan history.** If `git rev-parse --is-shallow-repository` prints `true`, run
+    `git fetch --unshallow` before the secrets scan.
+ 
++## PV-01 notes (model catalog)
++
++Adds `backend/eo/model_catalog.py`, `backend/tests/unit/test_model_catalog.py` and the Appendix C names in
++`backend/.env.example` (appended, nothing removed). Nothing imports the catalog yet except its test.
++
++1. **Groq has no `base_url` to copy.** The guide says to copy each `base_url` from `_get_groq` and `_get_gemini`.
++   `_get_gemini` uses `GEMINI_BASE_URL` (copied); `_get_groq` builds `Groq(api_key=...)` with no URL, so the catalog
++   holds the groq SDK's own default (`https://api.groq.com`, groq 1.5.0). A unit test pins both URLs, so a drift fails.
++2. **One field beyond the guide: `context_window`** on every model. The `long` slot says gpt-oss-120b is usable "only if it
++   fits"; PV-10 needs the number to decide that, and it was on the same provider pages.
++3. **Limits were checked on the providers' own pages on 2026-12-10**, and the sources are written beside the numbers in
++   the file. Two values carry an `UNVERIFIED` note: Haiku 5.5's max output (the page says "128K tokens", so the file uses
++   the conservative 128,000, not 131,072) and Gemini's OpenAI-compatible `response_format` JSON mode (Google's page confirms
++   native structured outputs only; the current code already sends it to Gemini steps). The fetch tool served stored copies
++   dated 2026-12-08 (Groq) and 2026-11-02 (Gemini), so re-read those two pages on the day you go live.
++4. **`ROLE_TO_SLOT` and `ROLE_EFFORT_CLASS` start empty.** `ROLE_TO_SLOT` is filled by PV-11, as the guide says. The guide
++   recommends marking the Panel `heavy`, but the Panel names its calls with free-form `agent_name` strings
++   (`"EO Panel (<label>)"`), not role keys, so that entry waits until PV-08/PV-11 know the real key.
++5. **Choices the guide leaves open.** The vote slots rotate (`vote-a` 120b first, `vote-b` Haiku first, `vote-c` Gemini
++   first, the rest after, gpt-oss-20b in the tail). An unknown run mode falls back to the `auto` row with one warning. An
++   unknown slot given to `resolve_legacy_key_env` is treated as no slot. Warnings are logged once per distinct role,
++   mode, retired key name or stored step, so a loop cannot flood the log.
++6. **`resolve_legacy_step` goes slightly beyond the guide's sentence.** For a step outside the catalog it returns the
++   slot's primary step and carries `timeout`, `json_mode` (only if the new model supports it) and `max_tokens` (capped at
++   the new model's limit) over, because dropping `json_mode` would silently turn JSON answers into prose. For a step
++   already in the catalog it keeps every field and only swaps a `key_env` that is not a key of its pool.
++7. **Tests:** 364 new, all green. Full suite on Python 3.12: **7,915 passed, 0 failed, 107 skipped, 9 xfailed** (the
++   7,551 baseline plus the 364 new). A mutation check (nine deliberate breakages: no tail rule, name-sorted keys, wrong
++   Groq pool for `fast`, wrong Gemini `min`, drifted base URL, an `llm_client` import, no whitespace strip, a raising
++   unknown role, a literal `PROD_` read) failed the tests every time.
++8. **A flaky test that already exists: `tests/integration/test_hello_run_e2e.py::test_a_message_gets_a_streamed_reply_and_one_ledger_row`.**
++   It failed once in the first full run of PV-01 (the assistant message was not in the buffer yet) and passed in the
++   next full run. Cause, from `codeagent/hello.py` `_turn`: the reply is sent to the device (`text_done` and `usage`,
++   lines 265 to 268) BEFORE it is appended to the buffer (line 269, in a thread), but the test reads the buffer as soon
++   as the client has the reply, so it can read too early, more often on a busy machine. It does not touch the catalog.
++   Not fixed here, because the guide's patches do not own it; if it fails for you, rerun it before suspecting a patch.
++   Also: that test file imports `m2c` on line 19, before the testkit that puts `m2c/src` on the path (line 23), so it
++   only works when another test imported the testkit first. Run alone it needs `PYTHONPATH=../m2c/src`.
++
+ ## Deletions
+ 
+ Every deletion is listed here by file, with the date and the commit. None yet.
+diff --git a/backend/.env.example b/backend/.env.example
+index ee4837a..a78b8a5 100644
+--- a/backend/.env.example
++++ b/backend/.env.example
+@@ -494,4 +494,38 @@ DIGIKEY_CLIENT_SECRET=
+ MOUSER_API_KEY=
+ 
+ DEVICE_JWT_SECRET=
+-RUN_BUFFER_SECRET=
+\ No newline at end of file
++RUN_BUFFER_SECRET=
++
++# =============================================================================
++# Provider consolidation (provider_consolidation_guide.md, PV-01). Names only.
++# The retired free-tier names above stay until PV-18 (and PV-20 for the rollback
++# ones); nothing reads the names below yet except eo/model_catalog.py.
++# =============================================================================
++
++# --- LLM key pools. Production keys must be PAID-tier keys, ONE KEY PER ORGANISATION OR PROJECT. ---
++# To add capacity later, add the next number (for example PROD_GROQ_120B_KEY_2); no code change.
++PROD_GROQ_120B_KEY_1=
++PROD_GROQ_20B_KEY_1=
++PROD_GEMINI_KEY_1=
++PROD_ANTHROPIC_KEY_1=
++
++# --- Web search (the only search provider) ---
++PERPLEXITY_API_KEY=
++
++# --- Dev / eval / CI only (FREE-tier keys). Never set MINIME_USE_DEV_KEYS in production ---
++MINIME_USE_DEV_KEYS=
++DEV_GROQ_API_KEY=
++DEV_GEMINI_API_KEY=
++DEV_ANTHROPIC_API_KEY=
++
++# --- Rate-limit balancer tuning (not secrets) ---
++LLM_TARGET_FRACTION=0.7
++LLM_ACQUIRE_WAIT_S=4
++LLM_ACQUIRE_WAIT_LAST_S=20
++LLM_RETRY_AFTER_MAX_S=8
++LLM_PROCESS_SHARE=1.0
++
++# --- Other tuning (not secrets) ---
++EMBED_THREADS=2
++EMBEDDING_BACKEND=local
++SEARCH_BACKEND=perplexity
+diff --git a/backend/eo/model_catalog.py b/backend/eo/model_catalog.py
+new file mode 100644
+index 0000000..7ad90fb
+--- /dev/null
++++ b/backend/eo/model_catalog.py
+@@ -0,0 +1,500 @@
++"""
++eo/model_catalog.py -- PV-01 of the provider consolidation
++(provider_consolidation_guide.md, sections 2, 4.1, 4.5, Appendix B).
++
++The ONE place that names a model, a provider, a key pool, a preferred order
++of models, a reasoning-effort level or a production key variable. After
++PV-11 no other module writes any of those.
++
++Pure data and pure functions. This module imports only the standard library.
++It must NEVER import utils.llm_client, eo.registry or eo.dynamic_chain: those
++modules will import this one (PV-09 onward), so doing it the other way round
++would create an import cycle.
++
++Nothing imports this module yet (PV-01 is additive); only its unit test does.
++
++Key rules (guide section 6):
++  * No key VALUE appears here or in git. Only variable NAMES.
++  * `api_key()` and `pool_keys()` are the only readers of key variables.
++  * Exact model IDs. No aliases, no "-latest", no "openrouter/free".
++  * A slot is a PREFERRED order, never a pin: every slot's chain ends with
++    every other model in the catalog (the "tail rule", PD-11).
++  * Unknown ROLES never raise (they run on the `work` slot with one warning).
++    Unknown key names, slots, pools and models DO raise KeyError, because
++    those are typos, not run-time variation.
++"""
++from __future__ import annotations
++
++import logging
++import os
++import re
++
++_logger = logging.getLogger("eo.model_catalog")
++
++# ---------------------------------------------------------------------------
++# Providers
++# ---------------------------------------------------------------------------
++# kind "openai_compat": called through an OpenAI-shaped client (generic path
++#   in llm_client.py, PD-10). kind "anthropic": native `anthropic` SDK (PD-2,
++#   PV-02). kind "search": not a chat provider (PD-7, PV-05).
++#
++# base_url values:
++#   gemini -- copied from GEMINI_BASE_URL in utils/llm_client.py (a unit test
++#     keeps the two equal).
++#   groq   -- `_get_groq()` in llm_client.py builds `Groq(api_key=...)` with NO
++#     base_url, so there was nothing to copy. This is the groq SDK's own
++#     default (groq 1.5.0), pinned by a unit test. The native Groq SDK stays
++#     the client for now; the URL is recorded so a future OpenAI-shaped client
++#     can use `<base_url>/openai/v1`.
++PROVIDERS = {
++    "groq": {"kind": "openai_compat", "base_url": "https://api.groq.com"},
++    "gemini": {
++        "kind": "openai_compat",
++        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
++    },
++    "anthropic": {"kind": "anthropic"},
++    "perplexity": {"kind": "search"},
++}
++
++# ---------------------------------------------------------------------------
++# Key pools (guide 4.1). One key per ORGANISATION (Groq, Anthropic) or Google
++# Cloud PROJECT (Gemini); the pool grows by adding the next number, no code
++# change. Dev/eval/CI use one free-tier key per provider (MINIME_USE_DEV_KEYS).
++# ---------------------------------------------------------------------------
++POOLS = {
++    "groq-120b": {
++        "provider": "groq",
++        "key_prefix": "PROD_GROQ_120B_KEY_",
++        "dev_key_env": "DEV_GROQ_API_KEY",
++    },
++    "groq-20b": {
++        "provider": "groq",
++        "key_prefix": "PROD_GROQ_20B_KEY_",
++        "dev_key_env": "DEV_GROQ_API_KEY",
++    },
++    "gemini": {
++        "provider": "gemini",
++        "key_prefix": "PROD_GEMINI_KEY_",
++        "dev_key_env": "DEV_GEMINI_API_KEY",
++    },
++    "anthropic": {
++        "provider": "anthropic",
++        "key_prefix": "PROD_ANTHROPIC_KEY_",
++        "dev_key_env": "DEV_ANTHROPIC_API_KEY",
++    },
++}
++
++PERPLEXITY_KEY_ENV = "PERPLEXITY_API_KEY"
++USE_DEV_KEYS_ENV = "MINIME_USE_DEV_KEYS"
++
++# ---------------------------------------------------------------------------
++# Models (PD-1). The insertion order below is the FIXED order used for the
++# tail rule, so do not reorder it casually.
++#
++# max_output_tokens / context_window sources, read 2026-12-10:
++#   gpt-oss-120b   console.groq.com/docs/model/openai/gpt-oss-120b
++#                  (context 131,072; max output 65,536; JSON Object Mode and
++#                  JSON Schema Mode listed). The fetch tool served a stored
++#                  copy dated 2026-12-08.
++#   gpt-oss-20b    console.groq.com/docs/model/openai/gpt-oss-20b (same figures)
++#   haiku-5-5      platform.claude.com/docs/en/models/haiku-5-5/overview
++#                  (1M context; max output "128K tokens"; model ID
++#                  claude-haiku-5-5).
++#   gemini-3-1-flash-lite
++#                  ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-lite
++#                  (stable, not preview; input 1,048,576; output 65,536).
++#                  Stored copy dated 2026-11-02.
++#
++# supports_json_mode means: the OpenAI-shaped `response_format={"type":
++# "json_object"}` that llm_client.py sends for a step with "json_mode": True.
++# The Anthropic native path has no such parameter (PV-02 handles JSON there).
++# ---------------------------------------------------------------------------
++MODELS = {
++    "gpt-oss-120b": {
++        "provider": "groq",
++        "pool": "groq-120b",
++        "id": "openai/gpt-oss-120b",
++        "max_output_tokens": 65_536,
++        "context_window": 131_072,
++        "supports_json_mode": True,
++    },
++    "gpt-oss-20b": {
++        "provider": "groq",
++        "pool": "groq-20b",
++        "id": "openai/gpt-oss-20b",
++        "max_output_tokens": 65_536,
++        "context_window": 131_072,
++        "supports_json_mode": True,
++    },
++    "haiku-5-5": {
++        "provider": "anthropic",
++        "pool": "anthropic",
++        "id": "claude-haiku-5-5",
++        # The page says "128K tokens"; the exact count is UNVERIFIED, so this
++        # is the conservative reading (128,000), not 131,072.
++        "max_output_tokens": 128_000,
++        "context_window": 1_000_000,
++        "supports_json_mode": False,
++    },
++    "gemini-3-1-flash-lite": {
++        "provider": "gemini",
++        "pool": "gemini",
++        "id": "gemini-3.1-flash-lite",
++        "max_output_tokens": 65_536,
++        "context_window": 1_048_576,
++        # UNVERIFIED: Google's page confirms structured outputs through the
++        # native API (response_mime_type); it does not mention the OpenAI-
++        # compatible `response_format` json_object that llm_client.py sends.
++        # The current code already sends it to Gemini steps.
++        "supports_json_mode": True,
++    },
++}
++
++# ---------------------------------------------------------------------------
++# Slots (guide 4.1): a PREFERRED order of MODELS keys, never a pin.
++# The vote slots rotate so each of the three families is first for its own
++# letter; the remaining models (including gpt-oss-20b) follow via the tail.
++# ---------------------------------------------------------------------------
++SLOTS = {
++    "fast": ["gpt-oss-20b", "gemini-3-1-flash-lite", "gpt-oss-120b"],
++    "work": ["gpt-oss-120b", "haiku-5-5", "gemini-3-1-flash-lite"],
++    "code": ["haiku-5-5", "gpt-oss-120b", "gemini-3-1-flash-lite"],
++    # Chosen by prompt size (LONG_PROMPT_EST_TOKENS). gpt-oss-120b is only
++    # usable when the prompt fits its context_window; that check is made at
++    # chain-build time (PV-10), not here.
++    "long": ["gemini-3-1-flash-lite", "gpt-oss-120b"],
++    "vote-a": ["gpt-oss-120b", "haiku-5-5", "gemini-3-1-flash-lite"],
++    "vote-b": ["haiku-5-5", "gemini-3-1-flash-lite", "gpt-oss-120b"],
++    "vote-c": ["gemini-3-1-flash-lite", "gpt-oss-120b", "haiku-5-5"],
++}
++DEFAULT_SLOT = "work"
++
++# Over this many ESTIMATED prompt tokens a call goes to the `long` slot (guide
++# 4.3: Haiku 5.5 counts ~30% more tokens than the repo's character-ratio
++# estimate). Re-calibrate in PV-19 from logged input_tokens.
++LONG_PROMPT_EST_TOKENS = 75_000
++# Haiku 5.5 bills the WHOLE request at the higher rate above this many prompt
++# tokens, and cache reads and writes count toward it (guide 4.3).
++ANTHROPIC_PROMPT_BILLING_THRESHOLD = 100_000
++
++# Role name -> slot. Empty on purpose: PV-11 fills it as it moves each agent
++# off its hardcoded chain. Roles missing here run on DEFAULT_SLOT.
++ROLE_TO_SLOT: dict = {}
++
++# ---------------------------------------------------------------------------
++# Reasoning effort (guide 4.5). Data only; PV-08 wires it in.
++# ---------------------------------------------------------------------------
++RUN_MODES = ("fast", "simple", "auto", "expert", "beast")
++DEFAULT_RUN_MODE = "auto"  # a call made outside any run has no mode
++EFFORT_CLASSES = ("light", "standard", "heavy")
++EFFORT_LEVELS = ("min", "low", "medium", "high")
++
++# Starting values, to be tuned with the evals in PV-19.
++EFFORT_TABLE = {
++    "fast":   {"light": "min",    "standard": "min",    "heavy": "low"},
++    "simple": {"light": "min",    "standard": "low",    "heavy": "low"},
++    "auto":   {"light": "low",    "standard": "low",    "heavy": "medium"},
++    "expert": {"light": "low",    "standard": "medium", "heavy": "high"},
++    "beast":  {"light": "medium", "standard": "high",   "heavy": "high"},
++}
++
++# The class of a role follows its slot unless ROLE_EFFORT_CLASS overrides it.
++SLOT_EFFORT_CLASS = {
++    "fast": "light",
++    "work": "standard",
++    "long": "standard",
++    "code": "heavy",
++    "vote-a": "heavy",
++    "vote-b": "heavy",
++    "vote-c": "heavy",
++}
++# Overrides by role name. Empty on purpose: the guide recommends marking the
++# Panel `heavy`, but the Panel names its calls with free-form agent_name
++# strings ("EO Panel (<label>)"), not role keys, so PV-08/PV-11 add the entry
++# once the real role key is known.
++ROLE_EFFORT_CLASS: dict = {}
++
++# Abstract level -> the provider's own parameter value (guide 4.5).
++# Groq's gpt-oss accepts only low/medium/high (there is no "none"); Gemini
++# 3.x cannot switch thinking off, its lowest level is "minimal"; Haiku 5.5
++# takes low/medium/high through output_config={"effort": ...}.
++EFFORT_PARAM = {
++    "groq":      {"min": "low",     "low": "low", "medium": "medium", "high": "high"},
++    "anthropic": {"min": "low",     "low": "low", "medium": "medium", "high": "high"},
++    "gemini":    {"min": "minimal", "low": "low", "medium": "medium", "high": "high"},
++}
++
++# ---------------------------------------------------------------------------
++# Warn-once bookkeeping (a hot loop must not flood the log)
++# ---------------------------------------------------------------------------
++_WARNED: set = set()
++
++
++def _warn_once(key, message, *args) -> None:
++    key = repr(key)
++    if key in _WARNED:
++        return
++    _WARNED.add(key)
++    _logger.warning(message, *args)
++
++
++# ---------------------------------------------------------------------------
++# Slots and chains
++# ---------------------------------------------------------------------------
++
++def tail_models(slot: str) -> list:
++    """Every catalog model that is NOT in the slot's own list, in the fixed
++    order of MODELS. This is the tail rule (PD-11): after a slot's own
++    models, every other model follows as a last resort. KeyError on a slot
++    that does not exist."""
++    own = SLOTS[slot]
++    return [key for key in MODELS if key not in own]
++
++
++def slot_for_role(role) -> str:
++    """The slot a role runs on. An unknown role (or anything that is not a
++    string) returns DEFAULT_SLOT and logs ONE warning per distinct role; it
++    never raises (PD-11)."""
++    slot = ROLE_TO_SLOT.get(role) if isinstance(role, str) else None
++    if slot in SLOTS:
++        return slot
++    _warn_once(("role", role), "model_catalog: role %r has no slot; using %r", role, DEFAULT_SLOT)
++    return DEFAULT_SLOT
++
++
++def effort_class(slot: str, role=None) -> str:
++    """`light`, `standard` or `heavy` for a call: the role's override if it
++    has one, otherwise the class of its slot."""
++    override = ROLE_EFFORT_CLASS.get(role) if isinstance(role, str) else None
++    if override in EFFORT_CLASSES:
++        return override
++    return SLOT_EFFORT_CLASS[slot]
++
++
++def effort_level(mode, role_class: str) -> str:
++    """Abstract level (`min`/`low`/`medium`/`high`) for a run mode and an
++    effort class. An unknown or missing mode uses DEFAULT_RUN_MODE; an
++    unknown class uses `standard`. Never raises: a call outside a run must
++    still get a sane level."""
++    name = mode.strip().lower() if isinstance(mode, str) else ""
++    row = EFFORT_TABLE.get(name)
++    if row is None:
++        if name:
++            _warn_once(("mode", name), "model_catalog: unknown run mode %r; using %r", name, DEFAULT_RUN_MODE)
++        row = EFFORT_TABLE[DEFAULT_RUN_MODE]
++    return row.get(role_class, row["standard"])
++
++
++def effort_value(level: str, model_key: str) -> str:
++    """The provider's own parameter value for an abstract level on a model,
++    e.g. ("min", "gemini-3-1-flash-lite") -> "minimal". KeyError on an
++    unknown level or model: both come from this module's own tables."""
++    return EFFORT_PARAM[MODELS[model_key]["provider"]][level]
++
++
++# ---------------------------------------------------------------------------
++# Keys (the only readers of key variables once PV-11 is done; guide rule 9)
++# ---------------------------------------------------------------------------
++
++def use_dev_keys() -> bool:
++    """True only when MINIME_USE_DEV_KEYS is exactly "1". CI, evals and local
++    dev set it; production never does."""
++    return os.environ.get(USE_DEV_KEYS_ENV, "").strip() == "1"
++
++
++def api_key(key_env: str):
++    """The value of a key variable, or None when it is unset or blank."""
++    value = os.environ.get(key_env)
++    if value is None:
++        return None
++    value = value.strip()
++    return value or None
++
++
++def pool_keys(pool: str) -> list:
++    """NAMES (never values) of the configured keys of a pool, sorted by their
++    number. Production: every variable `<key_prefix><digits>` with a non-blank
++    value. With MINIME_USE_DEV_KEYS=1: only the pool's dev key, if it is set.
++    KeyError on an unknown pool."""
++    spec = POOLS[pool]
++    if use_dev_keys():
++        return [spec["dev_key_env"]] if api_key(spec["dev_key_env"]) else []
++    pattern = re.compile("^" + re.escape(spec["key_prefix"]) + "([0-9]+)$")
++    found = []
++    for name, value in os.environ.items():
++        match = pattern.match(name)
++        if match and value.strip():
++            found.append((int(match.group(1)), name))
++    return [name for _, name in sorted(found)]
++
++
++def primary_key(pool: str) -> str:
++    """The name of the first configured key of a pool, or `<key_prefix>1`
++    when none is set, so registries and tests always have a name to hold."""
++    names = pool_keys(pool)
++    return names[0] if names else POOLS[pool]["key_prefix"] + "1"
++
++
++def perplexity_key():
++    """The Perplexity Search key, or None."""
++    return api_key(PERPLEXITY_KEY_ENV)
++
++
++# ---------------------------------------------------------------------------
++# Chains
++# ---------------------------------------------------------------------------
++
++def slot_chain(slot: str, role=None) -> list:
++    """The slot's preferred models followed by the tail, as chain steps:
++
++        {"provider", "model", "pool", "key_env", "effort_class"}
++
++    `provider`, `model` and `key_env` are the fields every existing chain step
++    carries (see eo/dynamic_chain.chain_step_for); `pool` and `effort_class`
++    are new. Per-call options (`max_tokens`, `timeout`, `json_mode`) stay with
++    the caller. `key_env` is only a HINT: from PV-14 the balancer picks the
++    key at call time. Returns fresh dicts each call. KeyError on an unknown
++    slot."""
++    cls = effort_class(slot, role)
++    steps = []
++    for key in SLOTS[slot] + tail_models(slot):
++        model = MODELS[key]
++        steps.append({
++            "provider": model["provider"],
++            "model": model["id"],
++            "pool": model["pool"],
++            "key_env": primary_key(model["pool"]),
++            "effort_class": cls,
++        })
++    return steps
++
++
++# ---------------------------------------------------------------------------
++# Legacy names (guide Appendix B) -- so a resumed run, an old Panel plan or a
++# stored `key_overrides` entry never raises KeyError after the registry shrinks
++# ---------------------------------------------------------------------------
++
++_LEGACY_GROQ = re.compile(
++    r"^(GROQ_API_KEY(_[0-9]+)?|GROQ_RESERVE_[0-9]+|SGA_GROQ_[0-9]+|EO_INSPECTOR_GROQ_KEY_[0-9]+)$"
++)
++_LEGACY_GEMINI = re.compile(r"^GEMINI_API_KEY(_[0-9]+)?$")
++_LEGACY_ANTHROPIC = re.compile(r"^ANTHROPIC_API_KEY$")
++_LEGACY_OTHER = re.compile(
++    r"^(MISTRAL_API_KEY(_[0-9]+)?"
++    r"|OPENROUTER_API_KEY_[0-9]+|OPENROUTER_RESERVE_[0-9]+|EO_PANEL_OPENROUTER_KEY"
++    r"|CLOUDFLARE_API_KEY_[0-9]+|CLOUDFLARE_ACCOUNT_ID_[0-9]+"
++    r"|CF_SCANNER_RESERVE_[0-9]+_(API_TOKEN|ACCOUNT_ID)"
++    r"|EO_PANEL_CLOUDFLARE_(API_TOKEN|ACCOUNT_ID)"
++    r"|HUGGINGFACE_API_KEY(_[0-9]+)?)$"
++)
++
++
++def _is_pool_key_name(name, pool: str) -> bool:
++    """True for a name that belongs to `pool` (production number or dev key)."""
++    if not isinstance(name, str):
++        return False
++    spec = POOLS[pool]
++    return name == spec["dev_key_env"] or bool(
++        re.match("^" + re.escape(spec["key_prefix"]) + "[0-9]+$", name)
++    )
++
++
++def _is_new_key_name(name: str) -> bool:
++    if name == PERPLEXITY_KEY_ENV:
++        return True
++    return any(_is_pool_key_name(name, pool) for pool in POOLS)
++
++
++def _first_model(slot):
++    models = SLOTS.get(slot) or SLOTS[DEFAULT_SLOT]
++    return MODELS[models[0]]
++
++
++def resolve_legacy_key_env(name: str, slot=None) -> str:
++    """Turn any key variable name into the name of a configured key of the
++    right pool (never an old name). Rules, from guide Appendix B:
++
++      * a new name (`PROD_<POOL>_KEY_<n>`, `DEV_*`, `PERPLEXITY_API_KEY`) comes
++        back unchanged;
++      * an old Groq name -> `primary_key` of the Groq pool holding the first
++        Groq model of the slot's order (`groq-20b` for `fast`, otherwise
++        `groq-120b`; `groq-120b` with no slot);
++      * an old Gemini / Anthropic name -> that provider's pool;
++      * an old Mistral, OpenRouter, Cloudflare or HuggingFace name ->
++        `primary_key` of the pool of the first model of the slot's order
++        (`groq-120b` with no slot), with one warning;
++      * anything else raises KeyError, so typos are not hidden.
++
++    An unknown `slot` is treated like no slot."""
++    if not isinstance(name, str):
++        raise KeyError(name)
++    if _is_new_key_name(name):
++        return name
++    if _LEGACY_GROQ.match(name):
++        for key in SLOTS.get(slot) or SLOTS[DEFAULT_SLOT]:
++            if MODELS[key]["provider"] == "groq":
++                return primary_key(MODELS[key]["pool"])
++        return primary_key("groq-120b")
++    if _LEGACY_GEMINI.match(name):
++        return primary_key("gemini")
++    if _LEGACY_ANTHROPIC.match(name):
++        return primary_key("anthropic")
++    if _LEGACY_OTHER.match(name):
++        pool = _first_model(slot)["pool"]
++        _warn_once(("legacy-key", name, pool),
++                   "model_catalog: retired key name %r mapped to pool %r", name, pool)
++        return primary_key(pool)
++    raise KeyError(name)
++
++
++def _model_key_for(provider, model_id):
++    """The MODELS key whose provider and exact id match, or None."""
++    for key, model in MODELS.items():
++        if model["provider"] == provider and model["id"] == model_id:
++            return key
++    return None
++
++
++def resolve_legacy_step(step, slot=None) -> dict:
++    """Make a stored chain step safe to run.
++
++    * A step whose provider/model pair is NOT in the catalog (for example
++      `qwen/qwen3.6-27b`, `mistral-medium-latest`,
++      `@cf/meta/llama-3.3-70b-instruct-fp8-fast`, `openrouter/free`) is
++      replaced by the primary step of `slot` (DEFAULT_SLOT when the slot is
++      missing or unknown), with one warning. Per-call options of the stored
++      step carry over where they still make sense: `timeout`; `json_mode`
++      when the new model supports it; `max_tokens`, capped at the new model's
++      `max_output_tokens`.
++    * A step that IS in the catalog is returned as a copy, with a `key_env`
++      that is not a key of its pool (an old name, or a key of another
++      provider) replaced by `primary_key` of the model's pool. Valid hints
++      are kept.
++
++    Never raises on a malformed step."""
++    slot_name = slot if slot in SLOTS else DEFAULT_SLOT
++    stored = step if isinstance(step, dict) else {}
++    model_key = _model_key_for(stored.get("provider"), stored.get("model"))
++
++    if model_key is None:
++        _warn_once(("step", stored.get("provider"), stored.get("model")),
++                   "model_catalog: stored step %r/%r is not in the catalog; using the primary step of slot %r",
++                   stored.get("provider"), stored.get("model"), slot_name)
++        new = slot_chain(slot_name)[0]
++        new_model = _model_key_for(new["provider"], new["model"])
++        caps = MODELS[new_model]
++        if "timeout" in stored:
++            new["timeout"] = stored["timeout"]
++        if stored.get("json_mode") and caps["supports_json_mode"]:
++            new["json_mode"] = True
++        max_tokens = stored.get("max_tokens")
++        if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
++            new["max_tokens"] = min(max_tokens, caps["max_output_tokens"])
++        return new
++
++    out = dict(stored)
++    pool = MODELS[model_key]["pool"]
++    out["pool"] = pool
++    if not _is_pool_key_name(out.get("key_env"), pool):
++        out["key_env"] = primary_key(pool)
++    return out
+diff --git a/backend/tests/unit/test_model_catalog.py b/backend/tests/unit/test_model_catalog.py
+new file mode 100644
+index 0000000..9f3bad7
+--- /dev/null
++++ b/backend/tests/unit/test_model_catalog.py
+@@ -0,0 +1,673 @@
++"""
++tests/unit/test_model_catalog.py -- PV-01 of the provider consolidation.
++
++eo/model_catalog.py is pure data plus pure functions: the one place that names
++a model, a provider, a key pool, a preferred order, an effort level or a
++production key variable. These tests pin its contract so PV-02 onward can
++build on it without re-checking it:
++
++  * the catalog is internally consistent (slots -> models -> pools -> providers);
++  * the tail rule: every slot's chain ends with EVERY catalog model exactly once;
++  * an unknown role never raises, it runs on `work` with one warning;
++  * key lookup returns NAMES in numeric order, ignores blanks, and switches to
++    the single dev key under MINIME_USE_DEV_KEYS=1;
++  * every example in guide Appendix B maps as listed, and a typo raises;
++  * the module holds no key value, reads no production key by literal name
++    anywhere in the backend, and imports only the standard library.
++
++No test calls a provider. Environment variables are cleared by an autouse
++fixture, so the results do not depend on the developer's own .env.
++"""
++import ast
++import logging
++import os
++import pathlib
++import re
++
++import pytest
++
++from eo import model_catalog as mc
++
++BACKEND = pathlib.Path(__file__).resolve().parents[2]
++CATALOG_SOURCE = (BACKEND / "eo" / "model_catalog.py").read_text(encoding="utf-8")
++
++
++@pytest.fixture(autouse=True)
++def _clean_env(monkeypatch):
++    """No key variable leaks in from the developer's shell or .env, and every
++    test starts with an empty warn-once memory."""
++    for name in list(os.environ):
++        if name.startswith(("PROD_", "DEV_")) or name in {"MINIME_USE_DEV_KEYS", "PERPLEXITY_API_KEY"}:
++            monkeypatch.delenv(name)
++    monkeypatch.setattr(mc, "_WARNED", set())
++
++
++# ---------------------------------------------------------------------------
++# Internal consistency
++# ---------------------------------------------------------------------------
++
++def test_every_slot_entry_is_a_real_model_without_duplicates():
++    assert set(mc.SLOTS) == {"fast", "work", "code", "long", "vote-a", "vote-b", "vote-c"}
++    for slot, models in mc.SLOTS.items():
++        assert models, slot
++        assert len(models) == len(set(models)), f"{slot} lists a model twice"
++        for key in models:
++            assert key in mc.MODELS, f"slot {slot} names unknown model {key!r}"
++    assert mc.DEFAULT_SLOT in mc.SLOTS
++
++
++def test_every_model_has_a_pool_and_a_provider_that_agree():
++    for key, model in mc.MODELS.items():
++        assert model["pool"] in mc.POOLS, key
++        assert model["provider"] in mc.PROVIDERS, key
++        assert mc.POOLS[model["pool"]]["provider"] == model["provider"], key
++    for name, pool in mc.POOLS.items():
++        assert pool["provider"] in mc.PROVIDERS, name
++        assert pool["key_prefix"].endswith("_KEY_"), name
++
++
++def test_models_are_pinned_to_the_four_exact_ids():
++    ids = {key: model["id"] for key, model in mc.MODELS.items()}
++    assert ids == {
++        "gpt-oss-120b": "openai/gpt-oss-120b",
++        "gpt-oss-20b": "openai/gpt-oss-20b",
++        "haiku-5-5": "claude-haiku-5-5",
++        "gemini-3-1-flash-lite": "gemini-3.1-flash-lite",
++    }
++    for model_id in ids.values():
++        assert "latest" not in model_id and "free" not in model_id  # guide rule 3
++
++
++def test_providers_and_pools_match_the_guide():
++    assert {name: spec["kind"] for name, spec in mc.PROVIDERS.items()} == {
++        "groq": "openai_compat",
++        "gemini": "openai_compat",
++        "anthropic": "anthropic",
++        "perplexity": "search",
++    }
++    assert {name: (p["key_prefix"], p["dev_key_env"]) for name, p in mc.POOLS.items()} == {
++        "groq-120b": ("PROD_GROQ_120B_KEY_", "DEV_GROQ_API_KEY"),
++        "groq-20b": ("PROD_GROQ_20B_KEY_", "DEV_GROQ_API_KEY"),
++        "gemini": ("PROD_GEMINI_KEY_", "DEV_GEMINI_API_KEY"),
++        "anthropic": ("PROD_ANTHROPIC_KEY_", "DEV_ANTHROPIC_API_KEY"),
++    }
++
++
++def test_slot_preferred_orders_match_the_guide():
++    assert mc.SLOTS["fast"] == ["gpt-oss-20b", "gemini-3-1-flash-lite", "gpt-oss-120b"]
++    assert mc.SLOTS["work"] == ["gpt-oss-120b", "haiku-5-5", "gemini-3-1-flash-lite"]
++    assert mc.SLOTS["code"] == ["haiku-5-5", "gpt-oss-120b", "gemini-3-1-flash-lite"]
++    assert mc.SLOTS["long"] == ["gemini-3-1-flash-lite", "gpt-oss-120b"]
++    # each vote slot starts with its own family, and the three differ
++    assert [mc.SLOTS[s][0] for s in ("vote-a", "vote-b", "vote-c")] == [
++        "gpt-oss-120b", "haiku-5-5", "gemini-3-1-flash-lite"]
++
++
++def test_model_limits_are_sane_positive_numbers():
++    for key, model in mc.MODELS.items():
++        assert isinstance(model["max_output_tokens"], int) and model["max_output_tokens"] > 0, key
++        assert model["max_output_tokens"] < model["context_window"], key
++        assert isinstance(model["supports_json_mode"], bool), key
++
++
++def test_constants():
++    assert mc.LONG_PROMPT_EST_TOKENS == 75_000
++    assert mc.ANTHROPIC_PROMPT_BILLING_THRESHOLD == 100_000
++    # the estimate is rougher than Haiku's own count, so it must trip first
++    assert mc.LONG_PROMPT_EST_TOKENS < mc.ANTHROPIC_PROMPT_BILLING_THRESHOLD
++
++
++# ---------------------------------------------------------------------------
++# Slots, the tail rule and chains
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize("slot", sorted(mc.SLOTS))
++def test_slot_chain_ends_with_every_catalog_model_exactly_once(slot):
++    chain = mc.slot_chain(slot)
++    ids = [step["model"] for step in chain]
++    assert len(ids) == len(set(ids)), "a model appears twice"
++    assert set(ids) == {m["id"] for m in mc.MODELS.values()}, "a model is missing"
++    # the slot's own models come first, in their preferred order
++    own = [mc.MODELS[key]["id"] for key in mc.SLOTS[slot]]
++    assert ids[: len(own)] == own
++
++
++@pytest.mark.parametrize("slot", sorted(mc.SLOTS))
++def test_tail_models_are_the_other_models_in_fixed_catalog_order(slot):
++    tail = mc.tail_models(slot)
++    assert not set(tail) & set(mc.SLOTS[slot])
++    assert set(tail) | set(mc.SLOTS[slot]) == set(mc.MODELS)
++    assert tail == [key for key in mc.MODELS if key in tail]  # catalog order
++
++
++def test_tail_models_unknown_slot_raises():
++    with pytest.raises(KeyError):
++        mc.tail_models("nope")
++    with pytest.raises(KeyError):
++        mc.slot_chain("nope")
++
++
++def test_slot_chain_step_fields():
++    step = mc.slot_chain("fast")[0]
++    assert set(step) == {"provider", "model", "pool", "key_env", "effort_class"}
++    assert step == {
++        "provider": "groq",
++        "model": "openai/gpt-oss-20b",
++        "pool": "groq-20b",
++        "key_env": "PROD_GROQ_20B_KEY_1",
++        "effort_class": "light",
++    }
++    # the three fields every existing chain step carries are present on every step
++    for slot in mc.SLOTS:
++        for s in mc.slot_chain(slot):
++            assert s["provider"] and s["model"] and s["key_env"]
++
++
++def test_slot_chain_returns_fresh_dicts():
++    first = mc.slot_chain("work")
++    first[0]["model"] = "mutated"
++    assert mc.slot_chain("work")[0]["model"] == "openai/gpt-oss-120b"
++
++
++def test_slot_chain_key_env_is_the_first_configured_key_of_the_pool(monkeypatch):
++    monkeypatch.setenv("PROD_GROQ_120B_KEY_2", "x")
++    monkeypatch.setenv("PROD_ANTHROPIC_KEY_3", "x")
++    by_model = {s["model"]: s["key_env"] for s in mc.slot_chain("work")}
++    assert by_model["openai/gpt-oss-120b"] == "PROD_GROQ_120B_KEY_2"
++    assert by_model["claude-haiku-5-5"] == "PROD_ANTHROPIC_KEY_3"
++    assert by_model["gemini-3.1-flash-lite"] == "PROD_GEMINI_KEY_1"  # nothing set: the name only
++
++
++def test_slot_chain_effort_class_follows_the_slot_and_a_role_override(monkeypatch):
++    expected = {"fast": "light", "work": "standard", "long": "standard",
++                "code": "heavy", "vote-a": "heavy", "vote-b": "heavy", "vote-c": "heavy"}
++    for slot, cls in expected.items():
++        assert {s["effort_class"] for s in mc.slot_chain(slot)} == {cls}
++    monkeypatch.setitem(mc.ROLE_EFFORT_CLASS, "panel_role", "heavy")
++    assert mc.slot_chain("work", role="panel_role")[0]["effort_class"] == "heavy"
++    assert mc.slot_chain("work", role="other_role")[0]["effort_class"] == "standard"
++
++
++def test_invalid_role_effort_override_is_ignored(monkeypatch):
++    monkeypatch.setitem(mc.ROLE_EFFORT_CLASS, "typo_role", "huge")
++    assert mc.effort_class("work", "typo_role") == "standard"
++
++
++# ---------------------------------------------------------------------------
++# Roles
++# ---------------------------------------------------------------------------
++
++def test_unknown_role_returns_work_and_warns_once(caplog):
++    with caplog.at_level(logging.WARNING, logger="eo.model_catalog"):
++        assert mc.slot_for_role("nope") == "work"
++        assert mc.slot_for_role("nope") == "work"
++    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
++    assert len(warnings) == 1 and "nope" in warnings[0].getMessage()
++
++
++def test_a_second_unknown_role_gets_its_own_warning(caplog):
++    with caplog.at_level(logging.WARNING, logger="eo.model_catalog"):
++        mc.slot_for_role("alpha")
++        mc.slot_for_role("beta")
++    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 2
++
++
++@pytest.mark.parametrize("role", [None, 5, "", ("a",), b"bytes", {"x": 1}])
++def test_slot_for_role_never_raises_on_garbage(role):
++    assert mc.slot_for_role(role) == "work"
++
++
++def test_known_role_returns_its_slot_and_a_bad_mapping_falls_back(monkeypatch, caplog):
++    monkeypatch.setitem(mc.ROLE_TO_SLOT, "reviewer", "code")
++    monkeypatch.setitem(mc.ROLE_TO_SLOT, "broken", "no-such-slot")
++    with caplog.at_level(logging.WARNING, logger="eo.model_catalog"):
++        assert mc.slot_for_role("reviewer") == "code"
++        assert mc.slot_for_role("broken") == "work"
++    assert len(caplog.records) == 1  # only the broken mapping warned
++
++
++# ---------------------------------------------------------------------------
++# Keys
++# ---------------------------------------------------------------------------
++
++def test_pool_keys_are_names_in_numeric_order(monkeypatch):
++    for n in (10, 2, 1):
++        monkeypatch.setenv(f"PROD_GROQ_120B_KEY_{n}", "value")
++    assert mc.pool_keys("groq-120b") == [
++        "PROD_GROQ_120B_KEY_1", "PROD_GROQ_120B_KEY_2", "PROD_GROQ_120B_KEY_10"]
++
++
++def test_pool_keys_ignore_blank_values_and_non_matching_names(monkeypatch):
++    monkeypatch.setenv("PROD_GROQ_120B_KEY_1", "value")
++    monkeypatch.setenv("PROD_GROQ_120B_KEY_2", "")
++    monkeypatch.setenv("PROD_GROQ_120B_KEY_3", "   ")
++    monkeypatch.setenv("PROD_GROQ_120B_KEY_X", "value")
++    monkeypatch.setenv("PROD_GROQ_120B_KEY_4_OLD", "value")
++    monkeypatch.setenv("XPROD_GROQ_120B_KEY_5", "value")
++    assert mc.pool_keys("groq-120b") == ["PROD_GROQ_120B_KEY_1"]
++
++
++def test_pools_do_not_bleed_into_each_other(monkeypatch):
++    monkeypatch.setenv("PROD_GROQ_120B_KEY_1", "a")
++    monkeypatch.setenv("PROD_GROQ_20B_KEY_1", "b")
++    monkeypatch.setenv("PROD_GEMINI_KEY_1", "c")
++    monkeypatch.setenv("PROD_ANTHROPIC_KEY_1", "d")
++    assert mc.pool_keys("groq-120b") == ["PROD_GROQ_120B_KEY_1"]
++    assert mc.pool_keys("groq-20b") == ["PROD_GROQ_20B_KEY_1"]
++    assert mc.pool_keys("gemini") == ["PROD_GEMINI_KEY_1"]
++    assert mc.pool_keys("anthropic") == ["PROD_ANTHROPIC_KEY_1"]
++
++
++def test_pool_keys_unknown_pool_raises():
++    with pytest.raises(KeyError):
++        mc.pool_keys("groq")
++
++
++def test_dev_keys_replace_the_whole_pool(monkeypatch):
++    monkeypatch.setenv("PROD_GROQ_120B_KEY_1", "prod")
++    monkeypatch.setenv("PROD_GROQ_120B_KEY_2", "prod")
++    monkeypatch.setenv("DEV_GROQ_API_KEY", "dev")
++    monkeypatch.setenv("MINIME_USE_DEV_KEYS", "1")
++    assert mc.use_dev_keys() is True
++    assert mc.pool_keys("groq-120b") == ["DEV_GROQ_API_KEY"]
++    assert mc.pool_keys("groq-20b") == ["DEV_GROQ_API_KEY"]  # both Groq pools share the dev key
++    assert mc.primary_key("groq-120b") == "DEV_GROQ_API_KEY"
++
++
++def test_dev_mode_with_the_dev_key_unset_has_no_keys(monkeypatch):
++    monkeypatch.setenv("PROD_GEMINI_KEY_1", "prod")
++    monkeypatch.setenv("MINIME_USE_DEV_KEYS", "1")
++    assert mc.pool_keys("gemini") == []
++    assert mc.pool_keys("anthropic") == []  # the dev Anthropic key is optional
++    assert mc.primary_key("gemini") == "PROD_GEMINI_KEY_1"  # still returns a name
++
++
++@pytest.mark.parametrize("value", ["", "0", "true", "yes", "11", " 0 "])
++def test_only_exactly_one_switches_on_dev_keys(monkeypatch, value):
++    monkeypatch.setenv("MINIME_USE_DEV_KEYS", value)
++    assert mc.use_dev_keys() is False
++
++
++def test_dev_keys_flag_tolerates_surrounding_whitespace(monkeypatch):
++    monkeypatch.setenv("MINIME_USE_DEV_KEYS", " 1 ")
++    assert mc.use_dev_keys() is True
++
++
++@pytest.mark.parametrize("pool", sorted(mc.POOLS))
++def test_primary_key_returns_a_name_when_nothing_is_set(pool):
++    assert mc.primary_key(pool) == mc.POOLS[pool]["key_prefix"] + "1"
++
++
++def test_primary_key_is_the_first_configured_key(monkeypatch):
++    monkeypatch.setenv("PROD_GEMINI_KEY_3", "x")
++    monkeypatch.setenv("PROD_GEMINI_KEY_2", "x")
++    assert mc.primary_key("gemini") == "PROD_GEMINI_KEY_2"
++
++
++def test_api_key_returns_the_stripped_value_or_none(monkeypatch):
++    assert mc.api_key("PROD_GEMINI_KEY_1") is None
++    monkeypatch.setenv("PROD_GEMINI_KEY_1", "  secret-value \n")
++    assert mc.api_key("PROD_GEMINI_KEY_1") == "secret-value"
++    monkeypatch.setenv("PROD_GEMINI_KEY_2", "   ")
++    assert mc.api_key("PROD_GEMINI_KEY_2") is None
++
++
++def test_perplexity_key(monkeypatch):
++    assert mc.perplexity_key() is None
++    monkeypatch.setenv("PERPLEXITY_API_KEY", "value")
++    assert mc.perplexity_key() == "value"
++
++
++# ---------------------------------------------------------------------------
++# Legacy key names (guide Appendix B)
++# ---------------------------------------------------------------------------
++
++_GROQ_OLD = ["GROQ_API_KEY", "GROQ_API_KEY_6", "GROQ_API_KEY_14", "GROQ_RESERVE_1", "GROQ_RESERVE_2",
++             "SGA_GROQ_1", "SGA_GROQ_3", "EO_INSPECTOR_GROQ_KEY_1", "EO_INSPECTOR_GROQ_KEY_2"]
++_OTHER_OLD = ["MISTRAL_API_KEY", "MISTRAL_API_KEY_2", "MISTRAL_API_KEY_10",
++              "OPENROUTER_API_KEY_1", "OPENROUTER_API_KEY_9", "OPENROUTER_RESERVE_1", "OPENROUTER_RESERVE_3",
++              "EO_PANEL_OPENROUTER_KEY", "CLOUDFLARE_API_KEY_1", "CLOUDFLARE_API_KEY_8",
++              "CLOUDFLARE_ACCOUNT_ID_1", "CLOUDFLARE_ACCOUNT_ID_8",
++              "CF_SCANNER_RESERVE_1_API_TOKEN", "CF_SCANNER_RESERVE_3_ACCOUNT_ID",
++              "EO_PANEL_CLOUDFLARE_API_TOKEN", "EO_PANEL_CLOUDFLARE_ACCOUNT_ID",
++              "HUGGINGFACE_API_KEY", "HUGGINGFACE_API_KEY_2", "HUGGINGFACE_API_KEY_10"]
++_GEMINI_OLD = ["GEMINI_API_KEY", "GEMINI_API_KEY_1", "GEMINI_API_KEY_14", "GEMINI_API_KEY_18"]
++
++
++def test_the_three_examples_in_the_guide():
++    assert mc.resolve_legacy_key_env("GROQ_API_KEY_7", slot="fast") == "PROD_GROQ_20B_KEY_1"
++    assert mc.resolve_legacy_key_env("GEMINI_API_KEY_14") == "PROD_GEMINI_KEY_1"
++    assert mc.resolve_legacy_key_env("CLOUDFLARE_API_KEY_3", slot="code") == "PROD_ANTHROPIC_KEY_1"
++
++
++@pytest.mark.parametrize("name", _GROQ_OLD)
++@pytest.mark.parametrize("slot, pool_name", [
++    (None, "PROD_GROQ_120B_KEY_1"),     # no slot -> groq-120b
++    ("fast", "PROD_GROQ_20B_KEY_1"),    # gpt-oss-20b is first in `fast`
++    ("work", "PROD_GROQ_120B_KEY_1"),
++    ("code", "PROD_GROQ_120B_KEY_1"),   # haiku is first, the first GROQ model is gpt-oss-120b
++    ("long", "PROD_GROQ_120B_KEY_1"),
++    ("vote-b", "PROD_GROQ_120B_KEY_1"),
++])
++def test_old_groq_names_map_to_the_groq_pool_of_the_slot(name, slot, pool_name):
++    assert mc.resolve_legacy_key_env(name, slot) == pool_name
++
++
++@pytest.mark.parametrize("name", _GEMINI_OLD)
++@pytest.mark.parametrize("slot", [None, "fast", "code"])
++def test_old_gemini_names_always_map_to_the_gemini_pool(name, slot):
++    assert mc.resolve_legacy_key_env(name, slot) == "PROD_GEMINI_KEY_1"
++
++
++def test_old_anthropic_name_maps_to_the_anthropic_pool():
++    assert mc.resolve_legacy_key_env("ANTHROPIC_API_KEY") == "PROD_ANTHROPIC_KEY_1"
++    assert mc.resolve_legacy_key_env("ANTHROPIC_API_KEY", slot="fast") == "PROD_ANTHROPIC_KEY_1"
++
++
++@pytest.mark.parametrize("name", _OTHER_OLD)
++@pytest.mark.parametrize("slot, expected", [
++    (None, "PROD_GROQ_120B_KEY_1"),
++    ("fast", "PROD_GROQ_20B_KEY_1"),
++    ("work", "PROD_GROQ_120B_KEY_1"),
++    ("code", "PROD_ANTHROPIC_KEY_1"),
++    ("long", "PROD_GEMINI_KEY_1"),
++])
++def test_other_retired_names_map_to_the_pool_of_the_first_model_of_the_slot(name, slot, expected):
++    assert mc.resolve_legacy_key_env(name, slot) == expected
++
++
++def test_other_retired_names_log_a_warning(caplog):
++    with caplog.at_level(logging.WARNING, logger="eo.model_catalog"):
++        mc.resolve_legacy_key_env("CLOUDFLARE_API_KEY_3", slot="code")
++    assert len([r for r in caplog.records if "CLOUDFLARE_API_KEY_3" in r.getMessage()]) == 1
++
++
++@pytest.mark.parametrize("name", [
++    "PROD_GROQ_120B_KEY_1", "PROD_GROQ_120B_KEY_2", "PROD_GROQ_20B_KEY_7", "PROD_GEMINI_KEY_3",
++    "PROD_ANTHROPIC_KEY_1", "PROD_ANTHROPIC_KEY_12",
++    "DEV_GROQ_API_KEY", "DEV_GEMINI_API_KEY", "DEV_ANTHROPIC_API_KEY", "PERPLEXITY_API_KEY",
++])
++@pytest.mark.parametrize("slot", [None, "fast", "code"])
++def test_new_names_come_back_unchanged_even_when_not_configured(name, slot):
++    assert mc.resolve_legacy_key_env(name, slot) == name
++
++
++@pytest.mark.parametrize("name", [
++    "GROQ_APY_KEY",            # the guide's own typo example
++    "groq_api_key",            # case matters
++    "", " ", None, 7, ["GROQ_API_KEY"],
++    "GROQ_API_KEY_", "GROQ_API_KEY_x", "GROQ_API_KEY_7_OLD", "GROQ_API_KEY_7 ",
++    "GEMINI_API_KEY_", "PROD_GROQ_120B_KEY_", "PROD_GROQ_120B_KEY_x", "PROD_GROQ_KEY_1",
++    "DEV_GROQ_KEY", "TAVILY_API_KEY", "EXA_API_KEY", "DIGIKEY_CLIENT_ID",
++    "CF_SCANNER_RESERVE_1", "CLOUDFLARE_API_TOKEN_1", "OPENROUTER_API_KEY",
++])
++def test_anything_else_raises_key_error(name):
++    with pytest.raises(KeyError):
++        mc.resolve_legacy_key_env(name)
++
++
++def test_legacy_names_resolve_to_a_configured_key_when_there_is_one(monkeypatch):
++    monkeypatch.setenv("PROD_GROQ_20B_KEY_2", "x")
++    monkeypatch.setenv("PROD_GROQ_20B_KEY_5", "x")
++    assert mc.resolve_legacy_key_env("GROQ_API_KEY_7", slot="fast") == "PROD_GROQ_20B_KEY_2"
++    monkeypatch.setenv("MINIME_USE_DEV_KEYS", "1")
++    monkeypatch.setenv("DEV_GROQ_API_KEY", "dev")
++    assert mc.resolve_legacy_key_env("GROQ_API_KEY_7", slot="fast") == "DEV_GROQ_API_KEY"
++
++
++def test_an_unknown_slot_is_treated_like_no_slot():
++    assert mc.resolve_legacy_key_env("GROQ_API_KEY_7", slot="no-such-slot") == "PROD_GROQ_120B_KEY_1"
++
++
++@pytest.mark.parametrize("name", _GROQ_OLD + _GEMINI_OLD + _OTHER_OLD + ["ANTHROPIC_API_KEY"])
++def test_a_legacy_name_never_resolves_to_a_legacy_name(name):
++    result = mc.resolve_legacy_key_env(name, slot="code")
++    assert re.match(r"^(PROD_[A-Z0-9_]+_KEY_[0-9]+|DEV_[A-Z_]+)$", result), result
++
++
++# ---------------------------------------------------------------------------
++# Legacy chain steps
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize("provider, model", [
++    ("groq", "qwen/qwen3.6-27b"),
++    ("mistral", "mistral-medium-latest"),
++    ("cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
++    ("openrouter", "openrouter/free"),
++    ("huggingface", "openai/gpt-oss-120b:fastest"),
++    ("groq", "llama-3.3-70b-versatile"),
++])
++def test_a_step_outside_the_catalog_becomes_the_primary_step_of_the_slot(provider, model, caplog):
++    stored = {"provider": provider, "model": model, "key_env": "GROQ_API_KEY_7"}
++    with caplog.at_level(logging.WARNING, logger="eo.model_catalog"):
++        assert mc.resolve_legacy_step(stored, slot="fast") == mc.slot_chain("fast")[0]
++        assert mc.resolve_legacy_step(stored) == mc.slot_chain("work")[0]
++        assert mc.resolve_legacy_step(stored, slot="no-such-slot") == mc.slot_chain("work")[0]
++    assert len([r for r in caplog.records if model in r.getMessage()]) == 1  # one warning, not three
++    assert stored == {"provider": provider, "model": model, "key_env": "GROQ_API_KEY_7"}  # input untouched
++
++
++def test_a_cloudflare_shaped_step_does_not_carry_its_account_fields_over():
++    stored = {"provider": "cloudflare", "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
++              "account_id_env": "CLOUDFLARE_ACCOUNT_ID_4", "token_env": "CLOUDFLARE_API_KEY_4"}
++    new = mc.resolve_legacy_step(stored, slot="work")
++    assert "account_id_env" not in new and "token_env" not in new
++    assert new == mc.slot_chain("work")[0]
++
++
++def test_per_call_options_carry_over_a_replaced_step_where_they_still_apply():
++    stored = {"provider": "mistral", "model": "mistral-large-latest", "key_env": "MISTRAL_API_KEY",
++              "timeout": 12.5, "json_mode": True, "max_tokens": 200_000}
++    new = mc.resolve_legacy_step(stored, slot="work")        # primary: gpt-oss-120b, supports json
++    assert new["timeout"] == 12.5
++    assert new["json_mode"] is True
++    assert new["max_tokens"] == 65_536                       # capped at the new model's limit
++    code = mc.resolve_legacy_step(stored, slot="code")       # primary: Haiku, no json_mode
++    assert "json_mode" not in code
++    assert code["max_tokens"] == 128_000
++    small = mc.resolve_legacy_step({**stored, "max_tokens": 1500}, slot="work")
++    assert small["max_tokens"] == 1500                       # under the limit: unchanged
++
++
++@pytest.mark.parametrize("bad", [0, -5, None, "800", 2.5, True])
++def test_a_bad_max_tokens_is_dropped_not_copied(bad):
++    new = mc.resolve_legacy_step({"provider": "mistral", "model": "x", "max_tokens": bad}, slot="work")
++    assert "max_tokens" not in new
++
++
++def test_a_catalog_step_keeps_its_fields_and_gets_a_valid_key_env():
++    stored = {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY_7",
++              "max_tokens": 4000, "json_mode": True, "timeout": 30}
++    new = mc.resolve_legacy_step(stored)
++    assert new == {**stored, "key_env": "PROD_GROQ_120B_KEY_1", "pool": "groq-120b"}
++    assert stored["key_env"] == "GROQ_API_KEY_7"             # input untouched
++
++
++def test_a_valid_key_hint_is_kept_even_if_that_key_is_not_configured():
++    stored = {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "PROD_GROQ_120B_KEY_2"}
++    assert mc.resolve_legacy_step(stored)["key_env"] == "PROD_GROQ_120B_KEY_2"
++    dev = {"provider": "gemini", "model": "gemini-3.1-flash-lite", "key_env": "DEV_GEMINI_API_KEY"}
++    assert mc.resolve_legacy_step(dev)["key_env"] == "DEV_GEMINI_API_KEY"
++
++
++def test_a_key_hint_from_the_wrong_pool_is_replaced():
++    stored = {"provider": "gemini", "model": "gemini-3.1-flash-lite", "key_env": "PROD_GROQ_120B_KEY_1"}
++    assert mc.resolve_legacy_step(stored)["key_env"] == "PROD_GEMINI_KEY_1"
++    twenty = {"provider": "groq", "model": "openai/gpt-oss-20b", "key_env": "PROD_GROQ_120B_KEY_1"}
++    assert mc.resolve_legacy_step(twenty)["key_env"] == "PROD_GROQ_20B_KEY_1"
++
++
++def test_a_catalog_step_with_no_key_env_gets_one():
++    stored = {"provider": "anthropic", "model": "claude-haiku-5-5"}
++    assert mc.resolve_legacy_step(stored)["key_env"] == "PROD_ANTHROPIC_KEY_1"
++
++
++def test_a_model_id_under_the_wrong_provider_is_not_in_the_catalog():
++    stored = {"provider": "gemini", "model": "openai/gpt-oss-120b", "key_env": "x"}
++    assert mc.resolve_legacy_step(stored) == mc.slot_chain("work")[0]
++
++
++@pytest.mark.parametrize("garbage", [None, {}, "text", 5, [], {"provider": "groq"}, {"model": "x"}])
++def test_a_malformed_step_never_raises(garbage):
++    assert mc.resolve_legacy_step(garbage, slot="fast") == mc.slot_chain("fast")[0]
++
++
++# ---------------------------------------------------------------------------
++# Reasoning effort tables (data only; PV-08 uses them)
++# ---------------------------------------------------------------------------
++
++def test_effort_table_is_complete_and_matches_the_guide():
++    assert tuple(mc.EFFORT_TABLE) == mc.RUN_MODES == ("fast", "simple", "auto", "expert", "beast")
++    assert mc.EFFORT_TABLE == {
++        "fast":   {"light": "min",    "standard": "min",    "heavy": "low"},
++        "simple": {"light": "min",    "standard": "low",    "heavy": "low"},
++        "auto":   {"light": "low",    "standard": "low",    "heavy": "medium"},
++        "expert": {"light": "low",    "standard": "medium", "heavy": "high"},
++        "beast":  {"light": "medium", "standard": "high",   "heavy": "high"},
++    }
++    for mode in mc.RUN_MODES:
++        assert set(mc.EFFORT_TABLE[mode]) == set(mc.EFFORT_CLASSES)
++        assert set(mc.EFFORT_TABLE[mode].values()) <= set(mc.EFFORT_LEVELS)
++
++
++def test_effort_never_decreases_as_the_mode_gets_stronger():
++    rank = {level: i for i, level in enumerate(mc.EFFORT_LEVELS)}
++    for cls in mc.EFFORT_CLASSES:
++        ranks = [rank[mc.effort_level(mode, cls)] for mode in mc.RUN_MODES]
++        assert ranks == sorted(ranks), cls
++    for mode in mc.RUN_MODES:  # and never decreases from light to heavy within a mode
++        ranks = [rank[mc.effort_level(mode, cls)] for cls in mc.EFFORT_CLASSES]
++        assert ranks == sorted(ranks), mode
++
++
++@pytest.mark.parametrize("mode", mc.RUN_MODES)
++@pytest.mark.parametrize("cls", mc.EFFORT_CLASSES)
++def test_effort_level_reads_the_table(mode, cls):
++    assert mc.effort_level(mode, cls) == mc.EFFORT_TABLE[mode][cls]
++
++
++def test_effort_level_tolerates_case_whitespace_and_missing_mode():
++    assert mc.effort_level(" BEAST ", "heavy") == "high"
++    assert mc.effort_level(None, "heavy") == mc.EFFORT_TABLE["auto"]["heavy"]
++    assert mc.effort_level("", "light") == mc.EFFORT_TABLE["auto"]["light"]
++
++
++def test_effort_level_unknown_mode_or_class_never_raises(caplog):
++    with caplog.at_level(logging.WARNING, logger="eo.model_catalog"):
++        assert mc.effort_level("turbo", "heavy") == mc.EFFORT_TABLE["auto"]["heavy"]
++        assert mc.effort_level("turbo", "heavy") == mc.EFFORT_TABLE["auto"]["heavy"]
++    assert len(caplog.records) == 1  # one warning for the unknown mode
++    assert mc.effort_level("beast", "weird") == mc.EFFORT_TABLE["beast"]["standard"]
++
++
++@pytest.mark.parametrize("model_key, expected", [
++    ("gpt-oss-120b", {"min": "low", "low": "low", "medium": "medium", "high": "high"}),
++    ("gpt-oss-20b", {"min": "low", "low": "low", "medium": "medium", "high": "high"}),
++    ("haiku-5-5", {"min": "low", "low": "low", "medium": "medium", "high": "high"}),
++    ("gemini-3-1-flash-lite", {"min": "minimal", "low": "low", "medium": "medium", "high": "high"}),
++])
++def test_effort_value_maps_each_level_to_the_providers_own_parameter(model_key, expected):
++    assert {level: mc.effort_value(level, model_key) for level in mc.EFFORT_LEVELS} == expected
++
++
++def test_groq_never_gets_an_effort_value_it_rejects():
++    # Groq's gpt-oss accepts only low / medium / high: no "none", no "minimal"
++    for level in mc.EFFORT_LEVELS:
++        assert mc.effort_value(level, "gpt-oss-120b") in {"low", "medium", "high"}
++
++
++def test_effort_value_rejects_typos():
++    with pytest.raises(KeyError):
++        mc.effort_value("extreme", "gpt-oss-120b")
++    with pytest.raises(KeyError):
++        mc.effort_value("low", "gpt-oss-1200b")
++
++
++# ---------------------------------------------------------------------------
++# Drift guards against the code the catalog was copied from
++# ---------------------------------------------------------------------------
++
++def test_gemini_base_url_equals_the_one_llm_client_uses():
++    from utils import llm_client
++    assert mc.PROVIDERS["gemini"]["base_url"] == llm_client.GEMINI_BASE_URL
++
++
++def test_groq_base_url_equals_the_groq_sdks_default():
++    # _get_groq() sets no base_url, so the groq SDK's own default is the truth
++    groq = pytest.importorskip("groq")
++    default = str(groq.Groq(api_key="not-a-real-key").base_url)
++    assert mc.PROVIDERS["groq"]["base_url"].rstrip("/") == default.rstrip("/")
++
++
++# ---------------------------------------------------------------------------
++# Static guarantees about the module and the codebase
++# ---------------------------------------------------------------------------
++
++_KEY_SHAPES = re.compile(
++    r"(gsk_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-or-[A-Za-z0-9_-]{20,}"
++    r"|hf_[A-Za-z0-9]{25,}|tvly-[A-Za-z0-9_-]{15,}|pplx-[A-Za-z0-9]{20,})"
++)
++
++
++def test_the_catalog_contains_no_key_value():
++    assert _KEY_SHAPES.search(CATALOG_SOURCE) is None
++    assert not re.search(r"^\s*(PROD|DEV)_[A-Z0-9_]+\s*=\s*[\"'][^\"']+[\"']", CATALOG_SOURCE, re.M)
++
++
++def test_the_catalog_imports_only_the_standard_library():
++    allowed = {"__future__", "logging", "os", "re"}
++    imported = set()
++    for node in ast.walk(ast.parse(CATALOG_SOURCE)):
++        if isinstance(node, ast.Import):
++            imported |= {alias.name.split(".")[0] for alias in node.names}
++        elif isinstance(node, ast.ImportFrom):
++            imported.add((node.module or "").split(".")[0])
++    # in particular: never llm_client, registry or dynamic_chain (import cycle)
++    assert imported <= allowed, imported - allowed
++
++
++def _reads_production_key_by_literal(tree) -> list:
++    """Line numbers where code reads a PROD_* variable by a literal name via
++    os.getenv(...), os.environ.get(...) or os.environ[...]."""
++    def is_environ(node):
++        return isinstance(node, ast.Attribute) and node.attr == "environ"
++
++    def literal(node):
++        return (isinstance(node, ast.Constant) and isinstance(node.value, str)
++                and node.value.startswith("PROD_"))
++
++    hits = []
++    for node in ast.walk(tree):
++        if isinstance(node, ast.Call) and node.args and literal(node.args[0]):
++            func = node.func
++            if isinstance(func, ast.Attribute) and (
++                    func.attr == "getenv" or (func.attr == "get" and is_environ(func.value))):
++                hits.append(node.lineno)
++        elif isinstance(node, ast.Subscript) and is_environ(node.value) and literal(node.slice):
++            hits.append(node.lineno)
++    return hits
++
++
++def test_no_module_reads_a_production_key_by_literal_name():
++    """Guide rule 9: every read of a production key goes through the catalog
++    (pool_keys / api_key). This module builds names from the pool prefixes, so
++    it contains no such literal either."""
++    offenders = []
++    for path in sorted(BACKEND.rglob("*.py")):
++        rel = path.relative_to(BACKEND)
++        if rel.parts[0] == "tests" or {"node_modules", "venv", ".venv", "data", "__pycache__"} & set(rel.parts):
++            continue
++        try:
++            tree = ast.parse(path.read_text(encoding="utf-8"))
++        except (SyntaxError, UnicodeDecodeError):
++            continue
++        offenders += [f"{rel.as_posix()}:{line}" for line in _reads_production_key_by_literal(tree)]
++    assert offenders == []
++
++
++def test_the_literal_read_detector_actually_detects():
++    for code in ('import os\nos.getenv("PROD_GROQ_120B_KEY_1")',
++                 'import os\nos.environ.get("PROD_GEMINI_KEY_1")',
++                 'import os\nx = os.environ["PROD_ANTHROPIC_KEY_1"]'):
++        assert _reads_production_key_by_literal(ast.parse(code)) == [2], code
++    assert _reads_production_key_by_literal(ast.parse('import os\nos.getenv("HOME")')) == []
