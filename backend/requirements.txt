@@ -35,7 +35,7 @@ edge-tts==7.2.8
 et_xmlfile==2.0.0
 fastapi==0.139.0
 faster-whisper==1.2.1
-filelock==4.2.1
+filelock==4.3.0
 flatbuffers==25.12.19
 frozenlist==1.8.0
 fsspec==2026.6.0
@@ -97,7 +97,7 @@ jusText==3.0.2
 laya==0.3.20
 langfuse==4.14.3
 lxml==6.1.1
-lxml_html_clean==0.4.5
+lxml_html_clean==0.4.7
 markdown-it-py==4.2.0
 mdurl==0.1.2
 moviepy==2.2.1
