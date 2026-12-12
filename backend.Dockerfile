@@ -20,8 +20,16 @@ WORKDIR /app
 
 # Copy requirements first so Docker's layer cache skips the (long) pip
 # install step on rebuilds where only application code changed.
-COPY backend/requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY backend/requirements.txt backend/requirements-laya.txt backend/requirements-torch-cpu.txt ./
+# CPU-only torch FIRST, from PyTorch's own index. `pip install torch` from PyPI on
+# Linux drags in the CUDA stack (nvidia-cudnn-*, nvidia-nccl-*, triton: several GB)
+# that this service never uses. With the CPU wheel already installed, laya's
+# `torch>=...` requirement below is satisfied and pip does not replace it.
+RUN pip install --no-cache-dir -r requirements-torch-cpu.txt
+# requirements-laya.txt = the Laya guards + the local embedding backend (see its
+# header). One resolve for both files, so laya's transitive deps (transformers,
+# safetensors, ...) are solved against the pins in requirements.txt.
+RUN pip install --no-cache-dir -r requirements.txt -r requirements-laya.txt
 
 # PV-04 -- bake the local embedding model into the image (anonymous download:
 # no HuggingFace key needed). Pinned to a commit, not `main`. Keep

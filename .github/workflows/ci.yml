@@ -536,7 +536,7 @@ jobs:
           python -m pytest .github/scripts/test_check_audit.py -q
       - run: pip install pip-audit==2.10.1
       - name: pip-audit (backend)
-        run: pip-audit -r backend/requirements.txt --no-deps --disable-pip -f json -o "$RUNNER_TEMP/pip.json" || true
+        run: pip-audit -r backend/requirements.txt -r backend/requirements-laya.txt --no-deps --disable-pip -f json -o "$RUNNER_TEMP/pip.json" || true
       - name: npm audit (frontend)
         working-directory: frontend
         run: npm audit --package-lock-only --omit=dev --audit-level=high --json > "$RUNNER_TEMP/fe.json" || true

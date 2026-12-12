@@ -31,6 +31,13 @@ paths = [
 ]
 regexes = [
   '''^[-+ ]?[A-Z][A-Z0-9_]*_KEY_\d+=?$''',
+  # PV-01: eo/model_catalog.py names its key pools by env-var NAME PREFIX
+  # ("key_prefix": "PROD_GROQ_120B_KEY_") and the tests/docs spell single slots
+  # (PROD_ANTHROPIC_KEY_T1). That is the name of a secret, never its value.
+  # Anchored: the whole matched string must be an ALL-CAPS identifier ending in
+  # _KEY_ plus at most two more [A-Z0-9] characters (a slot suffix such as 1,
+  # 12 or T1), so a hard-coded credential cannot hide behind it.
+  '''^[A-Z][A-Z0-9_]*_KEY_[A-Z0-9]{0,2}$''',
 ]
 # One narrow regex exception: MiniMe's own account_id_env / token_env
 # NAMES (e.g. "CLOUDFLARE_API_KEY_4") appear as plain strings throughout

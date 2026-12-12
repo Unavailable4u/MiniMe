@@ -1,0 +1,17 @@
+# CPU-only PyTorch. Install this BEFORE requirements-laya.txt.
+#
+#   pip install -r requirements-torch-cpu.txt
+#   pip install -r requirements.txt -r requirements-laya.txt
+#
+# Why a separate file: on Linux, `pip install torch` from PyPI pulls the CUDA
+# build plus nvidia-cudnn-*, nvidia-nccl-*, nvidia-nvshmem-*, nvidia-cusparselt-*
+# and triton (several GB). MiniMe never runs on a GPU, so the image and any
+# machine that opts in should get the CPU wheel from PyTorch's own index.
+#
+# Windows and macOS wheels on PyPI are already CPU-only, so on those you can
+# skip this file and let requirements-laya.txt pull torch normally.
+#
+# Keep the version in step with what laya/transformers support (torch 2.15.0
+# was the version PATCHES.md's dry-run resolved).
+--index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0

@@ -11,7 +11,7 @@
 #   ID       any id the audit tool reports for the finding: GHSA-..., PYSEC-...,
 #            CVE-... (pip-audit lists the aliases of a finding too; npm audit
 #            gives GHSA ids). Case does not matter.
-#   scope    python    (backend/requirements.txt, read by pip-audit)
+#   scope    python    (backend/requirements.txt and requirements-laya.txt, read by pip-audit)
 #            frontend  (frontend/package-lock.json, production packages)
 #            promptfoo (backend/evals/promptfoo/package-lock.json, production packages)
 #   reason   plain words: why it is allowed and what removes it (a patch name or

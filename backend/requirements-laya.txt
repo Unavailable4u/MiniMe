@@ -1,0 +1,17 @@
+# Optional ML runtime: Laya (+ torch, transformers, safetensors).
+#
+# Needed only for:
+#   * the Laya decision gates (eo/laya_gate.py: output_guard, injection_guard,
+#     semantic_cache, device_archetype, sga, laya_routing, ...), and
+#   * EMBEDDING_BACKEND=local (utils/embedding.py, PV-04), which imports torch and
+#     transformers directly -- laya brings both in.
+#
+# NOT needed for CI, tests or most local development. Without laya the gates
+# fail open to their pre-Laya defaults (a warning is logged, nothing crashes).
+# That includes the injection / content-safety classifiers, so a production
+# deployment should install this file. backend.Dockerfile does.
+#
+# Install order matters, so torch is the CPU wheel and not the CUDA one:
+#   pip install -r requirements-torch-cpu.txt
+#   pip install -r requirements.txt -r requirements-laya.txt
+laya==0.3.20
