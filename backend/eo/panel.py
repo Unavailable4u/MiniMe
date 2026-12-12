@@ -46,6 +46,7 @@ from eo.registry import (
     get_role_prompt,
     record_role_hires,
 )
+from eo import model_catalog  # PV-09: legacy key names -> catalog pools
 from eo import run_settings  # NEW — PV-08: member votes run in the run's mode
 from eo import usage_context  # NEW — S01
 from eo.structure import PATH_TO_TIER, TIER_TO_PATH, build_reference_structure_addition
@@ -543,6 +544,11 @@ def staff_task(classification: dict, quota_status: dict = None,
     that brief-writing call emit agent_start/agent_done events on the
     caller's own live channel instead of nowhere.
 
+    PV-09: the "agent_key" of a hire is a HINT (PD-11), a preference for one
+    configured account (a name from eo.registry.AGENT_CAPABILITIES, which is a
+    view of the model catalog), never a requirement. The balancer picks the real
+    key at call time, and a busy or failing one moves on to the next model.
+
     Part 2 §2.3 note: this function needs ZERO changes to support
     workflow-template-driven hiring — a template's saved roles list is
     handed in as classification["suggested_agents"] (via
@@ -583,6 +589,51 @@ def staff_task(classification: dict, quota_status: dict = None,
     return hires
 
 
+def _slot_hint(role_name):
+    """The catalog slot of a role, or None. Silent: an unmapped role is normal
+    until PV-11 fills ROLE_TO_SLOT, and this only picks which pool an old
+    provider-wide key name means."""
+    slot = model_catalog.ROLE_TO_SLOT.get(role_name) if isinstance(role_name, str) else None
+    return slot if slot in model_catalog.SLOTS else None
+
+
+def _resolve_account_name(name, role_name=None):
+    """One account name from stored state (`key_overrides`, an `exclude` set,
+    an old Panel plan) -> the name of a configured key of the right pool
+    (eo.model_catalog.resolve_legacy_key_env, guide Appendix B). A name that is
+    already an account of the registry comes back unchanged. Anything that
+    cannot be resolved (a typo, a non-string) is returned as it was and never
+    raises: the result is a HINT (PD-11), and whatever uses it later reports an
+    unknown name with its own error."""
+    if not isinstance(name, str) or name in AGENT_CAPABILITIES:
+        return name
+    try:
+        return model_catalog.resolve_legacy_key_env(name, slot=_slot_hint(role_name))
+    except KeyError:
+        return name
+
+
+def _resolve_account_names(value, role_name=None):
+    """`_resolve_account_name` over a string, a list, or lists nested in lists
+    (eo/router.py can record [[a, b], c]); the shape is kept. Returns a new
+    object and leaves the input alone."""
+    if isinstance(value, (list, tuple)):
+        return [_resolve_account_names(item, role_name) for item in value]
+    return _resolve_account_name(value, role_name)
+
+
+def resolve_key_overrides(key_overrides) -> dict:
+    """A `key_overrides` map ({role: account name or list of names}) with every
+    name resolved to a configured key of the catalog (H7: a resumed run or an old
+    plan naming `GROQ_API_KEY_7` must not fail now that the registry only holds
+    catalog keys). The slot of each role decides which Groq pool an old Groq
+    name means. The values are HINTS (PD-11), never requirements. Returns a new
+    dict; None gives {}."""
+    if not key_overrides:
+        return {}
+    return {role: _resolve_account_names(value, role) for role, value in key_overrides.items()}
+
+
 def _best_match(role_name: str, quota_status: dict = None, exclude: set = None) -> str:
     """
     Migration Part 6 §1: prefer the best expertise (natural_roles) match
@@ -601,7 +652,10 @@ def _best_match(role_name: str, quota_status: dict = None, exclude: set = None) 
     answer. None (default) excludes nothing, so every existing caller
     (staff_task(), which never passes this) is completely unaffected.
     """
-    exclude = exclude or set()
+    # PV-09: names in `exclude` come from stored key_overrides and may be retired
+    # key names; resolve them to the catalog keys they now mean, so the retry
+    # still lands on a different account than the one that just answered weakly.
+    exclude = {_resolve_account_name(name, role_name) for name in (exclude or set())}
     # Fix B: cooling-down accounts are filtered out up front, alongside
     # `exclude` — a 429'd account is unusable for the same practical
     # reason an explicitly-excluded one is (this call would just fail

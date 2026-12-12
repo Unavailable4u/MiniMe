@@ -63,26 +63,37 @@ PROVIDERS = {
 # Cloud PROJECT (Gemini); the pool grows by adding the next number, no code
 # change. Dev/eval/CI use one free-tier key per provider (MINIME_USE_DEV_KEYS).
 # ---------------------------------------------------------------------------
+#
+# `strengths` (PV-09) is copied into every account entry that eo/registry.py
+# builds from the pool, so the Panel and the worker pools can still read a short
+# description of what an account is good at. UNVERIFIED: nothing here was
+# measured on these four models. The values follow the slot each pool serves
+# first (guide 4.1: fast, work, code, long) and replace the strengths of the
+# retired free-tier accounts. Replace them with eval results in PV-19.
 POOLS = {
     "groq-120b": {
         "provider": "groq",
         "key_prefix": "PROD_GROQ_120B_KEY_",
         "dev_key_env": "DEV_GROQ_API_KEY",
+        "strengths": ["general reasoning", "research, writing and analysis"],  # UNVERIFIED
     },
     "groq-20b": {
         "provider": "groq",
         "key_prefix": "PROD_GROQ_20B_KEY_",
         "dev_key_env": "DEV_GROQ_API_KEY",
+        "strengths": ["fast direct answers", "classification, formatting and lookups"],  # UNVERIFIED
     },
     "gemini": {
         "provider": "gemini",
         "key_prefix": "PROD_GEMINI_KEY_",
         "dev_key_env": "DEV_GEMINI_API_KEY",
+        "strengths": ["long context", "summaries and extraction"],  # UNVERIFIED
     },
     "anthropic": {
         "provider": "anthropic",
         "key_prefix": "PROD_ANTHROPIC_KEY_",
         "dev_key_env": "DEV_ANTHROPIC_API_KEY",
+        "strengths": ["code generation", "code review"],  # UNVERIFIED
     },
 }
 
@@ -396,6 +407,14 @@ def primary_key(pool: str) -> str:
     return names[0] if names else POOLS[pool]["key_prefix"] + "1"
 
 
+def pool_key_names(pool: str) -> list:
+    """The account names the registry holds for a pool (PV-09): its configured
+    keys (see `pool_keys`), or `[primary_key(pool)]` when none is set, so the
+    registry is never empty (a fresh checkout, a test). Names only, never
+    values. KeyError on an unknown pool."""
+    return pool_keys(pool) or [primary_key(pool)]
+
+
 def perplexity_key():
     """The Perplexity Search key, or None."""
     return api_key(PERPLEXITY_KEY_ENV)
@@ -428,6 +447,19 @@ def slot_chain(slot: str, role=None) -> list:
             "effort_class": cls,
         })
     return steps
+
+
+def pool_order(slot: str) -> list:
+    """Pool names in the order a slot prefers them: the pool of each of the
+    slot's own models in turn, then the pools of the tail models, each pool
+    once. `eo/worker_pool.py` uses it to put the keys of a role's preferred pool
+    first (PV-09). KeyError on an unknown slot."""
+    order = []
+    for key in SLOTS[slot] + tail_models(slot):
+        pool = MODELS[key]["pool"]
+        if pool not in order:
+            order.append(pool)
+    return order
 
 
 # ---------------------------------------------------------------------------

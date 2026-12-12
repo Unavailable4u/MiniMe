@@ -671,3 +671,68 @@ def test_the_literal_read_detector_actually_detects():
                  'import os\nx = os.environ["PROD_ANTHROPIC_KEY_1"]'):
         assert _reads_production_key_by_literal(ast.parse(code)) == [2], code
     assert _reads_production_key_by_literal(ast.parse('import os\nos.getenv("HOME")')) == []
+
+
+# ---------------------------------------------------------------------------
+# PV-09: what the registry view needs from the catalog
+# ---------------------------------------------------------------------------
+
+def test_every_pool_has_non_empty_strengths():
+    """The registry copies `strengths` from the pool into every account entry
+    (PV-09). A pool without them would give its accounts an empty list."""
+    for name, pool in mc.POOLS.items():
+        assert isinstance(pool["strengths"], list) and pool["strengths"], name
+        assert all(isinstance(s, str) and s.strip() for s in pool["strengths"]), name
+        assert len(pool["strengths"]) == len(set(pool["strengths"])), name
+
+
+def test_the_strengths_are_marked_unverified_in_the_source():
+    """Guide PV-09: anything not measured is marked UNVERIFIED. Nothing here
+    was measured on these four models, so the marker must stay until PV-19."""
+    assert "strengths" in CATALOG_SOURCE
+    assert "UNVERIFIED" in CATALOG_SOURCE[CATALOG_SOURCE.index("POOLS = {"):CATALOG_SOURCE.index("PERPLEXITY_KEY_ENV")]
+
+
+def test_pool_key_names_lists_configured_keys_in_number_order(monkeypatch):
+    monkeypatch.setenv("PROD_GEMINI_KEY_10", "x")
+    monkeypatch.setenv("PROD_GEMINI_KEY_2", "x")
+    assert mc.pool_key_names("gemini") == ["PROD_GEMINI_KEY_2", "PROD_GEMINI_KEY_10"]
+
+
+def test_pool_key_names_falls_back_to_the_placeholder_when_nothing_is_set():
+    for pool in mc.POOLS:
+        assert mc.pool_key_names(pool) == [mc.primary_key(pool)]
+        assert mc.pool_key_names(pool) == [mc.POOLS[pool]["key_prefix"] + "1"]
+
+
+def test_pool_key_names_uses_the_dev_key_in_dev_mode(monkeypatch):
+    monkeypatch.setenv("MINIME_USE_DEV_KEYS", "1")
+    monkeypatch.setenv("DEV_GEMINI_API_KEY", "x")
+    assert mc.pool_key_names("gemini") == ["DEV_GEMINI_API_KEY"]
+    assert mc.pool_key_names("anthropic") == ["PROD_ANTHROPIC_KEY_1"]  # no dev key: placeholder
+
+
+def test_pool_key_names_raises_on_an_unknown_pool():
+    with pytest.raises(KeyError):
+        mc.pool_key_names("openrouter")
+
+
+@pytest.mark.parametrize("slot", sorted(mc.SLOTS))
+def test_pool_order_follows_the_slot_then_the_tail_with_each_pool_once(slot):
+    order = mc.pool_order(slot)
+    assert len(order) == len(set(order))
+    assert set(order) == set(mc.POOLS)
+    first_models = [mc.MODELS[key]["pool"] for key in mc.SLOTS[slot] + mc.tail_models(slot)]
+    assert order == list(dict.fromkeys(first_models))
+
+
+def test_pool_order_examples():
+    assert mc.pool_order("fast")[0] == "groq-20b"
+    assert mc.pool_order("work")[0] == "groq-120b"
+    assert mc.pool_order("code")[0] == "anthropic"
+    assert mc.pool_order("long")[0] == "gemini"
+
+
+def test_pool_order_raises_on_an_unknown_slot():
+    with pytest.raises(KeyError):
+        mc.pool_order("nope")

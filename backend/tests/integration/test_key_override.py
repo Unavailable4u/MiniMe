@@ -46,9 +46,25 @@ automatically after each test.
 Run standalone:
     python -m pytest tests/integration/test_key_override.py -v
 """
+import pytest
+
 from agents import code_writers, fixer_pool, reviewer, security_scanner
 from eo.worker_pool import _eligible_pool as _wp_eligible_pool
 from memory.bus import KEYS, write
+
+
+@pytest.fixture
+def cloudflare_scanner_accounts(monkeypatch):
+    """PV-09: the registry is a view of the model catalog and no longer holds
+    Cloudflare accounts, but security_scanner still builds Cloudflare
+    {account_id_env, token_env} slots from whatever its registry holds. These
+    two tests are about how it resolves such a name, so they pin the old
+    Cloudflare accounts in the scanner's own table until PV-11c moves the
+    scanner onto slot_chain("code") and they are rewritten there."""
+    accounts = {f"CLOUDFLARE_ACCOUNT_ID_{n}": {"provider": "cloudflare", "strengths": [],
+                                               "natural_roles": ["security_reviewer"]}
+                for n in range(4, 9)}
+    monkeypatch.setattr(security_scanner, "AGENT_CAPABILITIES", accounts)
 
 
 def _fake_generate_text(system_prompt, user_content, chain, agent_name=None,
@@ -178,7 +194,7 @@ def test_security_scanner_none_uses_default_slots(mock_static_scan, mock_llm):
     default_tokens = {security_scanner._token_env_for(k) for k in security_scanner._eligible_pool()}
     assert used <= default_tokens, used
 
-def test_security_scanner_single_override(mock_static_scan, mock_llm):
+def test_security_scanner_single_override(mock_static_scan, mock_llm, cloudflare_scanner_accounts):
     mock_static_scan.set_findings(_ONE_TOOL_FINDING)
     mock_llm.mock.side_effect = _fake_generate_text
     setup_common_memory()
@@ -189,7 +205,7 @@ def test_security_scanner_single_override(mock_static_scan, mock_llm):
     used = {chain_primary(c) for c in _calls(mock_llm)}
     assert used == {"CLOUDFLARE_API_KEY_4"}, used
 
-def test_security_scanner_list_override(mock_static_scan, mock_llm):
+def test_security_scanner_list_override(mock_static_scan, mock_llm, cloudflare_scanner_accounts):
     mock_static_scan.set_findings(_ONE_TOOL_FINDING)
     mock_llm.mock.side_effect = _fake_generate_text
     setup_common_memory()

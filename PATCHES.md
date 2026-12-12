@@ -22,7 +22,7 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | PV-06 | Prices, credits, credit pools | 2026-12-12 | _(this commit)_ | _(your run; 8,222 expected)_ |
 | PV-07 | Key balancer, the rate-limit manager | 2026-12-12 | _(this commit)_ | _(your run; 8,308 expected)_ |
 | PV-08 | Reasoning effort by run mode | 2026-12-12 | _(this commit)_ | _(your run; 8,565 expected)_ |
-| PV-09 | Registry becomes a view of the catalog | | | |
+| PV-09 | Registry becomes a view of the catalog | 2026-12-12 | _(this commit)_ | _(your run; 8,676 expected)_ |
 | PV-10 | Chain builders on the catalog | | | |
 | PV-11a | Replace hardcoded chains, batch a | | | |
 | PV-11b | Replace hardcoded chains, batch b | | | |
@@ -376,7 +376,12 @@ contains `model.safetensors`, `tokenizer.json` and `special_tokens_map.json`, th
 
 ## Deletions
 
-Every deletion is listed here by file, with the date and the commit. None yet.
+Every deletion is listed here by file, with the date and the commit.
+
+| File | What | Date | Commit | Proof 1: zero callers | Proof 2: suite |
+| --- | --- | --- | --- | --- | --- |
+| `backend/eo/registry.py` | The literal `AGENT_CAPABILITIES = {...}` (53 accounts, about 440 lines). The name stays and is now built from the catalog; the old text is in git at tag `pre-provider-consolidation`. | 2026-12-12 | _(this commit)_ | `grep -rnE "AGENT_CAPABILITIES(\[\|\.get\()[\"']"` over `backend` finds no code or test indexing it by a literal key; the provider and role tags are kept in `tests/fixtures/registry_before.json` | 8,676 passed, 0 failed (note 9) |
+| `backend/tests/unit/test_eo_worker_pool.py` | The quota-ranked rotation tests, replaced by cycling tests | 2026-12-12 | _(this commit)_ | the module no longer imports `get_quota_snapshot` (a test pins it) | same run |
 
 
 ## Notes PV-03 (2026-12-11)
@@ -666,3 +671,60 @@ PV-02 tests.
    `EFFORT_PARAM["gemini"]["min"]` to `"low"` in the catalog and change the one test that names it.
 9. **Done when (yours to do):** unit tests green (done), then a staging run in `fast` and one in `beast` on the same task show clearly
    different reasoning-token counts in the usage log. Rollback: revert the commit.
+
+## Notes PV-09 (2026-12-12): registry becomes a view of the catalog
+
+Changes `backend/eo/registry.py`, `backend/eo/model_catalog.py`, `backend/eo/worker_pool.py`, `backend/eo/panel.py` and the
+private worker selectors of four agents; adds `backend/tests/fixtures/registry_before.json` and four test files. Built and
+checked on top of `main` at `8cfcf15` (PV-08). **Between PV-09 and PV-10 do not run the app on staging** (note 6).
+
+1. **What it does.** `AGENT_CAPABILITIES` (about 440 lines, 53 accounts) is now `build_agent_capabilities()`: one entry per
+   configured production key (`pool_keys`), a pool with no key set holds one placeholder named `primary_key(pool)`, each entry
+   has the same three fields, and `natural_roles` of every entry is the full set of the 40 role tags in the snapshot
+   (`ALL_ROLE_TAGS`, kept equal to `registry_before.json` by a test). `refresh_agent_capabilities()` rebuilds the table **in
+   place**: `eo.panel`, `eo.dynamic_chain` and others bind the name at import, so replacing the object would leave them stale.
+   The table is built at import from the environment; a key that appears later needs a refresh. The catalog gained `strengths`
+   per pool, `pool_key_names(pool)` and `pool_order(slot)`. `strengths` are all marked `UNVERIFIED` (nothing was measured on
+   the four models); replace them with eval results in PV-19. With `MINIME_USE_DEV_KEYS=1` both Groq pools share
+   `DEV_GROQ_API_KEY`, so that is one entry, not two.
+2. **`_select_workers`** returns exactly `worker_count` entries, cycling the eligible keys with those of the role's preferred
+   pool first (the pool order of the role tag's slot, else the `work` slot, silently: a role tag is not an unknown role). Keys in
+   no catalog pool come last. Signature, `key_override` precedence, the empty-pool `RuntimeError` and the
+   `worker_pool_selection` event (its `selected` is now the full cycled list) are unchanged. The module no longer imports
+   `get_quota_snapshot`.
+3. **Four more selectors had the same cut and are fixed too, though the guide lists only `worker_pool`.** `reviewer`,
+   `extraction_table_builder`, `note_table_builder` and `security_scanner` each took `ranked[:worker_count]`; with four accounts a
+   five-worker pool became four, which breaks the patch's own rule (no mode loses workers). They keep their quota ranking and
+   now cycle it. The suite showed it (12 failures on the first full run). PV-12 still reviews committee sizes.
+4. **`security_scanner` has one transitional change.** It builds Cloudflare `{account_id_env, token_env}` slots from registry
+   names, and a catalog key has no such pair. `_token_env_for` now returns a `PROD_`/`DEV_` name unchanged instead of raising, so
+   the scanner does not crash; its Cloudflare call cannot authenticate with it, and the existing fallback to the raw
+   Gitleaks/Semgrep findings applies until PV-11c moves it onto `slot_chain("code")`. Other unknown names still raise.
+5. **Panel.** `_best_match`'s `exclude` set is resolved through `resolve_legacy_key_env` (slot hint from `ROLE_TO_SLOT`, silent
+   while that map is empty), so an old name from a stored `key_overrides` excludes the account it now means. New helper
+   `resolve_key_overrides(plan)` resolves a whole map (strings, lists, lists nested in lists) and is for the loading point in
+   PV-10 step 3. Everything is a hint: an unusable name is left as it was and never raises. **Two guide points differ from the
+   code.** The Panel's prompts do not list accounts (`eo/inspector.py`'s prompt and the brief writer name none; the only hire
+   output is `agent_key`), so there was no list to reword; the `staff_task` docstring now says a hire is a hint. And the guide's
+   test says `GEMINI_API_KEY_14` "resolves to `GEMINI_API_KEY`", which is a retired name; it resolves to
+   `primary_key("gemini")` (`PROD_GEMINI_KEY_1`), as Appendix B and PV-10 say, and the test asserts that.
+6. **Transitional state until PV-10.** The chain builders in `generic_worker.py` and `dynamic_chain.py` still use their own
+   `PROVIDER_DEFAULT_MODEL` (no `anthropic` entry, so an Anthropic account gets model `""`) and `_chain_step_for(old name)` still
+   raises `KeyError` (H7). `quota_sentinel` and the Panel's quota ranking see no usage for the new names, so `_best_match`
+   returns the first key of the registry every time. All of that is PV-10 and PV-15.
+7. **Test expectations changed (all listed here).**
+   `test_agent_code_editor.py::TestRegistry` (was "8 `OPENROUTER_*` accounts"; now every account carries `code_editor` and is a
+   `PROD_`/`DEV_` name); `test_key_override.py` two scanner tests (they pin the old Cloudflare accounts in the scanner's own
+   table with a fixture until PV-11c); `test_agent_source_manager_exec.py::...test_emits_agent_start_with_worker_labeled_event`
+   (used the retired name `OPENROUTER_API_KEY_1`, now `PROD_GROQ_120B_KEY_1`); `test_eo_worker_pool.py` rewritten (the quota
+   rotation tests are replaced by cycling and preferred-pool tests); `test_eo_product_tier_map.py` needed no change.
+8. **New tests, 4 files plus additions.** `test_registry_catalog_view.py` (snapshot union, every old tag has a candidate, one more
+   entry with `PROD_GROQ_120B_KEY_2`, dev keys, in-place refresh), `test_eo_panel_legacy_hints.py`,
+   `test_pv09_private_worker_selectors.py`, and new catalog tests in `test_model_catalog.py`. The real-registry worker-pool tests
+   cover "four keys, five workers returns five".
+9. **Suite numbers.** Full run of `tests/unit tests/integration tests/static` on `main` at `8cfcf15` (PV-08) plus this patch,
+   Python 3.13, reduced environment (no `torch` or `laya`), 2 xdist workers: 8,676 passed, 0 failed, 107 skipped, 9 xfailed (PV-08 expected 8,565, plus 111). An earlier run on a PV-02 base had 12
+   failures, all of which pass without this patch; they led to notes 3 and 4. **Replace the row with your own full run.**
+10. **Lint.** CI's `ruff check .` (ruff 0.17.1, `select = E4/E7/E9/F`) was failing on `main` with one F401 that this patch did
+    not cause: `tests/unit/test_credit_pools.py` (PV-06) imported `utils.llm_client` and never used it. The import is removed
+    here, and `ruff check .` is clean on the patched tree.

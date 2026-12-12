@@ -20,437 +20,72 @@ import os
 import sys
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from eo import model_catalog as _catalog  # stdlib-only module, so no import cycle (PV-09)
 from memory.bus import read, write
 
-AGENT_CAPABILITIES = {
-    # --- Groq: sequential low-volume roles ---
-    "GROQ_API_KEY": {
-        "provider": "groq",
-        "strengths": ["general reasoning", "fast, reliable for sequential low-volume roles"],
-        # "researcher"/"writer"/"analyst"/"formatter" kept from the Part 5
-        # fix -- Migration Part 9's guide table omits these, but removing
-        # them would silently re-break staff_task()'s _best_match() for
-        # those four abstract roles (they'd have zero candidates again).
-        # Migration Part 12 §4: added "brainstormer", "outliner", "editor"
-        # for the richer non-coding role tags. Not a blind += of the
-        # guide's full list -- "writer"/"researcher"/"analyst"/
-        # "formatter"/"gatekeeper" were already present (Part 5/9 fixes
-        # above), so only the genuinely new roles were appended to avoid
-        # duplicate entries in this list.
-        "natural_roles": ["idea_planner", "prompt_writer", "test_writer", "report_writer", "gatekeeper",
-                           "researcher", "writer", "analyst", "formatter",
-                           "brainstormer", "outliner", "editor",
-                           # Bug fix (2026-08-12): hardware_speccer/architecture_diagrammer
-                           # used to each hardcode a single-entry CHAIN pointed at this
-                           # exact key with no fallback and no registry tag at all -- when
-                           # this one account rate-limited, hardware_speccer's price loop
-                           # burned it dry and architecture_diagrammer (running right after,
-                           # same key) had nothing to fall back to and hard-crashed. Both
-                           # are single-shot, "sequential low-volume" JSON-out calls, the
-                           # exact shape this pool already exists for -- tagging them here
-                           # (plus GROQ_API_KEY_10/11/12 below) gives both real quota
-                           # ranking, cooldown-awareness, and multi-account fallback via
-                           # eo/dynamic_chain.py instead of one unmonitored key.
-                           "hardware_speccer", "architecture_diagrammer"],
-    },
-
-    # Quota-reality fix, §11a: three of the five newly-provisioned Groq
-    # keys, reinforcing GROQ_API_KEY's 12-role catch-all pool above --
-    # previously zero sibling accounts, the single biggest real
-    # single-point-of-failure in the whole roster.
-    "GROQ_API_KEY_10": {
-        "provider": "groq",
-        "strengths": ["general reasoning", "fast, reliable for sequential low-volume roles"],
-        "natural_roles": ["idea_planner", "prompt_writer", "test_writer", "report_writer", "gatekeeper",
-                           "researcher", "writer", "analyst", "formatter",
-                           "brainstormer", "outliner", "editor",
-                           "hardware_speccer", "architecture_diagrammer"],  # bug fix, see GROQ_API_KEY above
-    },
-    "GROQ_API_KEY_11": {
-        "provider": "groq",
-        "strengths": ["general reasoning", "fast, reliable for sequential low-volume roles"],
-        "natural_roles": ["idea_planner", "prompt_writer", "test_writer", "report_writer", "gatekeeper",
-                           "researcher", "writer", "analyst", "formatter",
-                           "brainstormer", "outliner", "editor",
-                           "hardware_speccer", "architecture_diagrammer"],  # bug fix, see GROQ_API_KEY above
-    },
-    "GROQ_API_KEY_12": {
-        "provider": "groq",
-        "strengths": ["general reasoning", "fast, reliable for sequential low-volume roles"],
-        "natural_roles": ["idea_planner", "prompt_writer", "test_writer", "report_writer", "gatekeeper",
-                           "researcher", "writer", "analyst", "formatter",
-                           "brainstormer", "outliner", "editor",
-                           "hardware_speccer", "architecture_diagrammer"],  # bug fix, see GROQ_API_KEY above
-    },
-
-    # --- Groq: Reviewer Pool — base 3, reserve 2 (Part 3 §4.2) ---
-    # Part 3 §3.5: "extraction_table_builder" added to this same pool's
-    # tags, not a new pool -- structured multi-paper extraction is a
-    # fast, cheap, genuinely-parallel Groq-tier job (short JSON fields
-    # from one abstract each), the same shape as this pool's existing
-    # per-item review work, just a different role name reusing the
-    # identical base-3/reserve-2 accounts and fairness rotation.
-    # Part 4 §4.4: "note_table_builder" added the same way -- the
-    # Notes-domain sibling of extraction_table_builder, same shape,
-    # same pool, no new accounts.
-    # Data Layer §4c: "source_manager" and "backlink_detector" added the
-    # same way again, same pool, no new accounts. Both are notes-domain
-    # (agents/source_manager.py and agents/backlink_detector.py both
-    # pass domain="notes" on their generic_worker.run() calls) structured
-    # JSON-out reasoning jobs, the same shape as this pool's existing
-    # extraction_table_builder/note_table_builder work.
-    # "source_manager" specifically is REQUIRED here, not just a nice
-    # expertise-match: eo/worker_pool.py:_select_workers("source_manager",
-    # ...) -- the §2d parallel-chunk fan-out path -- raises RuntimeError
-    # if no account carries this tag, unlike eo/panel.py:_best_match()'s
-    # graceful whole-pool fallback that the plain sequential §2c path and
-    # backlink_detector's single §3b call both get either way. This pool
-    # is also a size-5 match for MODE_A_MAX_PARALLEL_WORKERS.
-    # §5b: "source_planner_lean" added the same way too. Despite its
-    # name, this role is NOT part of Part 2.4's tier-1 lean pipeline
-    # (prompt_writer_lean/code_writer_lean/reviewer_fixer_lean), which
-    # bypasses AGENT_CAPABILITIES entirely via its own hardcoded CHAIN --
-    # it hires through the ordinary generic_worker.run(role=...) path,
-    # same as source_manager/backlink_detector right above, so it
-    # belongs on the same notes-domain pool as those two. (§4c's own
-    # note deferred this exact tag with the reasoning "that's a design
-    # decision §5b's to make" -- §5b's module confirms generic_worker.run()
-    # is in fact its hiring path, so the tag lands here rather than
-    # staying deferred a second time.)
-    # §8b: "correction_locator" added here too, same reasoning and same
-    # patch-it-now precedent §5b's own note just established -- it hires
-    # through the same generic_worker.run(role=...) path as every other
-    # name in this list, nothing deferred.
-    # Bug fix (2026-08-12): "part_price_finder" added to this pool's tags
-    # on all 7 accounts below, same reuse-not-new-pool pattern as every
-    # other addition to this list -- part_price_finder.find_price() is a
-    # short, cheap, genuinely-parallel per-part extraction call (a dozen
-    # snippets -> one JSON object), the same shape this pool already
-    # exists for. Previously part_price_finder had NO registry tag at
-    # all and hardcoded its own 2-step CHAIN (one Groq key, one Cerebras
-    # key), so agents/hardware_speccer.py's _populate_prices() had no way
-    # to fan work out across this pool -- it called find_price() once per
-    # part in a plain sequential for-loop, all N calls fighting over the
-    # same 1-2 accounts. See eo/worker_pool.py's role_tag-parameterized
-    # _select_workers(), now reused here exactly as
-    # agents/code_writers.py already reuses it for "implementer".
-    "GROQ_API_KEY_6": {"provider": "groq", "strengths": ["code review"], "natural_roles": ["verifier", "fact_checker", "editor", "extraction_table_builder", "note_table_builder", "source_manager", "backlink_detector", "source_planner_lean", "correction_locator", "part_price_finder"]},
-    "GROQ_API_KEY_7": {"provider": "groq", "strengths": ["code review"], "natural_roles": ["verifier", "fact_checker", "editor", "extraction_table_builder", "note_table_builder", "source_manager", "backlink_detector", "source_planner_lean", "correction_locator", "part_price_finder"]},
-    "GROQ_API_KEY_8": {"provider": "groq", "strengths": ["code review"], "natural_roles": ["verifier", "fact_checker", "editor", "extraction_table_builder", "note_table_builder", "source_manager", "backlink_detector", "source_planner_lean", "correction_locator", "part_price_finder"]},
-    "GROQ_RESERVE_1": {"provider": "groq", "strengths": ["code review"], "natural_roles": ["verifier", "fact_checker", "editor", "extraction_table_builder", "note_table_builder", "source_manager", "backlink_detector", "source_planner_lean", "correction_locator", "part_price_finder"]},
-    "GROQ_RESERVE_2": {"provider": "groq", "strengths": ["code review"], "natural_roles": ["verifier", "fact_checker", "editor", "extraction_table_builder", "note_table_builder", "source_manager", "backlink_detector", "source_planner_lean", "correction_locator", "part_price_finder"]},
-    # Quota-reality fix, §11a: remaining 2 of the 5 newly-provisioned Groq
-    # keys, reinforcing this 9-role extraction pool -- the secondary
-    # pressure point behind GROQ_API_KEY's catch-all pool above.
-    "GROQ_API_KEY_13": {"provider": "groq", "strengths": ["code review"], "natural_roles": ["verifier", "fact_checker", "editor", "extraction_table_builder", "note_table_builder", "source_manager", "backlink_detector", "source_planner_lean", "correction_locator", "part_price_finder"]},
-    "GROQ_API_KEY_14": {"provider": "groq", "strengths": ["code review"], "natural_roles": ["verifier", "fact_checker", "editor", "extraction_table_builder", "note_table_builder", "source_manager", "backlink_detector", "source_planner_lean", "correction_locator", "part_price_finder"]},
+# --- PV-09: AGENT_CAPABILITIES is a VIEW of the model catalog ---------------
+#
+# It used to be a hand-written table of 53 accounts keyed by retired key names
+# (about 500 lines, in git history at the tag `pre-provider-consolidation`).
+# Now there is one entry per CONFIGURED production key -- every name
+# eo.model_catalog.pool_keys(pool) returns for the four pools (a pool with no
+# key set holds one placeholder entry named after its primary key, so the table
+# is never empty, for example in tests). Every entry has the same three fields as
+# before: `provider`, `strengths` (both from the pool in the catalog) and
+# `natural_roles`.
+#
+# `natural_roles` of EVERY entry is the full set of role tags below: every model
+# can serve every role, and the preference lives in the slot chains
+# (eo/model_catalog.py SLOTS, used by eo/dynamic_chain.py from PV-10). The tags
+# are the union of the ones the old table carried
+# (tests/fixtures/registry_before.json is the snapshot; a test keeps the two
+# equal). Adding PROD_GROQ_120B_KEY_2 to the environment adds an account with no
+# code change; call refresh_agent_capabilities() when a test changes the
+# environment.
+#
+# Defined HERE, before the `from agents import ...` block near the end of this
+# module, on purpose: agents import eo.worker_pool / eo.quota_sentinel, which
+# read AGENT_CAPABILITIES from a partially initialised eo.registry.
+ALL_ROLE_TAGS = (
+    "analyst", "architecture_diagrammer", "backlink_detector", "brainstormer", "code_editor", "content_writer",
+    "correction_locator", "dependency_mapper", "documentation_writer", "duplication_checker", "editor",
+    "extraction_table_builder", "fact_checker", "final_qa", "formatter", "gatekeeper", "hardware_speccer",
+    "idea_planner", "implementer", "inspector", "logic_architect", "mech_primitive", "mech_section",
+    "mech_subsection", "memory_search", "note_table_builder", "outliner", "panel_member_b", "part_price_finder",
+    "prompt_writer", "report_writer", "researcher", "security_reviewer", "sga", "source_manager",
+    "source_planner_lean", "structure_architect", "test_writer", "verifier", "writer",
+)
 
 
-    # --- Groq: Structure Architect (isolated single account) ---
-    "GROQ_API_KEY_9": {
-        "provider": "groq", "strengths": ["file/folder planning"], "natural_roles": ["structure_architect"],
-    },
+def build_agent_capabilities() -> dict:
+    """A fresh account table built from the catalog and the current
+    environment: one entry per configured key of each pool, or the pool's
+    placeholder name when none is set. Names only, never key values."""
+    capabilities = {}
+    for pool, spec in _catalog.POOLS.items():
+        for name in _catalog.pool_key_names(pool):
+            capabilities[name] = {
+                "provider": spec["provider"],
+                "strengths": list(spec["strengths"]),
+                "natural_roles": list(ALL_ROLE_TAGS),
+            }
+    return capabilities
 
-    # --- Groq: Starter General Agents (not part of role hiring, tracked for quota) ---
-    "SGA_GROQ_1": {"provider": "groq", "strengths": ["fast direct answers"], "natural_roles": ["sga"]},
-    "SGA_GROQ_2": {"provider": "groq", "strengths": ["fast direct answers"], "natural_roles": ["sga"]},
-    "SGA_GROQ_3": {"provider": "groq", "strengths": ["fast direct answers"], "natural_roles": ["sga"]},
 
-    # --- Groq: Inspector (isolated, not part of role hiring, tracked for quota) ---
-    "EO_INSPECTOR_GROQ_KEY_1": {"provider": "groq", "strengths": ["triage"], "natural_roles": ["inspector"]},
-    "EO_INSPECTOR_GROQ_KEY_2": {"provider": "groq", "strengths": ["triage"], "natural_roles": ["inspector"]},
+AGENT_CAPABILITIES = build_agent_capabilities()
 
-    # --- Cerebras: Code Writer Pool — base 5, reserve 3 (Part 3 §4.1) ---
-    # Part 6 §6.2: "content_writer" added to this same pool's tags, not a
-    # new pool -- content fan-out is a fast, cheap, genuinely-parallel
-    # per-platform generation job, the same shape as this pool's existing
-    # per-module code-writing work, just a different role name reusing
-    # the identical base-5/reserve-3 accounts and fairness rotation
-    # (agents/content_adapter_pool.py, via eo/worker_pool.py's shared
-    # role_tag-parameterized selection). No separate keys provisioned —
-    # quota-aware ranking already spreads load across whatever's
-    # least-used regardless of which tag(s) an account carries.
-    #
-    # G3b (Master Guide, "G3/G4" Level 0->1 LLM primitive path):
-    # "mech_primitive" added the same way -- agents/mech_primitive_pool.py
-    # fans one small LLM call out per uncovered part, same genuinely-
-    # parallel, independent-per-item shape as content fan-out, so it
-    # reuses this pool's accounts and rotation instead of provisioning
-    # its own.
-    #
-    # G3e-2 (Master Guide, "G3/G4" Level 1->2 "Subsections", generate
-    # half): "mech_subsection" added the same way again --
-    # agents/mech_subsection_pool.py fans one small LLM call out per
-    # subsection needing its mount placed relative to its part, same
-    # genuinely-parallel, independent-per-item shape as its Level 0->1
-    # sibling, so it reuses this same pool instead of provisioning its
-    # own.
-    #
-    # G3f-1 (Master Guide, "G3/G4" Level 2->3 "Sections", generate half):
-    # "mech_section" added the same way again -- agents/
-    # mech_section_pool.py fans one small LLM call out per SECTION
-    # (proposing every non-anchor subsection's placement relative to its
-    # section's own anchor subsection at once), same genuinely-parallel,
-    # independent-per-item shape one level further up, so it reuses this
-    # same pool instead of provisioning its own.
-    # OR-3e: Cerebras -> OpenRouter (registry-level). This pool feeds
-    # eo/worker_pool.py's _select_workers_for_role() for every agent tagged
-    # "implementer"/"content_writer"/"mech_primitive"/"mech_subsection"/
-    # "mech_section" (agents/code_writers.py, content_adapter_pool.py,
-    # mech_primitive_pool.py, mech_section_pool.py, mech_subsection_pool.py).
-    # Editing each agent file's own chain-building line isn't enough on its
-    # own -- key_env is handed out by THIS table before any of those files
-    # even run, so the account itself has to change here, not just the
-    # provider string each file writes into its chain step. Reliability
-    # overhaul plan OR-3d flagged this as the risky, non-blind-swap part of
-    # the audit; this closes it out. Key numbering carried over 1:1 from the
-    # Cerebras slots it replaces, matching OR-2's .env.example naming.
-    # W5.2: "code_editor" (agents/code_editor.py, Chat Edit mode) is tagged on
-    # exactly the accounts that already carry "implementer" -- these 8 are the only
-    # ones that do -- so its quota-aware chain starts from the same code-generation
-    # pool instead of a new one.
-    "OPENROUTER_API_KEY_1": {"provider": "openrouter", "strengths": ["code generation"], "natural_roles": ["implementer", "content_writer", "mech_primitive", "mech_subsection", "mech_section", "code_editor"]},
-    "OPENROUTER_API_KEY_2": {"provider": "openrouter", "strengths": ["code generation"], "natural_roles": ["implementer", "content_writer", "mech_primitive", "mech_subsection", "mech_section", "code_editor"]},
-    "OPENROUTER_API_KEY_3": {"provider": "openrouter", "strengths": ["code generation"], "natural_roles": ["implementer", "content_writer", "mech_primitive", "mech_subsection", "mech_section", "code_editor"]},
-    "OPENROUTER_API_KEY_4": {"provider": "openrouter", "strengths": ["code generation"], "natural_roles": ["implementer", "content_writer", "mech_primitive", "mech_subsection", "mech_section", "code_editor"]},
-    "OPENROUTER_API_KEY_5": {"provider": "openrouter", "strengths": ["code generation"], "natural_roles": ["implementer", "content_writer", "mech_primitive", "mech_subsection", "mech_section", "code_editor"]},
-    "OPENROUTER_RESERVE_1": {"provider": "openrouter", "strengths": ["code generation"], "natural_roles": ["implementer", "content_writer", "mech_primitive", "mech_subsection", "mech_section", "code_editor"]},
-    "OPENROUTER_RESERVE_2": {"provider": "openrouter", "strengths": ["code generation"], "natural_roles": ["implementer", "content_writer", "mech_primitive", "mech_subsection", "mech_section", "code_editor"]},
-    "OPENROUTER_RESERVE_3": {"provider": "openrouter", "strengths": ["code generation"], "natural_roles": ["implementer", "content_writer", "mech_primitive", "mech_subsection", "mech_section", "code_editor"]},
 
-    # --- Cerebras: Fixer Pool (fixed 3, no reserve tier defined anywhere in Parts 1-8) ---
-    # NOTE: agents/fixer_pool.py stopped reading this table for its own keys
-    # as of OR-3a (it hardcodes OPENROUTER_KEY_ENVS directly) -- these three
-    # entries are dead weight for that agent specifically, but left in place
-    # since nothing else in this audit confirmed another live reader of the
-    # "fixer" tag. Out of scope for OR-3d/3e; revisit separately if this
-    # table needs a dead-entry cleanup pass.
-    # --- Fixer Pool: no registry entries needed ---
-    # OR-3f: removed the 3 CEREBRAS_API_KEY_6/7/8 entries that used to sit
-    # here. Confirmed dead as of OR-3a: agents/fixer_pool.py hardcodes its
-    # own OPENROUTER_KEY_ENVS list directly and has never read this table
-    # for key selection, and nothing else in the codebase reads the
-    # "fixer" natural_roles tag. If a future agent needs a registry-driven
-    # fixer pool, add fresh entries rather than reviving these -- the old
-    # CEREBRAS_API_KEY_6/7/8 slots are being retired along with the rest
-    # of the Cerebras roster.
-    # Note: "report_writer" is no longer tagged on CEREBRAS_API_KEY_1 as it
-    # was pre-Part-9 -- GROQ_API_KEY above already covers that role, and
-    # Part 9's real account table ties CEREBRAS_API_KEY_1-5/RESERVE_1-3
-    # to "implementer" only, matching code_writers.py's actual pool.
+def refresh_agent_capabilities() -> dict:
+    """Rebuild AGENT_CAPABILITIES from the current environment, IN PLACE.
 
-    # --- OpenRouter: EO Panel Member B (isolated, real key name confirmed in Part 2 §0.2) ---
-    # OR-3f: Cerebras -> OpenRouter. Was EO_PANEL_CEREBRAS_KEY -- renamed to
-    # EO_PANEL_OPENROUTER_KEY (NEW env var, not a reused slot -- this is an
-    # isolated single account, not part of the OPENROUTER_API_KEY_1..9 pool,
-    # so nothing populates it automatically; add it to your real .env before
-    # removing the old Cerebras key). See eo/panel.py's MEMBER_B_CHAIN /
-    # BRIEF_WRITER_CHAIN for the two call sites, and that file's own note on
-    # what this does to Member B's "distinct model lineage" purpose.
-    "EO_PANEL_OPENROUTER_KEY": {
-        "provider": "openrouter", "strengths": ["distinct model lineage", "second opinion"],
-        # Migration Part 12 §4: added "researcher", "fact_checker".
-        "natural_roles": ["panel_member_b", "researcher", "fact_checker"],
-    },
-
-    # --- Cloudflare: Security Scanner Pool — base 5, reserve 3 (Part 3 §4.3) ---
-    # Replaces the old single made-up CLOUDFLARE_API_KEY_1 entry, which
-    # didn't correspond to any slot security_scanner.py actually rotates
-    # through (its real CLOUDFLARE_KEY_SLOTS are 4-8, plus 3 reserve slots
-    # with their own env-var naming pattern). Dict keys are account_id_env
-    # strings, not token_env, per Part 8 §2's key_id convention -- that's
-    # what log_usage() actually keys cloudflare usage under. "dependency_mapper"
-    # kept on the first slot only, preserving the one existing candidate
-    # for that role that Part 9's literal guide table dropped entirely.
-    "CLOUDFLARE_ACCOUNT_ID_4": {
-        "provider": "cloudflare", "key_id": "CLOUDFLARE_ACCOUNT_ID_4",
-        "strengths": ["security scanning"], "natural_roles": ["security_reviewer", "dependency_mapper"],
-    },
-    "CLOUDFLARE_ACCOUNT_ID_5": {
-        "provider": "cloudflare", "key_id": "CLOUDFLARE_ACCOUNT_ID_5",
-        "strengths": ["security scanning"], "natural_roles": ["security_reviewer"],
-    },
-    "CLOUDFLARE_ACCOUNT_ID_6": {
-        "provider": "cloudflare", "key_id": "CLOUDFLARE_ACCOUNT_ID_6",
-        "strengths": ["security scanning"], "natural_roles": ["security_reviewer"],
-    },
-    "CLOUDFLARE_ACCOUNT_ID_7": {
-        "provider": "cloudflare", "key_id": "CLOUDFLARE_ACCOUNT_ID_7",
-        "strengths": ["security scanning"], "natural_roles": ["security_reviewer"],
-    },
-    "CLOUDFLARE_ACCOUNT_ID_8": {
-        "provider": "cloudflare", "key_id": "CLOUDFLARE_ACCOUNT_ID_8",
-        "strengths": ["security scanning"], "natural_roles": ["security_reviewer"],
-    },
-    "CF_SCANNER_RESERVE_1_ACCOUNT_ID": {
-        "provider": "cloudflare", "key_id": "CF_SCANNER_RESERVE_1_ACCOUNT_ID",
-        "strengths": ["security scanning"], "natural_roles": ["security_reviewer"],
-    },
-    "CF_SCANNER_RESERVE_2_ACCOUNT_ID": {
-        "provider": "cloudflare", "key_id": "CF_SCANNER_RESERVE_2_ACCOUNT_ID",
-        "strengths": ["security scanning"], "natural_roles": ["security_reviewer"],
-    },
-    "CF_SCANNER_RESERVE_3_ACCOUNT_ID": {
-        "provider": "cloudflare", "key_id": "CF_SCANNER_RESERVE_3_ACCOUNT_ID",
-        "strengths": ["security scanning"], "natural_roles": ["security_reviewer"],
-    },
-
-    # --- Mistral, GitHub Models, HuggingFace: single-account fixed-purpose roles ---
-    "MISTRAL_API_KEY": {
-        "provider": "mistral", "strengths": ["documentation", "long-form writing"],
-        # "final_qa" kept -- Part 9's literal guide table dropped it,
-        # which would have left that role with zero candidates.
-        # Migration Part 12 §4: added "writer", "editor".
-        "natural_roles": ["documentation_writer", "final_qa", "writer", "editor"],
-    },
-    # Quota-reality fix, §4 (2026-07-30): GITHUB_MODELS_PAT / EO_PANEL_GITHUB_PAT
-    # entries removed -- GitHub Models retired in full today, and no CHAIN
-    # anywhere in the repo references either key_env anymore (test_writer.py,
-    # responder.py, eo/panel.py's MEMBER_C_CHAIN, eo/inspector.py, and the
-    # rest were all moved off or had the step removed as part of this pass).
-    # "HUGGINGFACE_API_KEY" kept -- Part 9's literal guide table omits it
-    # entirely, but it's the only registered candidate for "memory_search"
-    # and "duplication_checker"; dropping it would silently break hiring
-    # for both roles again, the same failure mode Part 5 originally fixed.
-    "HUGGINGFACE_API_KEY": {
-        "provider": "huggingface", "strengths": ["semantic search", "duplication detection"],
-        "natural_roles": ["memory_search", "duplication_checker"],
-    },
-
-    # --- Gemini/Mistral/HF rollout, Patch 3 (§4a of the rollout guide) ---
-    # Tag-only additions for the pools where resolve_role()/_best_match()/
-    # _select_workers() actually consult AGENT_CAPABILITIES -- see the
-    # guide's §1 table before adding any more entries here.
-    #
-    # NOTE on "model": agents/generic_worker.py's _chain_step_for() always
-    # sets a tag-driven step's model from PROVIDER_DEFAULT_MODEL[provider]
-    # -- it never reads a per-entry "model" field (none of the entries
-    # above carry one either, except cloudflare's key_id, which is a
-    # different field entirely). So GEMINI_API_KEY_1/_2/_3 below all run
-    # as gemini-2.5-flash (PROVIDER_DEFAULT_MODEL["gemini"]) when hired
-    # through this tag-driven path, NOT the flash-lite/flash/pro split
-    # the guide's §4a table lists -- that split only applies to roles
-    # patched with their own explicit CHAIN step (structure_architect,
-    # inspector, documentation_agent -- Patches 4-6). Same story for
-    # HUGGINGFACE_API_KEY_2..5: they run as PROVIDER_DEFAULT_MODEL
-    # ["huggingface"] ("openai/gpt-oss-120b:fastest"), not a separately
-    # chosen small/fast model, unless a later patch adds a CHAIN override.
-    # A per-entry model override is out of scope for Patch 3 -- it would
-    # change agents/generic_worker.py's _chain_step_for() and
-    # eo/worker_pool.py's step-building too, not just this dict.
-    "GEMINI_API_KEY_1": {
-        "provider": "gemini", "strengths": ["fast, simple-shaped roles"],
-        "natural_roles": ["formatter", "outliner", "brainstormer"],
-    },
-    "GEMINI_API_KEY_2": {
-        "provider": "gemini", "strengths": ["mid-weight reasoning"],
-        "natural_roles": ["writer", "editor", "researcher"],
-    },
-    "GEMINI_API_KEY_3": {
-        "provider": "gemini", "strengths": ["heavier reasoning"],
-        "natural_roles": ["analyst", "fact_checker", "final_qa"],
-    },
-    "MISTRAL_API_KEY_2": {
-        "provider": "mistral", "strengths": ["writing", "editing"],
-        "natural_roles": ["writer", "editor"],
-    },
-    "MISTRAL_API_KEY_3": {
-        "provider": "mistral", "strengths": ["writing", "editing"],
-        "natural_roles": ["writer", "editor"],
-    },
-    "MISTRAL_API_KEY_4": {
-        "provider": "mistral", "strengths": ["final review pass"],
-        "natural_roles": ["final_qa"],
-    },
-    # Extraction pool (§4a) -- same notes-domain pool as
-    # GROQ_API_KEY_6/7/8 + GROQ_RESERVE_1/2 above; these HF accounts add
-    # real redundancy to that pool, not a new one.
-    "HUGGINGFACE_API_KEY_2": {
-        "provider": "huggingface", "strengths": ["structured extraction"],
-        "natural_roles": ["source_manager", "backlink_detector"],
-    },
-    "HUGGINGFACE_API_KEY_3": {
-        "provider": "huggingface", "strengths": ["structured extraction"],
-        "natural_roles": ["source_manager", "backlink_detector"],
-    },
-    "HUGGINGFACE_API_KEY_4": {
-        "provider": "huggingface", "strengths": ["structured extraction"],
-        "natural_roles": ["source_planner_lean", "correction_locator", "note_table_builder"],
-    },
-    "HUGGINGFACE_API_KEY_5": {
-        "provider": "huggingface", "strengths": ["structured extraction"],
-        "natural_roles": ["source_planner_lean", "correction_locator", "note_table_builder"],
-    },
-
-    # --- Patch 8 (rollout guide §3/§10) — implementer split, first of the
-    # 2 reserve keys env(example).txt held back untagged
-    # ("-> RESERVE, untagged — hold for §3 (logic_architect /
-    # performance_reviewer)"). logic_architect is pure reasoning (designs
-    # the approach before any code is written) with no real filesystem/
-    # sandbox action of its own, so — unlike performance_reviewer below —
-    # it belongs here as a tag, not a dedicated module: it hires through
-    # the ordinary generic_worker.run(role="logic_architect", ...) path,
-    # same as idea_planner/analyst/every other AGENT_CAPABILITIES-tagged
-    # reasoning role. No per-entry "model" override (see the Patch 3 note
-    # above this dict) -- runs as PROVIDER_DEFAULT_MODEL["gemini"]
-    # (gemini-3.6-flash), the same pinned, confirmed-GA model every other
-    # tag-driven Gemini entry in this dict already runs as post-Patch-5b.
-    # GEMINI_API_KEY_13 (the second reserve key) is deliberately NOT
-    # tagged here or anywhere else in this dict -- it's performance_
-    # reviewer's own dedicated CHAIN in agents/performance_reviewer.py,
-    # not a tag-driven account, so it must stay out of AGENT_CAPABILITIES
-    # or it would also become eligible for the whole-pool quota-ranked
-    # fallback any OTHER untagged role could land on.
-    "GEMINI_API_KEY_12": {
-        "provider": "gemini", "strengths": ["algorithm/approach design before implementation"],
-        "natural_roles": ["logic_architect"],
-    },
-
-    # Quota-reality fix, §11b: four of the five newly-provisioned Gemini
-    # keys, padding the tag-driven catch-all pool (GEMINI_API_KEY_1/2/3
-    # above) -- genuinely useful now that §2's PROVIDER_DEFAULT_MODEL
-    # switch (agents/generic_worker.py) is in, since padding accounts
-    # still pinned to gemini-3.6-flash would just buy more 20/day
-    # ceilings. The fifth new key, GEMINI_API_KEY_14, is NOT tagged here
-    # -- it's performance_reviewer.py's own dedicated CHAIN account (§11b
-    # / §6), not a tag-driven one.
-    "GEMINI_API_KEY_15": {
-        "provider": "gemini", "strengths": ["fast, simple-shaped roles"],
-        "natural_roles": ["formatter", "outliner", "brainstormer"],
-    },
-    "GEMINI_API_KEY_16": {
-        "provider": "gemini", "strengths": ["mid-weight reasoning"],
-        "natural_roles": ["writer", "editor", "researcher"],
-    },
-    "GEMINI_API_KEY_17": {
-        "provider": "gemini", "strengths": ["heavier reasoning"],
-        "natural_roles": ["analyst", "fact_checker", "final_qa"],
-    },
-    "GEMINI_API_KEY_18": {
-        "provider": "gemini", "strengths": ["fast, simple-shaped roles"],
-        "natural_roles": ["formatter", "outliner", "brainstormer"],
-    },
-
-    # Quota-reality fix, §11c: 2 of the 3 newly-provisioned Mistral keys,
-    # padding the writer/editor/final_qa pool (MISTRAL_API_KEY_2/3/4
-    # above), same pattern. The third new key, MISTRAL_API_KEY_8, is NOT
-    # tagged here -- it's documentation_agent.py's own dedicated CHAIN
-    # account (§11c/§7), not a tag-driven one.
-    "MISTRAL_API_KEY_9": {
-        "provider": "mistral", "strengths": ["writing", "editing"],
-        "natural_roles": ["writer", "editor"],
-    },
-    "MISTRAL_API_KEY_10": {
-        "provider": "mistral", "strengths": ["final review pass"],
-        "natural_roles": ["final_qa"],
-    },
-    # Quota-reality fix, §11d: the 3 newly-provisioned HuggingFace keys
-    # (_8/_9/_10) are deliberately NOT added here -- they're embeddings
-    # accounts, wired into utils/embedding.py's HF_EMBEDDING_KEY_ENVS
-    # instead, a different job with a much worse $0.10/month-per-call
-    # ratio on the chat/extraction pool above (§5).
-}
-
+    The same dict object is updated, because eo.panel, eo.dynamic_chain,
+    eo.worker_pool consumers and others bind the name at import time; replacing
+    the object would leave them looking at a stale table. For tests that change
+    the environment (and for a process that learns about a new key)."""
+    fresh = build_agent_capabilities()
+    AGENT_CAPABILITIES.clear()
+    AGENT_CAPABILITIES.update(fresh)
+    return AGENT_CAPABILITIES
 
 
 ROLE_PROMPTS_KEY = "registry:role_prompts"

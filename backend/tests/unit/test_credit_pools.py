@@ -16,7 +16,6 @@ from pathlib import Path
 import pytest
 
 from eo import credits, plans
-from utils import llm_client
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 PLANS_JSON = BACKEND_DIR / "config" / "plans.json"

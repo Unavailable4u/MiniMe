@@ -110,7 +110,9 @@ def _select_workers(worker_count: int) -> list:
         )
     snapshot = get_quota_snapshot()
     ranked = sorted(pool, key=lambda k: (snapshot.get(k) or {}).get("pct") or 0.0)
-    return ranked[:worker_count]
+    # PV-09: exactly `worker_count` entries, cycling when there are fewer accounts than workers
+    # (the registry is now a view of the catalog, a handful of keys); the keys are hints (PD-11).
+    return [ranked[i % len(ranked)] for i in range(max(0, worker_count))]
 
 
 def _strip_fences(text: str) -> str:

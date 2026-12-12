@@ -70,6 +70,13 @@ def _token_env_for(account_id_env: str) -> str:
     if account_id_env.startswith("CF_SCANNER_RESERVE_") and account_id_env.endswith("_ACCOUNT_ID"):
         n = account_id_env[len("CF_SCANNER_RESERVE_"):-len("_ACCOUNT_ID")]
         return f"CF_SCANNER_RESERVE_{n}_API_TOKEN"
+    if account_id_env.startswith(("PROD_", "DEV_")):
+        # PV-09 (transitional, until PV-11c moves this module onto slot_chain("code")):
+        # the registry now holds catalog keys, not Cloudflare accounts. Return the name
+        # unchanged so the scanner keeps running; its Cloudflare step cannot authenticate
+        # with it, the summarising call fails, and run() already falls back to the raw
+        # Gitleaks/Semgrep findings (see _scan_one) instead of crashing.
+        return account_id_env
     raise ValueError(f"Don't know how to derive a token_env for account_id_env {account_id_env!r} "
                      f"— add its naming pattern to _token_env_for().")
 
@@ -92,7 +99,9 @@ def _select_workers(worker_count: int, key_override=None) -> list:
         raise RuntimeError("security_scanner: no accounts tagged 'security_reviewer' in AGENT_CAPABILITIES.")
     snapshot = get_quota_snapshot()
     ranked = sorted(pool, key=lambda k: (snapshot.get(k) or {}).get("pct") or 0.0)
-    return [_slot_for(k) for k in ranked[:worker_count]]
+    # PV-09: exactly `worker_count` entries, cycling when there are fewer accounts than workers
+    # (the registry is now a view of the catalog, a handful of keys); the keys are hints (PD-11).
+    return [_slot_for(ranked[i % len(ranked)]) for i in range(max(0, worker_count))]
 
 SYSTEM_PROMPT = """You are a security auditor. You will be given one code
 module PLUS the raw findings already reported by two real, deterministic

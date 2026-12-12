@@ -740,8 +740,10 @@ class TestRegistry:
                   if "code_editor" in v.get("natural_roles", [])}
         assert implementer, "sanity: some accounts carry implementer"
         assert editor == implementer
-        assert all(k.startswith("OPENROUTER_") for k in editor)
-        assert len(editor) == 8
+        # PV-09: the registry is a view of the model catalog, so every configured
+        # key carries every role tag (it was 8 OpenRouter accounts before).
+        assert editor == set(AGENT_CAPABILITIES)
+        assert all(k.startswith(("PROD_", "DEV_")) for k in editor)
 
     def test_has_a_product_tier_row(self):
         from eo.product_tier_map import AGENT_PRODUCT_TIER_MAP

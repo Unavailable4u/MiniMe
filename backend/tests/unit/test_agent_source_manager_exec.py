@@ -126,7 +126,7 @@ class TestRunChunkWorker:
         monkeypatch.setattr(source_manager, "_parse_mode_a_topics", lambda raw, ids: [])
         monkeypatch.setattr(source_manager, "_topics_to_ops", lambda topics: ([], []))
 
-        source_manager._run_chunk_worker("ctx", {"n1": {}}, "OPENROUTER_API_KEY_1", 3,
+        source_manager._run_chunk_worker("ctx", {"n1": {}}, "PROD_GROQ_120B_KEY_1", 3,
                                           session_id="sess-1")
         start_events = [e for e in events if e[0] == "agent_start"]
         assert len(start_events) == 1
