@@ -392,6 +392,9 @@ def _all_priced(shipped_cfg):
         for model in models:
             p = credits.prices_for(provider, model)
             rows.append((provider, model, p.input, p.cached_input, p.output))
+            long = credits.prices_for(provider, model, 10**9)          # PV-06: the long-prompt row, if any
+            if (long.input, long.cached_input, long.output) != (p.input, p.cached_input, p.output):
+                rows.append((provider, model + " (long prompt)", long.input, long.cached_input, long.output))
     for provider, models in shipped_cfg["models"].items():
         for model, entry in models.items():
             if provider in llm_client._TOKEN_PRICES_PER_MILLION and \
@@ -453,6 +456,176 @@ def test_shipped_credits_json_values_are_sane(shipped):
     assert set(d) == {"input", "cached_input", "output"}
     for entry in [d] + [e for models in shipped["models"].values() for e in models.values()]:
         for key, value in entry.items():
+            if key == "long_prompt":                      # PV-06: a nested price row
+                assert set(value) == {"threshold_prompt_tokens", "input", "cached_input", "output"}
+                assert isinstance(value["threshold_prompt_tokens"], int) and value["threshold_prompt_tokens"] > 0
+                value = {k: v for k, v in value.items() if k != "threshold_prompt_tokens"}
+                for price in value.values():
+                    assert isinstance(price, (int, float)) and not isinstance(price, bool) and price >= 0
+                continue
             assert key in {"input", "cached_input", "output"}
             assert isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
     assert plans.credits_per_usd() > 0
+
+
+# =====================================================================
+# PV-06: the long-prompt tier, and the four shipped rows
+# =====================================================================
+# A model's whole request moves to its `long_prompt` row once the TOTAL prompt
+# (input + cache reads + cache writes; `input` already includes them, see the
+# module docstring) is OVER threshold_prompt_tokens. Hermetic: a fake model
+# "model-h" priced like Haiku 5.5 (short 0.10 / 0.01 / 0.50, long 0.50 / 0.05 / 2.50).
+
+LONG_CREDITS = {
+    "default_prices_usd_per_million": {"input": 1.0, "cached_input": 1.0, "output": 3.0},
+    "models": {
+        "anthropic": {"model-h": {"cached_input": 0.01, "long_prompt": {
+            "threshold_prompt_tokens": 100000, "input": 0.50, "cached_input": 0.05, "output": 2.50}}},
+    },
+}
+LONG_TABLE = {"anthropic": {"model-h": {"input": 0.10, "output": 0.50}}}
+
+
+@pytest.fixture
+def haiku_like(tmp_path, monkeypatch):
+    cfg = tmp_path / "credits-long.json"
+    cfg.write_text(json.dumps(LONG_CREDITS), encoding="utf-8")
+    monkeypatch.setenv("CREDITS_CONFIG_PATH", str(cfg))
+    monkeypatch.setattr(llm_client, "_TOKEN_PRICES_PER_MILLION", LONG_TABLE)
+    credits.reload_config()
+
+
+def test_a_60k_prompt_is_charged_at_the_short_rate(haiku_like):
+    got = credits.credits_for("anthropic", "model-h", 60_000, 0, 1_000)
+    assert got == pytest.approx(usd(60_000 * 0.10 + 1_000 * 0.50))
+
+
+def test_a_110k_prompt_is_charged_at_the_long_rate_for_every_token(haiku_like):
+    got = credits.credits_for("anthropic", "model-h", 110_000, 0, 1_000)
+    assert got == pytest.approx(usd(110_000 * 0.50 + 1_000 * 2.50))
+
+
+def test_60k_plus_50k_cache_reads_counts_as_110k_and_is_long(haiku_like):
+    # input is the TOTAL prompt: 60,000 plain + 50,000 read from cache
+    got = credits.credits_for("anthropic", "model-h", 110_000, 50_000, 1_000)
+    assert got == pytest.approx(usd(60_000 * 0.50 + 50_000 * 0.05 + 1_000 * 2.50))
+
+
+def test_cache_writes_also_count_toward_the_threshold(haiku_like):
+    # 60,000 plain + 50,000 written to the cache: the caller folds the writes into `input`
+    got = credits.credits_for("anthropic", "model-h", 110_000, 0, 0)
+    assert got == pytest.approx(usd(110_000 * 0.50))
+
+
+def test_exactly_the_threshold_is_still_short_and_one_more_token_is_long(haiku_like):
+    at = credits.credits_for("anthropic", "model-h", 100_000, 0, 0)
+    over = credits.credits_for("anthropic", "model-h", 100_001, 0, 0)
+    assert at == pytest.approx(usd(100_000 * 0.10))
+    assert over == pytest.approx(usd(100_001 * 0.50))
+
+
+def test_a_small_call_with_a_huge_cached_part_still_crosses_the_threshold(haiku_like):
+    got = credits.credits_for("anthropic", "model-h", 105_000, 95_000, 0)
+    assert got == pytest.approx(usd(10_000 * 0.50 + 95_000 * 0.05))
+
+
+def test_cost_usd_for_uses_the_same_tier(haiku_like):
+    assert credits.cost_usd_for("anthropic", "model-h", 110_000, 0, 1_000) == pytest.approx(
+        (110_000 * 0.50 + 1_000 * 2.50) / 1_000_000, abs=1e-8)
+
+
+def test_prices_for_takes_the_prompt_size_and_defaults_to_the_short_row(haiku_like):
+    assert credits.prices_for("anthropic", "model-h").input == 0.10
+    assert credits.prices_for("anthropic", "model-h", 100_000).input == 0.10
+    long = credits.prices_for("anthropic", "model-h", 100_001)
+    assert (long.input, long.cached_input, long.output, long.known) == (0.50, 0.05, 2.50, True)
+
+
+def test_a_model_without_a_long_row_costs_the_same_at_any_size(haiku_like):
+    assert credits.prices_for("nobody", "x", 10**9) == credits.prices_for("nobody", "x")
+
+
+def test_the_five_argument_call_is_unchanged_for_the_agent_loop(haiku_like):
+    got = credits.credits_for("anthropic", "model-h", 50_000, 45_000, 500)
+    assert got == pytest.approx(usd(5_000 * 0.10 + 45_000 * 0.01 + 500 * 0.50))
+
+
+@pytest.mark.parametrize("bad", [
+    {"threshold_prompt_tokens": 100000, "input": 0.50, "cached_input": 0.05},            # no output
+    {"threshold_prompt_tokens": 0, "input": 0.5, "cached_input": 0.05, "output": 2.5},    # threshold 0
+    {"threshold_prompt_tokens": -5, "input": 0.5, "cached_input": 0.05, "output": 2.5},
+    {"threshold_prompt_tokens": True, "input": 0.5, "cached_input": 0.05, "output": 2.5},
+    {"threshold_prompt_tokens": "100000", "input": 0.5, "cached_input": 0.05, "output": 2.5},
+    {"threshold_prompt_tokens": 100000, "input": -1, "cached_input": 0.05, "output": 2.5},
+    {"threshold_prompt_tokens": 100000, "input": "x", "cached_input": 0.05, "output": 2.5},
+    "not an object", None, 5, [],
+])
+def test_a_malformed_long_prompt_row_is_dropped_and_the_short_prices_stand(tmp_path, monkeypatch, caplog, bad):
+    cfg = tmp_path / "bad.json"
+    cfg.write_text(json.dumps({
+        "default_prices_usd_per_million": {"input": 1.0, "cached_input": 1.0, "output": 3.0},
+        "models": {"anthropic": {"model-h": {"cached_input": 0.01, "long_prompt": bad}}}}), encoding="utf-8")
+    monkeypatch.setenv("CREDITS_CONFIG_PATH", str(cfg))
+    monkeypatch.setattr(llm_client, "_TOKEN_PRICES_PER_MILLION", LONG_TABLE)
+    credits.reload_config()
+    with caplog.at_level(logging.WARNING, logger="eo.credits"):
+        got = credits.prices_for("anthropic", "model-h", 10**9)
+    assert (got.input, got.cached_input, got.output, got.known) == (0.10, 0.01, 0.50, True)
+    assert any("long_prompt" in r.getMessage() for r in caplog.records)
+
+
+def test_llm_clients_cost_figure_uses_the_long_row_too(haiku_like, monkeypatch):
+    assert llm_client._compute_cost_usd("anthropic", "model-h", 60_000, 1_000) == pytest.approx(
+        (60_000 * 0.10 + 1_000 * 0.50) / 1_000_000)
+    assert llm_client._compute_cost_usd("anthropic", "model-h", 110_000, 1_000) == pytest.approx(
+        (110_000 * 0.50 + 1_000 * 2.50) / 1_000_000)
+    assert llm_client._compute_cost_usd("anthropic", "model-h", None, 1_000) == pytest.approx(1_000 * 0.50 / 1_000_000)
+    # a model with no long row is priced the same at any size
+    monkeypatch.setattr(llm_client, "_TOKEN_PRICES_PER_MILLION",
+                        {**LONG_TABLE, "groq": {"model-a": {"input": 0.15, "output": 0.75}}})
+    assert llm_client._compute_cost_usd("groq", "model-a", 110_000, 1_000) == pytest.approx(
+        (110_000 * 0.15 + 1_000 * 0.75) / 1_000_000)
+
+
+# ---- the four shipped rows (provider pages read 2026-12-10) --------------
+
+FOUR_ROWS = [
+    # provider, model, input, cached_input, output
+    ("groq", "openai/gpt-oss-120b", 0.33, 0.165, 0.71),
+    ("groq", "openai/gpt-oss-20b", 0.17, 0.085, 0.36),
+    ("anthropic", "claude-haiku-5-5", 0.10, 0.01, 0.50),
+    ("gemini", "gemini-3.1-flash-lite", 0.25, 0.025, 1.50),
+]
+
+
+@pytest.mark.parametrize("provider, model, inp, cached, out", FOUR_ROWS)
+def test_shipped_the_four_rows_match_the_dated_provider_pages(shipped, provider, model, inp, cached, out):
+    p = credits.prices_for(provider, model)
+    assert (p.input, p.cached_input, p.output, p.known) == (inp, cached, out, True)
+    assert llm_client._TOKEN_PRICES_PER_MILLION[provider][model] == {"input": inp, "output": out}
+
+
+def test_shipped_haiku_long_prompt_row(shipped):
+    p = credits.prices_for("anthropic", "claude-haiku-5-5", 100_001)
+    assert (p.input, p.cached_input, p.output) == (0.50, 0.05, 2.50)
+    assert credits.prices_for("anthropic", "claude-haiku-5-5", 100_000).input == 0.10
+
+
+def test_shipped_haiku_60k_short_and_110k_long_in_credits(shipped):
+    short = credits.credits_for("anthropic", "claude-haiku-5-5", 60_000, 0, 1_000)
+    long = credits.credits_for("anthropic", "claude-haiku-5-5", 110_000, 0, 1_000)
+    assert short == pytest.approx((60_000 * 0.10 + 1_000 * 0.50) / 1_000, abs=1e-6)
+    assert long == pytest.approx((110_000 * 0.50 + 1_000 * 2.50) / 1_000, abs=1e-6)
+    mixed = credits.credits_for("anthropic", "claude-haiku-5-5", 110_000, 50_000, 1_000)   # 60K + 50K cache reads
+    assert mixed == pytest.approx((60_000 * 0.50 + 50_000 * 0.05 + 1_000 * 2.50) / 1_000, abs=1e-6)
+
+
+def test_shipped_llm_client_cost_for_haiku_follows_the_tier(shipped):
+    assert llm_client._compute_cost_usd("anthropic", "claude-haiku-5-5", 60_000, 1_000) == pytest.approx(0.0065)
+    assert llm_client._compute_cost_usd("anthropic", "claude-haiku-5-5", 110_000, 1_000) == pytest.approx(0.0575)
+
+
+def test_shipped_gpt_oss_20b_is_priced_by_the_table_not_by_a_full_credits_json_entry(shipped):
+    assert "openai/gpt-oss-20b" in llm_client._TOKEN_PRICES_PER_MILLION["groq"]
+    entry = shipped["models"]["groq"]["openai/gpt-oss-20b"]
+    assert set(entry) == {"cached_input"}

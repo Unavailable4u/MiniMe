@@ -32,6 +32,20 @@ tokens. Passing the uncached count as `input` would make cached_input
 exceed it; such a call is clamped (cached cannot exceed the prompt), which
 under-counts rather than raises.
 
+LONG-PROMPT TIER (PV-06)
+------------------------
+A model may carry an optional `long_prompt` row in config/credits.json:
+
+    "claude-haiku-5-5": {"cached_input": 0.01, "long_prompt": {
+        "threshold_prompt_tokens": 100000, "input": 0.50, "cached_input": 0.05, "output": 2.50}}
+
+When the call's TOTAL prompt tokens (`input`, which by the convention above
+already holds the plain, cache-read and cache-write tokens) are OVER the
+threshold, the WHOLE request is priced at the long row: every plain, cached and
+output token. At or under the threshold the short prices apply (the table's
+input/output and the entry's cached_input). A malformed long_prompt row is
+dropped with a warning and the short prices stand.
+
 Every token argument is cleaned first: None, negative, NaN, infinite,
 non-numeric and boolean values count as 0; floats are truncated to whole
 tokens; numeric strings are accepted.
@@ -93,6 +107,7 @@ _DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "cred
 CREDIT_DECIMALS = 6   # matches usage_ledger.credits numeric(18, 6) / _CREDIT_DECIMALS
 _USD_DECIMALS = 8     # matches llm_client._compute_cost_usd
 _PRICE_KEYS = ("input", "cached_input", "output")
+_LONG_KEY = "long_prompt"
 
 # Used only if config/credits.json cannot be read at all, so a broken config
 # file still prices every call at a conservative rate instead of at 0. A
@@ -149,6 +164,22 @@ def _tokens(value) -> int:
     return int(number)
 
 
+def _long_row(value) -> "dict | None":
+    """A cleaned long_prompt row {"threshold", "input", "cached_input",
+    "output"} or None when it is not exactly that (threshold a positive whole
+    number that is not a bool, the three prices non-negative numbers)."""
+    if not isinstance(value, dict):
+        return None
+    threshold = value.get("threshold_prompt_tokens")
+    if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold <= 0:
+        return None
+    row = {key: _price(value.get(key)) for key in _PRICE_KEYS}
+    if any(price is None for price in row.values()):
+        return None
+    row["threshold"] = threshold
+    return row
+
+
 def _price(value) -> "float | None":
     """A usable price (finite, >= 0, not a bool) or None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -190,6 +221,15 @@ def _config() -> dict:
                     continue
                 cleaned = {}
                 for key, value in entry.items():
+                    if key == _LONG_KEY:
+                        row = _long_row(value)
+                        if row is None:
+                            _log.warning("credits.json: ignoring %s/%s long_prompt (needs a positive "
+                                         "threshold_prompt_tokens and input, cached_input, output)",
+                                         _label(provider), _label(model))
+                        else:
+                            cleaned[_LONG_KEY] = row
+                        continue
                     if key not in _PRICE_KEYS:
                         continue
                     price = _price(value)
@@ -226,9 +266,27 @@ def _llm_price_table() -> dict:
 # Pricing
 # ---------------------------------------------------------------------
 
-def prices_for(provider, model) -> ModelPrices:
+def long_prompt_prices(provider, model, prompt_tokens) -> "dict | None":
+    """{"input", "cached_input", "output"} of the model's long-prompt row when
+    `prompt_tokens` (the call's whole prompt) is OVER its threshold, else None.
+    Never raises. utils/llm_client.py's _compute_cost_usd() uses this so its
+    cost figure follows the same tier."""
+    try:
+        if not (isinstance(provider, str) and isinstance(model, str)):
+            return None
+        row = _config()["models"].get(provider, {}).get(model, {}).get(_LONG_KEY)
+        if row and _tokens(prompt_tokens) > row["threshold"]:
+            return {key: row[key] for key in _PRICE_KEYS}
+    except Exception:
+        pass
+    return None
+
+
+def prices_for(provider, model, prompt_tokens=0) -> ModelPrices:
     """The three per-million prices for (provider, model), or the unknown-
-    model default (known=False, logged once). Never raises."""
+    model default (known=False, logged once). Never raises. `prompt_tokens`
+    (the call's whole prompt) only matters for a model with a long_prompt row:
+    over its threshold the long row prices the whole request."""
     cfg = _config()
     try:
         table = _llm_price_table()
@@ -257,6 +315,9 @@ def prices_for(provider, model) -> ModelPrices:
                                "credits: no cached-read price for %s/%s in credits.json; "
                                "billing cached tokens at the input price", _label(provider), _label(model))
                     cached = inp
+                long = long_prompt_prices(provider, model, prompt_tokens)
+                if long is not None:
+                    return ModelPrices(long["input"], long["cached_input"], long["output"], known=True)
                 return ModelPrices(inp, cached, out, known=True)
     except Exception as exc:
         _warn_once(("lookup", _label(provider), _label(model)),
@@ -271,8 +332,8 @@ def prices_for(provider, model) -> ModelPrices:
 
 
 def _usd(provider, model, input, cached_input, output) -> float:
-    prices = prices_for(provider, model)
     total = _tokens(input)
+    prices = prices_for(provider, model, total)
     cached = min(_tokens(cached_input), total)
     uncached = total - cached
     return (uncached * prices.input + cached * prices.cached_input

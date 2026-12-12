@@ -19,7 +19,7 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | PV-03 | Anthropic adapter for the code agent | 2026-12-11 | c7e5c66 | 19 new adapter tests pass; nothing selects it |
 | PV-04 | Local embeddings behind `utils/embedding.py` | 2026-12-11 | c7e5571 | 16 new tests pass; parity gate NOT run; default stays `hf` |
 | PV-05 | Perplexity search behind `utils/web_search.search()` | 2026-12-12 | _(this commit)_ | _(your run; 8,184 expected)_ |
-| PV-06 | Prices, credits, credit pools | | | |
+| PV-06 | Prices, credits, credit pools | 2026-12-12 | _(this commit)_ | _(your run; 8,222 expected)_ |
 | PV-07 | Key balancer, the rate-limit manager | | | |
 | PV-08 | Reasoning effort by run mode | | | |
 | PV-09 | Registry becomes a view of the catalog | | | |
@@ -449,3 +449,86 @@ domains, max_results, agent_name)` keeps its signature and its `[{"url", "snippe
    20 domains, `-` entries kept, logging on every status, no error-level log, an untruncated body, an extra body key, an extra
    `date` key and the key printed) failed the tests every time. The dummy key in the tests is low-entropy on purpose, so the
    gitleaks generic-key rule in CI has nothing to flag.
+
+## Notes PV-06 (2026-12-12)
+
+Changes `backend/utils/llm_client.py` (price table, `_compute_cost_usd`, one import), `backend/eo/credits.py` (long-prompt tier),
+`backend/config/credits.json`, `backend/config/plans.json`, `backend/tests/unit/test_credits.py`; adds
+`backend/tests/unit/test_credit_pools.py`. `eo/usage_ledger.py`, `eo/plans.py`, `eo/model_catalog.py` and the callers of
+`credits_for()` are untouched (guide section 5: "data fixes only"). Nothing selects Haiku yet, so Haiku spend is still zero.
+
+1. **The four rows, read from the providers' own pages on 2026-12-10 (dated in `llm_client.py` and `credits.json`).**
+
+   | Model | Input | Cached | Output | Guide (2026-11-18) | Source |
+   | --- | ---: | ---: | ---: | --- | --- |
+   | `openai/gpt-oss-120b` | 0.33 | 0.165 | 0.71 | 0.15 / 0.075 / 0.60 | console.groq.com/docs/models (stored copy 2026-12-10); cached = 50% of input per console.groq.com/docs/prompt-caching |
+   | `openai/gpt-oss-20b` | 0.17 | 0.085 | 0.36 | 0.075 / 0.0375 / 0.30 | same |
+   | `claude-haiku-5-5` (up to 100,000 prompt tokens) | 0.10 | 0.01 | 0.50 | same | platform.claude.com/docs/en/models/haiku-5-5/overview |
+   | `claude-haiku-5-5` (over 100,000, whole request) | 0.50 | 0.05 | 2.50 | same | same |
+   | `gemini-3.1-flash-lite` | 0.25 | 0.025 | 1.50 | same | input/output: Google's launch post; cached: Google Cloud's price list (UNVERIFIED on ai.google.dev, whose pricing page did not show the numbers when read) |
+
+   **Decision for you: Groq's prices differ from the guide's.** Groq's own models page now lists $0.33 / $0.71 and $0.17 / $0.36, and
+   a price-change tracker dates the rise to 2026-12-01. Every other source I found, and the guide, still held the October figures.
+   The guide says to re-open the provider's page and write the date, so the file holds Groq's current numbers. **Re-open that page
+   on the day you apply this.** If Groq's page shows the old prices again, revert the two Groq rows, the two Groq cached values
+   and the two pools in note 3.
+2. **Long-prompt tier.** `config/credits.json` gets `"claude-haiku-5-5": {"cached_input": 0.01, "long_prompt": {...}}` in the
+   shape the guide gives. `eo/credits.py` reads it (a malformed row is dropped with a warning and the short prices stand); when
+   the call's total prompt (`input`, which already holds plain + cache reads + cache writes) is **over** 100,000, the whole request
+   is priced at the long row. Exactly 100,000 is short (the pages say "up to 100K"; UNVERIFIED at exactly 100,000).
+   `_compute_cost_usd()` applies the same row through a new `credits.long_prompt_prices()`, so `llm_call_log` and the ledger's
+   `cost_usd` follow the tier. `prices_for()` takes an optional third argument (the prompt size); `credits_for()` and
+   `cost_usd_for()` keep their signatures, so `codeagent/metering.py` and `hello.py` are unchanged.
+3. **Credit pools (`config/plans.json`), recomputed with the guide's method and today's prices.** Mix 45 / 15 / 25 / 15, 70% input /
+   30% output, no cache discount. Blend **$0.3826 per million tokens** (the guide's $0.298 used Groq's older prices; my script
+   reproduces the guide's 1,194 / 90 / $2.10 / $2.60 exactly with those prices, so the method is the same).
+
+   | Plan | Was | Guide | **Now** | Why |
+   | --- | ---: | ---: | ---: | --- |
+   | Basic | 1,690 | 1,194 | **1,530** | 4.0M tokens x $0.3826 = $1.5304 |
+   | Free | 81 | 90 | **115** | 0.30M tokens x $0.3826 = $0.1148; 81 buys only about 212K tokens at this blend |
+   | Moderate, Ultimate | 7,110 / 20,730 | untouched | 7,110 / 20,730 | PD-6 |
+
+   `tests/unit/test_credit_pools.py` recomputes both pools from the shipped price rows, so a price edit without a pool edit fails.
+   **The mix is an assumption**; re-run it with the real routing mix from PV-19's canary. If you prefer the guide's literal numbers
+   (1,194 / 90), the Groq rows must be the old ones too, or Basic would deliver only about 3.1M tokens, not 4.0M.
+4. **Existing accounts (guide step 5): not done, needs your database.** Run
+   `SELECT plan, credit_pool, count(*) FROM user_plans GROUP BY 1, 2;`. If there are no paying users, nothing else changes. If
+   there are, `user_plans.credit_pool` is stored per account, so only new subscriptions get the new pools; write your decision here.
+5. **Gate recompute (guide step 6), with PV-05's finding.** Basic cost at cap = LLM $1.53 + images $0.27 + TTS $0.32 + sandbox
+   $0.07 + search, against the $7.31 local price and the 45% limit. Perplexity is $0.005 per request.
+
+   | Basic's 50 searches | Search | Total | Share of $7.31 |
+   | --- | ---: | ---: | ---: |
+   | 1 request each (the guide's case) | $0.25 | $2.44 | **33.4%** |
+   | 3 requests each (the guide's second case) | $0.75 | $2.94 | **40.2%** |
+   | all 50 are uncached part-price lookups, 6 requests each (PV-05 note 5) | $1.50 | $3.69 | **50.5%, over the limit** |
+   | the same at 8 requests each | $2.00 | $4.19 | 57.3%, over the limit |
+
+   The first two pass, as the guide expects (with the older Groq prices and the guide's 1,194 they were $2.10 / 28.7% and
+   $2.60 / 35.6%). The last two are an extreme (every search an uncached part lookup; `eo/price_cache.py` makes repeats free),
+   but they show the gate is not safe against a price-lookup-heavy user: the break-even is **220 Perplexity requests a month**
+   (about 36 uncached part lookups at 6 requests each), and `test_basic_gate_break_even_is_about_220_perplexity_requests_a_month`
+   pins it. **Decision for you / PV-19:** measure the real share of uncached lookups in the canary; if it can be high, cap
+   Perplexity requests per user, lower the 6 vendor searches per part, or raise the Basic price. **Not done: the rulebook.**
+   `MiniMe_Financial_Strategy_Rulebook.md` is not in this repository, so the lines the guide names (the Basic LLM line, the
+   search line at $0.008 per search, the model names, the other three gates) are yours to update with these numbers.
+6. **What credits still do not model.** (a) An Anthropic cache WRITE costs 1.25x input ($0.125, or $0.625 over the threshold);
+   `credits.py` bills a write as an input token, so a written token is under-charged by 25%. Nothing writes an Anthropic cache
+   yet, and the guide's PV-06 specifies no write price; revisit when PV-03 or a chain starts caching. (b) Gemini charges $1.00
+   per million cached tokens per hour for cache storage; nothing here creates a Gemini cache. (c) The web ledger still prices a
+   call from `_compute_cost_usd()` (no cache discount), as before; only the M2C metering uses `credits_for()` with cached tokens.
+   Wiring the web ledger to it is outside this patch (section 5: ledger "data fixes only").
+7. **Existing tests changed:** only `test_credits.py::test_shipped_credits_json_values_are_sane` (it now accepts the nested
+   `long_prompt` row) and the helper `_all_priced` (it also checks each model's long row against the default). The guide's
+   "default is at least as expensive as every row" test passes unchanged in meaning: 1.0 / 1.0 / 3.0 covers the long row.
+   `config/credits.json`'s gpt-oss-20b entry is now only `{"cached_input": 0.085}` (guide step 3: the table owns input and
+   output); the existing test that every table model has a cached price there still passes.
+8. **Tests and checks.** 38 new tests (30 in `test_credits.py`, 8 in `test_credit_pools.py`, parametrized rows counted), each
+   expected number worked out by hand: a 60K Haiku call at the short rate, 110K and 60K + 50K cache reads at the long rate, the
+   100,000 / 100,001 boundary, malformed rows, the four shipped rows, the pools, the gate and its break-even. Full run of
+   `tests/unit tests/integration tests/static` on `main` at `3de4595` (PV-05) plus this patch, Python 3.12, reduced environment
+   (no `torch` or `laya`), 3 xdist workers: **8,222 passed, 0 failed, 107 skipped, 9 xfailed** (PV-05's 8,184 plus 38).
+   A mutation check (thirteen deliberate breakages: `>=` for `>`, long row ignored, tier from plain tokens only, the tier missing
+   in `_compute_cost_usd`, four stale prices, the old 20b entry, both old pools, a malformed row accepted) failed the tests every
+   time. **Replace the numbers with your own full run**, as the baseline note asks.

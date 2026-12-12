@@ -3,6 +3,7 @@
     "S01 plan and credit configuration, read by eo/plans.py and eo/usage_ledger.py.",
     "credits_per_usd is Decision D5 (m2c_build_plan.md): 1 credit = a fixed USD amount. PLACEHOLDER: 1000 means 1 credit = $0.001, chosen only so every pool below is a whole number of credits. Changing it rescales how fast pools drain, so change it together with the credit_pool values and, if accounts already hold user_plans rows, with those rows too (they store their own credit_pool).",
     "credit_pool per plan = the LLM subtotal of 'COGS at cap' in MiniMe_Financial_Strategy_Rulebook.md section 8.2 (USD per user per month if every LLM pool is used 100%) x credits_per_usd: Basic 1.69, Moderate 7.11, Ultimate 20.73. Non-LLM costs (search, images, TTS, sandbox) are not metered by this ledger, so they are excluded. Free = 0.30M tokens x $0.27/M = $0.081 (Rulebook section 7.4).",
+    "PV-06 (2026-12-10) recomputed Free and Basic; Moderate and Ultimate are untouched (PD-6: pool sizes change for new subscribers first, and the guide recomputes only these two). Method: Basic is 4.0M Standard-class tokens a month and Free promises 0.30M; split 70% input / 30% output (the rulebook's worker split); ASSUMED token mix 45% gpt-oss-120b, 15% gpt-oss-20b, 25% Haiku 5.5 (up to 100K prompt tokens), 15% Gemini 3.1 Flash-Lite; no cache discount (conservative). With the 2026-12-10 prices in utils/llm_client.py (Groq raised its gpt-oss prices on 2026-12-01) the blend is $0.3826 per million tokens: Basic 4.0M = $1.5304 = 1,530 credits (was 1,690 from the Rulebook's LLM subtotal; the guide's 1,194 used Groq's older, lower prices); Free 0.30M = $0.1148 = 115 credits (was 81, which buys only about 212K tokens at this blend). tests/unit/test_credit_pools.py recomputes both from the shipped prices, so a price change that is not followed by a pool change fails. The mix is an assumption: re-run it with the real routing mix from PV-19's canary.",
     "The Rulebook meters four per-class token pools and the Feature Guide quotes yet another token table; the build plan (O2/D5) specifies ONE cost-weighted credit pool. This file follows the build plan. Reconcile before launch.",
     "unpriced_usd_per_million_tokens: a call whose provider/model has no price-table entry (cost_usd is NULL) is charged tokens x this rate instead of being metered as free. Deliberately above the priced entries in utils/llm_client.py. S02 (credit weighting) replaces this with per-model prices.",
     "A call with no token counts and no price at all (some Cloudflare responses omit usage) is charged 0 credits: there is nothing measured to charge. The row is still written, with NULL tokens and NULL cost_usd, so it can be found."
@@ -11,8 +12,8 @@
   "credits_per_usd": 1000,
   "unpriced_usd_per_million_tokens": 1.0,
   "plans": {
-    "free":     { "label": "Free",     "credit_pool": 81 },
-    "basic":    { "label": "Basic",    "credit_pool": 1690 },
+    "free":     { "label": "Free",     "credit_pool": 115 },
+    "basic":    { "label": "Basic",    "credit_pool": 1530 },
     "moderate": { "label": "Moderate", "credit_pool": 7110 },
     "ultimate": { "label": "Ultimate", "credit_pool": 20730 }
   }

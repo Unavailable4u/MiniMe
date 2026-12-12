@@ -121,6 +121,7 @@ from openai import APIStatusError as OpenAIAPIStatusError
 from openai import OpenAI
 from openai import RateLimitError as OpenAIRateLimitError
 
+from eo import credits as _credits  # PV-06: long-prompt tier for _compute_cost_usd()
 from eo import db as _call_log_db
 from eo import model_catalog as _model_catalog  # PV-02: api_key() reader, Anthropic output cap
 from eo import usage_ledger as _usage_ledger  # NEW — S01: shared usage ledger hook, see _record_usage_ledger()
@@ -2189,9 +2190,22 @@ def _log_usage(provider: str, key_id: str, usage, session_id: str, tier, path, a
 # worse than the honest "unknown" an absent entry produces downstream (see
 # _compute_cost_usd()'s docstring). Add it back only once there's a real
 # per-backend rate to key on, not a single average.
+#
+# PV-06 (rule 7: prices come from the provider's own page, dated here). Read on
+# 2026-12-10; re-open each page when you re-check:
+#   groq gpt-oss-120b / -20b  console.groq.com/docs/models (stored copy of
+#       2026-12-10): $0.33 / $0.71 and $0.17 / $0.36. Groq raised both on
+#       2026-12-01; the guide (2026-11-18) and the older rows here still held
+#       $0.15 / $0.60 (0.75) and $0.075 / $0.30.
+#   anthropic claude-haiku-5-5  platform.claude.com/docs/en/models/haiku-5-5/
+#       overview: the SHORT tier (prompts up to 100,000 tokens) is below; the
+#       long-prompt tier ($0.50 / $2.50, whole request) is `long_prompt` in
+#       config/credits.json and is applied by _compute_cost_usd().
+#   gemini gemini-3.1-flash-lite  Google's launch post: $0.25 / $1.50.
 _TOKEN_PRICES_PER_MILLION = {
     "groq": {
-        "openai/gpt-oss-120b":  {"input": 0.15, "output": 0.75},
+        "openai/gpt-oss-120b":  {"input": 0.33, "output": 0.71},      # PV-06: was 0.15 / 0.75
+        "openai/gpt-oss-20b":   {"input": 0.17, "output": 0.36},      # PV-06: new row (was only in credits.json)
         "qwen/qwen3.6-27b":     {"input": 0.29, "output": 0.59},
         "llama-3.1-8b-instant": {"input": 0.05, "output": 0.08},
     },
@@ -2201,7 +2215,10 @@ _TOKEN_PRICES_PER_MILLION = {
     },
     "gemini": {
         "gemini-3.6-flash":      {"input": 0.15, "output": 0.60},
-        "gemini-3.1-flash-lite": {"input": 0.075, "output": 0.30},
+        "gemini-3.1-flash-lite": {"input": 0.25, "output": 1.50},     # PV-06: was 0.075 / 0.30
+    },
+    "anthropic": {
+        "claude-haiku-5-5": {"input": 0.10, "output": 0.50},          # PV-06: short tier; long row in credits.json
     },
     "openrouter": {
         "openrouter/free": {"input": 0.0, "output": 0.0},
@@ -2227,6 +2244,9 @@ def _compute_cost_usd(provider: str, model: str, input_tokens, output_tokens) ->
     which a downstream SUM(cost_usd) query would otherwise silently treat
     as free instead of unpriced -- see _record_call_log()'s docstring.
 
+    This figure has no cache discount: every prompt token is priced as a plain
+    one, so it is a list-price upper bound. eo/credits.py prices the cache.
+
     A provider/model WITH a table entry but only a partial token split
     (e.g. output_tokens present, input_tokens not) still prices whichever
     half is known and treats the missing half as zero for this call only
@@ -2237,6 +2257,11 @@ def _compute_cost_usd(provider: str, model: str, input_tokens, output_tokens) ->
     prices = _TOKEN_PRICES_PER_MILLION.get(provider, {}).get(model)
     if prices is None:
         return None
+    # PV-06: over a model's long-prompt threshold the whole request is priced at
+    # its long row (config/credits.json). `input_tokens` is the total prompt.
+    long_row = _credits.long_prompt_prices(provider, model, input_tokens)
+    if long_row is not None:
+        prices = long_row
     if input_tokens is None and output_tokens is None:
         return None
     cost = 0.0
