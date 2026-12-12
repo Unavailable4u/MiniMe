@@ -20,7 +20,7 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | PV-04 | Local embeddings behind `utils/embedding.py` | 2026-12-11 | c7e5571 | 16 new tests pass; parity gate NOT run; default stays `hf` |
 | PV-05 | Perplexity search behind `utils/web_search.search()` | 2026-12-12 | _(this commit)_ | _(your run; 8,184 expected)_ |
 | PV-06 | Prices, credits, credit pools | 2026-12-12 | _(this commit)_ | _(your run; 8,222 expected)_ |
-| PV-07 | Key balancer, the rate-limit manager | | | |
+| PV-07 | Key balancer, the rate-limit manager | 2026-12-12 | _(this commit)_ | _(your run; 8,308 expected)_ |
 | PV-08 | Reasoning effort by run mode | | | |
 | PV-09 | Registry becomes a view of the catalog | | | |
 | PV-10 | Chain builders on the catalog | | | |
@@ -532,3 +532,68 @@ Changes `backend/utils/llm_client.py` (price table, `_compute_cost_usd`, one imp
    A mutation check (thirteen deliberate breakages: `>=` for `>`, long row ignored, tier from plain tokens only, the tier missing
    in `_compute_cost_usd`, four stale prices, the old 20b entry, both old pools, a malformed row accepted) failed the tests every
    time. **Replace the numbers with your own full run**, as the baseline note asks.
+
+## Notes PV-07 (2026-12-12)
+
+Adds `backend/utils/key_balancer.py`, `backend/config/provider_limits.json` and `backend/tests/unit/test_key_balancer.py`.
+No existing file is edited except this one (PATCHES.md). **Not wired:** nothing outside the test imports the module (a test enforces
+it; PV-13 or PV-14, whichever lands first, deletes that test), so production behaviour is unchanged. Written against the
+guide's PV-07 section (API, behaviour, config knobs, test list) and PD-13, 4.2 and 4.6.
+
+1. **API as specified.** `acquire(pool, est_tokens, *, preferred, session_id, max_wait_s=4.0) -> Lease`,
+   `release(lease, *, actual_tokens, outcome, retry_after_s)`, `is_blocked(key_env)`, `snapshot()`, `PoolBusy(wait_hint_s)`.
+   Two additions: `PoolHasNoKeys(PoolBusy)` (a pool with no configured key, so PV-14 can "skip the step with one warning"
+   from one `except`), and `set_waiter(fn)` (note 3). `release` is idempotent and never raises; an unknown `outcome` is logged
+   once and treated as `server_error`.
+2. **Tokens are an int or an `(input, output)` pair.** The guide gives one `est_tokens` number but Anthropic limits input and
+   output tokens separately (`itpm`, `otpm`). An int counts as input; `tpm` is checked on input+output, `itpm` on input,
+   `otpm` on output. **PV-14 should pass the pair wherever the usage has both** (the response's usage block), and pass
+   only UNCACHED input (cached input does not count for Groq and, for most Anthropic models, for the limit).
+3. **Shutdown and stopped runs: injected, not imported.** The guide says waits go through the interruptible sleep (so
+   `request_shutdown()` and a run cancel end them) and also that the module must not import `llm_client`
+   (`_interruptible_sleep` and `RunStopped` live there, and `run_guard` imports `llm_client` back). So every wait calls one
+   function, `waiter(seconds, session_id)`, default `time.sleep`, replaced with `key_balancer.set_waiter(fn)`. **PV-14 must
+   call it once at import of `llm_client`:**
+   `key_balancer.set_waiter(lambda s, sid: (run_guard.raise_if_stopped(sid), _interruptible_sleep(s, sid)))`.
+   Two tests build exactly that waiter from the real functions and check `ShutdownRequested` and `RunStopped` end a wait at
+   once. Until PV-14 does this, a wait is a plain bounded sleep of at most 0.25 s per slice (nothing calls it yet).
+4. **State is per (pool, key), `is_blocked(key_env)` looks in every pool.** Groq limits are per model, and in dev mode the one
+   `DEV_GROQ_API_KEY` serves both Groq pools, so two pools must not share one counter. In production every key name belongs
+   to one pool, so this is the guide's "per key".
+5. **Choices the guide leaves open.** A 429 with no `Retry-After` blocks for 5 s (`DEFAULT_RETRY_AFTER_S`; the concurrency
+   halves anyway); the clamp is 1 to 20 s as specified. `rpd` (in the guide's JSON for Groq) is enforced as a 24 h request
+   count in one-minute buckets, with the same target fraction; there is no `tpd`. The load score uses the scaled budgets
+   (limit x `LLM_TARGET_FRACTION` x `LLM_PROCESS_SHARE`), not the raw limits (same ranking, so `preferred`'s 0.15 margin is
+   measured on the budget). A request larger than a whole budget raises `PoolBusy(reason="too_large")` at once instead of
+   waiting the full budget for something that can never fit (the guide: a prompt over 8K tokens "can never succeed" on a
+   Groq free key); PV-14 then moves to the next step. `snapshot()` reports `blocked_for_s` and `unhealthy_for_s` (seconds
+   left) rather than absolute `blocked_until` times, because the clock is monotonic and an absolute value means nothing to
+   the UI; it also adds `requests_24h`, `granted`, per-pool `budgets` and `pool_busy_count`, and re-reads every pool's keys
+   on each call.
+6. **`config/provider_limits.json` (what is filled in and what is not).** The structure and the Groq Developer numbers
+   are the guide's (1,000 rpm / 250,000 tpm / 500,000 rpd per model; **not independently verified**: Groq shows them only in
+   the console). The dev Groq rows are the guide's 30 rpm / 8,000 tpm plus `rpd: 1000`, which I added after reading Groq's
+   Free-plan table (30 rpm, 1K rpd, 8K tpm, 200K tpd per model, `console.groq.com/docs/rate-limits`, 2026-12-11).
+   **Left `null` (the balancer learns them from 429s): `gemini` (Google shows per-model limits in AI Studio only) and
+   `anthropic`.** For Anthropic, `platform.claude.com/docs/en/api/rate-limits` (2026-12-11) now publishes Haiku 5.5 on the
+   Start tier as 4,000 rpm / 2,000,000 itpm / 400,000 otpm; I did not write those in because a new organisation can be in
+   the lower, unpublished Evaluation tier, and a limit set too high means 429s. **Open Console -> Limits for the organisation,
+   then put the real numbers in the file** (the `_note` says the same). Rule 7 of the guide: the file is dated.
+7. **Knobs.** The five `LLM_*` variables are read when the balancer is built; a bad value falls back to the default with one
+   warning, and the target fraction defaults to the file's `target_fraction` when the variable is unset. The balancer itself
+   uses `LLM_TARGET_FRACTION` and `LLM_PROCESS_SHARE` (the latter scales every limit and both concurrency bounds, minimum 1).
+   `LLM_ACQUIRE_WAIT_S`, `LLM_ACQUIRE_WAIT_LAST_S` and `LLM_RETRY_AFTER_MAX_S` are policies of the CALLER (4.2; they become
+   `max_wait_s` and the 429 decision in PV-14): the balancer parses them and exposes them in `snapshot()["settings"]`.
+8. **Tests.** 86 new, all green, fake clock and fake sleep (the two thread tests yield 0.5 ms at a time and wait for no
+   window). Covers every bullet of the guide's test list: concurrency 2 with eight threads; `PoolBusy` after exactly 4 s of fake
+   time; alternation, load, `preferred` within 0.15; a full token window skipped until it slides; null limits; 429 halving,
+   the 1 to 20 s clamp, other key at once, 3 s waited or `PoolBusy` when the budget is shorter; +1 after 20 quiet seconds
+   and never above the maximum; `auth`/`billing` for 5 minutes and "all unhealthy still returns one"; shutdown and stopped run;
+   a second env key visible without a restart; `LLM_PROCESS_SHARE=0.5`; no key value in the snapshot, the logs or a lease.
+   Also: pacing, rpd, the oversize request, the JSON file (matches the guide, tolerates a missing or broken file), the
+   defaults against `.env.example`, a 3,000-step random run that recounts the window sums after every step, and the static
+   rules (imports only the catalog and the standard library; no importer yet). A mutation check (25 deliberate breakages,
+   such as no halving, no clamp, no pacing, a wrong unhealthy time, `preferred` always winning, no refund, keys never
+   re-read) failed the tests every time. Re-run here, all green: the three other codebase-scanning unit files and
+   `tests/static`. **The full suite was not run in this environment** (one CPU core, no `laya`/torch/`faster-whisper`):
+   expected = PV-06's 8,222 + 86 = 8,308; **replace the row with your own full run**.

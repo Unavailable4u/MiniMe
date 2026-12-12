@@ -1,0 +1,16 @@
+{
+  "_note": "Read from each provider's Console Limits page; null means unknown (the balancer then learns it from 429s). Groq figures: Groq docs 2026-11-18 (one third-party page lists 300K tokens/min). Limits are those of ONE key = one organisation (Groq, Anthropic) or project (Google). rpm/rpd = requests per minute/day, tpm = input+output tokens per minute, itpm/otpm = input/output tokens per minute (Anthropic). initial_concurrency/max_concurrency bound the adaptive in-flight limit per key. UNFILLED, check the Console: anthropic (the published Start tier for Haiku 5.5 is 4000 rpm / 2000000 itpm / 400000 otpm, platform.claude.com/docs/en/api/rate-limits read 2026-12-11, but a new organisation can sit in a lower, unpublished tier) and gemini (AI Studio only). The dev section is used when MINIME_USE_DEV_KEYS=1; its Groq rows are the Free plan (console.groq.com/docs/rate-limits, 2026-12-11: 30 rpm, 1K rpd, 8K tpm per model).",
+  "target_fraction": 0.7,
+  "pools": {
+    "groq-120b": {"rpm": 1000, "tpm": 250000, "rpd": 500000, "initial_concurrency": 6, "max_concurrency": 24},
+    "groq-20b":  {"rpm": 1000, "tpm": 250000, "rpd": 500000, "initial_concurrency": 8, "max_concurrency": 32},
+    "gemini":    {"rpm": null, "tpm": null, "rpd": null, "initial_concurrency": 8, "max_concurrency": 32},
+    "anthropic": {"rpm": null, "itpm": null, "otpm": null, "initial_concurrency": 6, "max_concurrency": 24}
+  },
+  "dev": {
+    "groq-120b": {"rpm": 30, "tpm": 8000, "rpd": 1000, "initial_concurrency": 1, "max_concurrency": 2},
+    "groq-20b":  {"rpm": 30, "tpm": 8000, "rpd": 1000, "initial_concurrency": 1, "max_concurrency": 2},
+    "gemini":    {"rpm": null, "tpm": null, "initial_concurrency": 1, "max_concurrency": 2},
+    "anthropic": {"rpm": null, "itpm": null, "otpm": null, "initial_concurrency": 1, "max_concurrency": 2}
+  }
+}
