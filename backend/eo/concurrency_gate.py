@@ -43,6 +43,7 @@ attempt to pre-book the real token cost of whatever call the task ends
 up making internally; that finer-grained accounting is already Patch
 A's job, one layer down.
 """
+import contextlib
 import os
 import sys
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -50,6 +51,7 @@ from threading import Event, Lock, Thread
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from eo import run_settings  # NEW — PV-08: the run mode follows the call onto the pool thread
 from eo import usage_context  # NEW — S01
 from utils import rate_ledger
 
@@ -300,6 +302,7 @@ def run_gated(tasks: "list[GatedTask]", session_id: str = None) -> "list[Future]
     # (eo/usage_context.py) -- otherwise LLM calls that carry no session_id,
     # e.g. part_price_finder's, would be metered as 'system'.
     _usage_scope = usage_context.current()
+    _run_scope = run_settings.current()  # PV-08: same reason, for the run mode
     pending = list(range(len(tasks)))  # indices into tasks/futures still waiting on admission
     pending_lock = Lock()
     wake = Event()
@@ -333,10 +336,12 @@ def run_gated(tasks: "list[GatedTask]", session_id: str = None) -> "list[Future]
                 rate_ledger.release_reservation(reservation_id)
             return
         try:
-            if _usage_scope is not None:
-                with usage_context.scope(_usage_scope.user_id, _usage_scope.surface, _usage_scope.session_id):
-                    result = tasks[idx].call()
-            else:
+            with contextlib.ExitStack() as _stack:
+                if _usage_scope is not None:
+                    _stack.enter_context(
+                        usage_context.scope(_usage_scope.user_id, _usage_scope.surface, _usage_scope.session_id))
+                if _run_scope is not None:
+                    _stack.enter_context(run_settings.scope(_run_scope.session_id, _run_scope.mode))
                 result = tasks[idx].call()
         except BaseException as exc:  # noqa: BLE001 -- mirror Future's own "capture any exception" contract
             _release(tasks[idx], reservation_id)

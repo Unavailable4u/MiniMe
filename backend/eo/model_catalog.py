@@ -188,7 +188,9 @@ ANTHROPIC_PROMPT_BILLING_THRESHOLD = 100_000
 ROLE_TO_SLOT: dict = {}
 
 # ---------------------------------------------------------------------------
-# Reasoning effort (guide 4.5). Data only; PV-08 wires it in.
+# Reasoning effort (guide 4.5). Data and pure functions. PV-08 wired it into
+# utils/llm_client.py (a step that carries `effort_class` gets its effort from
+# the run mode, see eo/run_settings.py).
 # ---------------------------------------------------------------------------
 RUN_MODES = ("fast", "simple", "auto", "expert", "beast")
 DEFAULT_RUN_MODE = "auto"  # a call made outside any run has no mode
@@ -229,6 +231,15 @@ EFFORT_PARAM = {
     "anthropic": {"min": "low",     "low": "low", "medium": "medium", "high": "high"},
     "gemini":    {"min": "minimal", "low": "low", "medium": "medium", "high": "high"},
 }
+
+# Extra output budget (tokens) a call needs for hidden reasoning, by abstract
+# level. Reasoning tokens are billed as output and come out of max_tokens, so
+# without this room a medium/high call can end with an empty answer
+# (llm_client._EmptyReasoningBudgetError). Added to the caller's max_tokens for
+# the three catalog model families that take an effort parameter, capped at the
+# model's max_output_tokens. PV-08 (guide 4.5). STARTING GUESSES: PV-19
+# measures the real reasoning tokens per level and corrects these four.
+REASONING_HEADROOM = {"min": 0, "low": 512, "medium": 2048, "high": 6144}
 
 # ---------------------------------------------------------------------------
 # Warn-once bookkeeping (a hot loop must not flood the log)
@@ -296,6 +307,50 @@ def effort_value(level: str, model_key: str) -> str:
     e.g. ("min", "gemini-3-1-flash-lite") -> "minimal". KeyError on an
     unknown level or model: both come from this module's own tables."""
     return EFFORT_PARAM[MODELS[model_key]["provider"]][level]
+
+
+def model_key_for(provider, model_id):
+    """The MODELS key of a (provider, model id) pair, e.g. ("groq",
+    "openai/gpt-oss-120b") -> "gpt-oss-120b", or None for a model the catalog
+    does not know. Never raises: a chain step can name any model."""
+    for key, spec in MODELS.items():
+        if spec["provider"] == provider and spec["id"] == model_id:
+            return key
+    return None
+
+
+def effort_values(provider) -> tuple:
+    """The parameter values the provider accepts, e.g. ("minimal", "low",
+    "medium", "high") for gemini; an empty tuple for a provider that takes no
+    effort parameter. Never raises."""
+    table = EFFORT_PARAM.get(provider) if isinstance(provider, str) else None
+    if not table:
+        return ()
+    seen = []
+    for value in table.values():
+        if value not in seen:
+            seen.append(value)
+    return tuple(seen)
+
+
+def level_for_value(provider, value):
+    """The abstract level a provider's own effort value stands for, for a step
+    that carries an explicit value and no level: the LOWEST level that maps to
+    it ("low" on Groq or Anthropic, whose lowest value it is, is `min`; on
+    Gemini it is `low`). None for an unknown provider or value. Never raises."""
+    table = EFFORT_PARAM.get(provider) if isinstance(provider, str) else None
+    if not table or not isinstance(value, str):
+        return None
+    for level in EFFORT_LEVELS:
+        if table.get(level) == value:
+            return level
+    return None
+
+
+def reasoning_headroom(level) -> int:
+    """Extra max_tokens for hidden reasoning at an abstract level
+    (REASONING_HEADROOM). 0 for an unknown level. Never raises."""
+    return REASONING_HEADROOM.get(level, 0) if isinstance(level, str) else 0
 
 
 # ---------------------------------------------------------------------------

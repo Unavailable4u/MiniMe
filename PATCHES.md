@@ -21,7 +21,7 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | PV-05 | Perplexity search behind `utils/web_search.search()` | 2026-12-12 | _(this commit)_ | _(your run; 8,184 expected)_ |
 | PV-06 | Prices, credits, credit pools | 2026-12-12 | _(this commit)_ | _(your run; 8,222 expected)_ |
 | PV-07 | Key balancer, the rate-limit manager | 2026-12-12 | _(this commit)_ | _(your run; 8,308 expected)_ |
-| PV-08 | Reasoning effort by run mode | | | |
+| PV-08 | Reasoning effort by run mode | 2026-12-12 | _(this commit)_ | _(your run; 8,565 expected)_ |
 | PV-09 | Registry becomes a view of the catalog | | | |
 | PV-10 | Chain builders on the catalog | | | |
 | PV-11a | Replace hardcoded chains, batch a | | | |
@@ -597,3 +597,72 @@ guide's PV-07 section (API, behaviour, config knobs, test list) and PD-13, 4.2 a
    re-read) failed the tests every time. Re-run here, all green: the three other codebase-scanning unit files and
    `tests/static`. **The full suite was not run in this environment** (one CPU core, no `laya`/torch/`faster-whisper`):
    expected = PV-06's 8,222 + 86 = 8,308; **replace the row with your own full run**.
+
+## Notes PV-08 (2026-12-12, reasoning effort by run mode)
+
+**This patch changes live behaviour; merge it to `main` only after the staging check in "Done when" (note 9).** Adds
+`backend/eo/run_settings.py`, `backend/tests/unit/test_run_settings.py`, `backend/tests/unit/test_effort.py` and
+`backend/tests/manual/test_reasoning_effort.py`; changes `backend/utils/llm_client.py`, `backend/eo/model_catalog.py`,
+`backend/eo/executor.py`, `backend/eo/concurrency_gate.py`, `backend/eo/panel.py`, `backend/api/task_runner.py` and three
+PV-02 tests.
+
+1. **What a call does now.** A chain step's `effort_class` (none counts as `standard`) and the run mode (`run_settings.mode_for`)
+   pick a cell of `EFFORT_TABLE`; `EFFORT_PARAM` turns the level into the provider's value. The result goes on a **copy** of the
+   step as `step["effort"]` (the provider's value) and `step["effort_level"]` (`min`/`low`/`medium`/`high`; the headroom is keyed by
+   the level, because `min` and `low` are both `low` on Groq and Haiku). It is sent as `reasoning_effort` to Groq gpt-oss (with
+   `include_reasoning=False`, as before) and to Gemini, and as `output_config={"effort": ...}` to Haiku, on both the blocking and
+   the streaming path. Only models the catalog knows are touched (`gpt-oss-120b`, `gpt-oss-20b`, Haiku 5.5, Gemini 3.1
+   Flash-Lite); any other model on any provider keeps exactly what it had (a Groq model outside gpt-oss keeps its own
+   `_GROQ_REASONING_EFFORT_BY_MODEL` value). An explicit valid `step["effort"]` still wins (nothing in the codebase sets one;
+   the PV-02 tests do). **The guide puts this in `_run_chain_step`; that function does not exist before PV-14, so the effort is
+   resolved at the top of the step loop of `_walk_chain_once` and of `stream_completion`, once per attempt.** PV-14 moves it.
+2. **Live behaviour that changes (the reason for the staging check).** gpt-oss was fixed at `low`; it now follows the table
+   (`auto` + `standard` is still `low`; `beast` is `high`). Gemini calls had no effort and now carry one (`minimal` in `fast`).
+   A bare Anthropic step used to run at `medium`; it is now `standard` of the mode (`low` in `auto`). Reasoning tokens are
+   billed as output, so `fast` and `simple` get cheaper and `expert` and `beast` dearer.
+3. **`eo/run_settings.py`** follows the guide: `bind(session_id, mode)`, `unbind(session_id)`, `scope(session_id, mode)`,
+   `mode_for(session_id)`; a context variable first, then the session binding for `ThreadPoolExecutor` workers; imports nothing
+   from the codebase (a test pins both that and that its five modes equal the catalog's). A mode that is not one of the five,
+   in any case, is `auto`. Two live scopes on one session id: the later wins; **one warning is logged only when their modes
+   differ**, because the same id with the same mode is the normal nesting (`task_runner` binds, then `execute_graph` binds
+   again inside it). Extras beyond the guide: `attach_session` (for the three entry points that mint their own id, like
+   `usage_context.attach_session`), `applied` (a decorator that reads `mode` and `session_id` from the call's own arguments),
+   `carry` (moves the scope onto a pool thread that has no session id), `current`, and the counters of note 6.
+4. **Where the mode is bound.** `task_runner`: `run_task`, `preview_task`, `confirm_task` and `run_task_from_template` carry
+   `@run_settings.applied` **above** `@usage_context.attributed("web")` (`tests/static/test_usage_ledger_call_sites.py` pins
+   the second decorator directly above the `def`), and `attach_session` runs next to the three existing
+   `usage_context.attach_session` calls. `execute_graph` and `resume_graph` open a second scope. `concurrency_gate.run_gated`
+   and the two `panel.run_panel` member votes carry the scope onto their pool threads, next to what `usage_context` already does.
+   **`api/routes/tasks.py` (the resume route) is not changed**: the guide asks for a binding there, but the route does not know
+   the run's mode; `resume_graph` reads it from the stored snapshot (`snapshot["mode"]`) and opens its scope before any LLM call
+   (a test pins that order), which is the same thing. Revisit if a later patch adds an LLM call to the route itself.
+5. **Headroom is one table keyed by level**, as the guide says: `REASONING_HEADROOM = {min: 0, low: 512, medium: 2048, high: 6144}`
+   in the catalog, added to `max_tokens` (explicit or default) for the three model families, capped at the model's
+   `max_output_tokens`. **This supersedes PV-02 note 7 for Anthropic** (`low` +0, `medium` +2,048, `high` +6,144): at the level
+   `low` Haiku now gets +512, at `min` +0. A step with only an explicit provider value and no level gets the lowest level that
+   maps to it, so the PV-02 numbers still hold for the PV-02 tests. The four numbers are starting guesses (PV-19 measures them).
+   Groq's per-minute clamp in `generate_text()` (`rate_ledger`, Root Cause A) still runs after this sizing and can cut a large
+   budget back: with the free-tier figure a `heavy` call asking for 3,000 plus the headroom is sent as 7,799. It goes away in PV-14.
+6. **Recording.** One `DEBUG` line per call on the logger `utils.llm_client.effort` (`mode`, `class`, `level`, `value`, `model`),
+   and an in-memory counter per `mode/level` (`run_settings.effort_counts()`, `reset_counts()`) for the `key-balancer-stats`
+   route of PV-16. It counts attempts, so a call that falls through two steps counts twice.
+7. **Three PV-02 tests were edited**, because a bare Anthropic step is no longer `medium`: `test_empty_text_retries_once_at_four_times_the_budget`,
+   `test_the_retry_budget_is_capped_at_the_catalog_maximum` and `test_the_step_model_and_default_budget_reach_the_request`
+   now pass `effort="medium"` explicitly. They test the retry and budget logic, which did not change. The class is still `standard` for every chain until
+   PV-10, and `ROLE_EFFORT_CLASS` is still empty: the recommended `heavy` for `eo/panel.py` arrives with PV-10 (the panel
+   chains do not carry a class yet).
+8. **What the tests prove, and what they cannot.** 50 tests for `run_settings` (including a worker thread with only the session id,
+   two runs with different modes at once, and bindings gone after the scope) and 207 for the effort (every mode × class × provider
+   cell; the request body of a fake Groq, Gemini and Anthropic client on both paths; no `thinking_level`/`thinking_config` with
+   Gemini; no `reasoning_effort="none"` with gpt-oss; headroom and its cap). A mutation check (20 deliberate breakages: mode ignored,
+   step mutated in place, effort not sent on each path, no headroom, no-class steps left alone, explicit effort not winning, Gemini
+   `min` wrong, headroom keyed by value, pool threads losing the mode, binding dropped, earlier scope winning, mode not normalized,
+   a missing decorator, `resume_graph` unscoped, qwen getting an effort, no counting, panel votes losing the mode) failed the tests;
+   one (qwen on Groq getting an effort) first survived and got its own test. One full run on Python 3.13 in a reduced environment (no torch, CUDA or `laya`; `guardrails-ai` with `--no-deps`)
+   on top of PV-07 gave 8,565 passed, 107 skipped, 9 xfailed and 0 failed. **Replace the row's numbers with your own full run.**
+   **Not verified: that Google's OpenAI-compatible endpoint accepts `reasoning_effort="minimal"` for `gemini-3.1-flash-lite`.**
+   `tests/manual/test_reasoning_effort.py` (skipped without `DEV_GROQ_API_KEY`, `DEV_GEMINI_API_KEY`, `DEV_ANTHROPIC_API_KEY`) makes one
+   real call per provider and level and has **not been run**: it needs your keys. If the `minimal` case gets a 400, set
+   `EFFORT_PARAM["gemini"]["min"]` to `"low"` in the catalog and change the one test that names it.
+9. **Done when (yours to do):** unit tests green (done), then a staging run in `fast` and one in `beast` on the same task show clearly
+   different reasoning-token counts in the usage log. Rollback: revert the commit.

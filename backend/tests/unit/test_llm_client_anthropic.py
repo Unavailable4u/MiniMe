@@ -509,7 +509,7 @@ def test_empty_text_retries_once_at_four_times_the_budget(harness):
         _message(text=None, stop_reason="max_tokens", usage=_usage(output_tokens=100)),
         _message("recovered", stop_reason="end_turn"),
     ])
-    result = _generate([_step(max_tokens=1000)])
+    result = _generate([_step(max_tokens=1000, effort="medium")])   # PV-08: a bare step now follows the run mode
     assert result == "recovered"
     assert client.call_count == 2
     first, second = client.create_calls
@@ -525,7 +525,7 @@ def test_the_retry_budget_is_capped_at_the_catalog_maximum(harness):
         _message(text=None, stop_reason="max_tokens"),
         _message("recovered"),
     ])
-    assert _generate([_step(max_tokens=big)]) == "recovered"
+    assert _generate([_step(max_tokens=big, effort="medium")]) == "recovered"   # PV-08: explicit, not the mode's
     assert client.create_calls[0]["max_tokens"] == big + 2048
     assert client.create_calls[1]["max_tokens"] == cap     # 4x would be 208,192
 
@@ -561,7 +561,7 @@ def test_success_path_logs_usage_tagged_anthropic(harness):
 
 def test_the_step_model_and_default_budget_reach_the_request(harness):
     client = harness["make_client"]("PROD_ANTHROPIC_KEY_T1", script=[_message("ok")])
-    _generate([_step()])
+    _generate([_step(effort="medium")])   # PV-08: a bare step now follows the run mode (tests/unit/test_effort.py)
     kwargs = client.create_calls[0]
     assert kwargs["model"] == HAIKU
     # No explicit max_tokens: DEFAULT_MAX_TOKENS plus medium headroom.

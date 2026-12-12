@@ -124,6 +124,7 @@ from openai import RateLimitError as OpenAIRateLimitError
 from eo import credits as _credits  # PV-06: long-prompt tier for _compute_cost_usd()
 from eo import db as _call_log_db
 from eo import model_catalog as _model_catalog  # PV-02: api_key() reader, Anthropic output cap
+from eo import run_settings as _run_settings  # PV-08: which run mode is this call part of
 from eo import usage_ledger as _usage_ledger  # NEW — S01: shared usage ledger hook, see _record_usage_ledger()
 from eo.tracing import get_tracer, truncate_for_trace
 from memory.bus import incr as bus_incr
@@ -1213,7 +1214,8 @@ def _usage_details_from_usage(usage) -> dict | None:
 
 
 def _call_step(client, model: str, system_prompt: str, user_content: str,
-                max_tokens: int = None, provider: str = None):
+                max_tokens: int = None, provider: str = None,
+                reasoning_effort: str = None):
     """OpenAI-SDK-shaped call, used for groq/mistral/gemini/
     openrouter. Returns (text, usage, finish_reason) — usage is the
     provider SDK's usage object (has .total_tokens on all of them, since
@@ -1334,6 +1336,10 @@ def _call_step(client, model: str, system_prompt: str, user_content: str,
             # no-op for "none"-effort qwen calls, which never populate
             # the reasoning field to begin with.
             kwargs["include_reasoning"] = False
+    # PV-08: an effort resolved from the run mode (step["effort"], see
+    # _step_with_effort) replaces Groq's fixed "low" above and is sent to
+    # Gemini; None (every step without "effort_class") changes nothing.
+    kwargs.update(_openai_shaped_effort_kwargs(provider, model, reasoning_effort))
     raw_response = client.chat.completions.with_raw_response.create(**kwargs)
     headers = getattr(raw_response, "headers", None) or {}
     response = raw_response.parse()
@@ -1391,12 +1397,11 @@ class _EmptyReasoningBudgetError(RuntimeError):
 _ANTHROPIC_EFFORTS = ("low", "medium", "high")
 _ANTHROPIC_DEFAULT_EFFORT = "medium"  # until PV-08 sets step["effort"] from the run mode
 
-# Extra output budget for hidden thinking at each effort. STARTING GUESSES,
-# the same numbers PV-08 uses for REASONING_HEADROOM; PV-19 measures the real
-# reasoning tokens and corrects them. Thinking tokens are billed as output
-# and come out of max_tokens, so without this room a medium/high call can
-# end with an empty text block.
-_ANTHROPIC_THINKING_HEADROOM = {"low": 0, "medium": 2048, "high": 6144}
+# Extra output budget for hidden thinking: eo/model_catalog.py REASONING_HEADROOM,
+# by abstract level (PV-08 made it one table for all three providers; STARTING
+# GUESSES, PV-19 measures the real reasoning tokens and corrects them). Thinking
+# tokens are billed as output and come out of max_tokens, so without this room a
+# medium/high call can end with an empty text block. See _reasoning_headroom().
 
 _ANTHROPIC_JSON_INSTRUCTION = "Respond with one JSON object and nothing else."
 
@@ -1416,6 +1421,117 @@ def _anthropic_effort(step: "dict | None") -> str:
     low/medium/high (PV-08 puts it there), otherwise medium."""
     effort = (step or {}).get("effort")
     return effort if effort in _ANTHROPIC_EFFORTS else _ANTHROPIC_DEFAULT_EFFORT
+
+
+# --------------------------------------------------------------------------
+# PV-08 -- reasoning effort by run mode (guide 4.5).
+#
+# Per call, a chain step's "effort_class" ("light" / "standard" / "heavy"; a
+# step built by eo/model_catalog.slot_chain() has one, a hardcoded chain does
+# not and counts as "standard") and the run mode in force (eo/run_settings.py)
+# pick a cell of the catalog's EFFORT_TABLE: an abstract level (min / low /
+# medium / high). EFFORT_PARAM turns the level into the PROVIDER's own value:
+# Groq gpt-oss `reasoning_effort`, Gemini `reasoning_effort` (its lowest is
+# "minimal"), Anthropic `output_config={"effort": ...}`. Both are written onto a
+# COPY of the step, as step["effort"] (the provider's value) and
+# step["effort_level"] (the abstract level, which the headroom is keyed by), so
+# everything downstream reads the step and never the mode.
+#
+# Only for the models the catalog knows (a model_key_for() hit): any other
+# model, and any provider without an effort parameter, is left exactly as it
+# was. An explicit valid step["effort"] wins over the table (an override for
+# a caller or a test; nothing in the codebase sets one).
+# --------------------------------------------------------------------------
+
+_effort_logger = logging.getLogger("utils.llm_client.effort")
+
+
+def _effort_applies(provider: str, model: str) -> bool:
+    """True when a resolved effort is sent for this provider and model: every
+    Anthropic and Gemini model, and Groq's gpt-oss family (qwen on Groq takes
+    "none", not low/medium/high, and is left alone)."""
+    if provider == "groq":
+        return "gpt-oss" in (model or "")
+    return provider in ("anthropic", "gemini")
+
+
+def _resolve_step_effort(step: dict, provider: str, model: str, session_id) -> "tuple | None":
+    """(provider value, abstract level, mode, effort class) for this step on
+    this call, or None when the step is outside the scheme (see above). Never
+    raises."""
+    if not isinstance(step, dict) or not _effort_applies(provider, model):
+        return None
+    valid = _model_catalog.effort_values(provider)
+    mode = _run_settings.mode_for(session_id)
+    effort_class = step.get("effort_class")
+    if effort_class not in _model_catalog.EFFORT_CLASSES:
+        effort_class = "standard"          # a caller that built its own chain
+    explicit = step.get("effort")
+    if isinstance(explicit, str) and explicit in valid:
+        level = step.get("effort_level")
+        if level not in _model_catalog.EFFORT_LEVELS:
+            level = _model_catalog.level_for_value(provider, explicit)
+        return explicit, level, mode, effort_class
+    model_key = _model_catalog.model_key_for(provider, model)
+    if model_key is None:
+        return None
+    level = _model_catalog.effort_level(mode, effort_class)
+    return _model_catalog.effort_value(level, model_key), level, mode, effort_class
+
+
+def _step_with_effort(step: dict, session_id) -> dict:
+    """`step`, or a shallow COPY of it with "effort" and "effort_level" set from
+    the run mode. The caller's chain is never mutated: a chain list is shared
+    and reused across calls, and the next call may run in another mode. Also
+    the one place that logs and counts the effort a call used."""
+    resolved = _resolve_step_effort(step, step.get("provider"), step.get("model"), session_id)
+    if resolved is None:
+        return step
+    value, level, mode, effort_class = resolved
+    _run_settings.count_call(mode, level)
+    _effort_logger.debug("effort: mode=%s class=%s level=%s value=%s model=%s",
+                         mode, effort_class, level, value, step.get("model"))
+    if step.get("effort") == value and step.get("effort_level") == level:
+        return step
+    return {**step, "effort": value, "effort_level": level}
+
+
+def _reasoning_headroom(provider: str, model: str, step: "dict | None") -> int:
+    """Extra max_tokens for hidden reasoning on this step: REASONING_HEADROOM at
+    the step's abstract level. 0 for a step that carries no effort, and for a
+    provider/model that is sent none. Anthropic counts a step without an
+    effort as the "medium" it is sent (PV-02)."""
+    if not _effort_applies(provider, model):
+        return 0
+    step = step or {}
+    value = _anthropic_effort(step) if provider == "anthropic" else step.get("effort")
+    level = step.get("effort_level")
+    if level not in _model_catalog.EFFORT_LEVELS:
+        level = _model_catalog.level_for_value(provider, value)
+    return _model_catalog.reasoning_headroom(level)
+
+
+def _valid_step_effort(step: dict, provider: str) -> "str | None":
+    """step["effort"] when it is a value `provider` accepts, else None. Read
+    AFTER _step_with_effort(): the table's answer, an explicit valid value, or
+    (for a step outside the scheme) nothing."""
+    value = step.get("effort") if isinstance(step, dict) else None
+    return value if isinstance(value, str) and value in _model_catalog.effort_values(provider) else None
+
+
+def _openai_shaped_effort_kwargs(provider: str, model: str, effort: "str | None") -> dict:
+    """chat.completions.create() kwargs that carry a resolved effort to an
+    OpenAI-shaped provider: Groq's gpt-oss family (reasoning_effort, with the
+    reasoning text kept out of the payload, as _call_step() always did) and
+    Gemini's OpenAI-compatible endpoint (reasoning_effort). {} for no effort
+    and for every other provider/model, so those calls are unchanged."""
+    if not effort:
+        return {}
+    if provider == "groq" and "gpt-oss" in (model or ""):
+        return {"reasoning_effort": effort, "include_reasoning": False}
+    if provider == "gemini":
+        return {"reasoning_effort": effort}
+    return {}
 
 
 def _catalog_max_output_tokens(provider: str, model: str) -> "int | None":
@@ -2544,14 +2660,14 @@ _MAX_TOKENS_SAFETY_MARGIN = 1500
 def _anthropic_max_tokens_for(model: str, step: "dict | None") -> int:
     """PV-02: the max_tokens budget for an Anthropic step. The caller's
     step["max_tokens"] (or DEFAULT_MAX_TOKENS) plus room for hidden thinking
-    at the step's effort (_ANTHROPIC_THINKING_HEADROOM), never above the
+    at the step's effort level (_reasoning_headroom), never above the
     catalog's max_output_tokens for the model. The catalog figure is a
     CEILING, not the default: Anthropic output-token rate limits are
     estimated from max_tokens at dispatch, and a non-streaming request with
     a huge max_tokens is slower to time out. A model the catalog does not
     know gets no ceiling."""
     base = (step or {}).get("max_tokens") or DEFAULT_MAX_TOKENS
-    budget = base + _ANTHROPIC_THINKING_HEADROOM.get(_anthropic_effort(step), 0)
+    budget = base + _reasoning_headroom("anthropic", model, step)
     ceiling = _catalog_max_output_tokens("anthropic", model)
     return min(budget, ceiling) if ceiling else budget
 
@@ -2577,16 +2693,27 @@ def _max_tokens_for(provider: str, model: str, step: dict) -> int:
     function exists in the first place."""
     if provider == "anthropic":
         return _anthropic_max_tokens_for(model, step)
+    # PV-08: a step whose effort was resolved from the run mode (step["effort"],
+    # see _step_with_effort) gets room for its hidden reasoning on top of the
+    # budget, never above the catalog's max_output_tokens. headroom is 0 for
+    # every step without "effort" and for Groq's "low", so those are unchanged.
+    headroom = _reasoning_headroom(provider, model, step)
+
+    def _within_catalog(total: int) -> int:
+        ceiling = _catalog_max_output_tokens(provider, model) if headroom else None
+        return min(total, ceiling) if ceiling else total
+
     explicit = step.get("max_tokens") if step else None
     if explicit:
-        return explicit
+        return _within_catalog(explicit + headroom)
     model_lower = (model or "").lower()
     default = (REASONING_MODEL_MAX_TOKENS
                if any(hint in model_lower for hint in _REASONING_MODEL_HINTS)
                else DEFAULT_MAX_TOKENS)
+    default += headroom
     tpm_limit = rate_ledger._tpm_limit_for(provider, model)
     if tpm_limit is None:
-        return default
+        return _within_catalog(default)
     capped = tpm_limit - _MAX_TOKENS_SAFETY_MARGIN
     if capped <= 0:
         # tpm itself is smaller than the safety margin (shouldn't happen
@@ -2594,7 +2721,7 @@ def _max_tokens_for(provider: str, model: str, step: dict) -> int:
         # max_tokens if it ever does) -- fall back to whatever's smaller
         # of the flat default and the raw tpm figure.
         capped = min(default, tpm_limit)
-    return max(1, min(default, capped))
+    return _within_catalog(max(1, min(default, capped)))
 
 
 def _estimate_tokens_for_call(system_prompt: str, user_content: str) -> int:
@@ -3830,6 +3957,7 @@ def _walk_chain_once(system_prompt: str, user_content: str, chain: list, agent_n
     _original_user_content = user_content  # Bug fix (2026-08-16), see below
 
     for i, step in enumerate(chain):
+        step = _step_with_effort(step, session_id)  # PV-08: effort from the run mode (a copy)
         provider = step["provider"]
         model = step["model"]
         is_last = i == len(chain) - 1
@@ -3953,8 +4081,12 @@ def _walk_chain_once(system_prompt: str, user_content: str, chain: list, agent_n
         # capped at the model's real output limit.
         _anthropic_effort_for_step = _anthropic_effort(step)
         _anthropic_json_mode = bool(step.get("json_mode", False))
+        # PV-08: the same resolved effort for the OpenAI-shaped providers
+        # (Groq gpt-oss, Gemini); None for a step outside the effort scheme.
+        _openai_effort = _valid_step_effort(step, provider)
 
-        def _call_fn(prompt_for_step, _max_tokens=None, _client=client, _model=model, _mt=_max_tok, _provider=provider):
+        def _call_fn(prompt_for_step, _max_tokens=None, _client=client, _model=model, _mt=_max_tok, _provider=provider,
+                     _effort=_openai_effort):
             active_mt = _max_tokens if _max_tokens is not None else _mt
             if _provider == "anthropic":
                 try:
@@ -3976,7 +4108,8 @@ def _walk_chain_once(system_prompt: str, user_content: str, chain: list, agent_n
                                                 json_mode=_anthropic_json_mode)
             try:
                 return _call_step(_client, _model, system_prompt, prompt_for_step,
-                                   max_tokens=active_mt, provider=_provider)
+                                   max_tokens=active_mt, provider=_provider,
+                                   reasoning_effort=_effort)
             except _EmptyReasoningBudgetError as _empty_exc:
                 # OR-1c: whole budget went to hidden reasoning, nothing left
                 # for visible output, even with reasoning={"exclude": True}
@@ -3990,7 +4123,8 @@ def _walk_chain_once(system_prompt: str, user_content: str, chain: list, agent_n
                       f"(reasoning burned the budget) — retrying once with "
                       f"max_tokens={active_mt * 4} instead of {active_mt}.")
                 return _call_step(_client, _model, system_prompt, prompt_for_step,
-                                   max_tokens=active_mt * 4, provider=_provider)
+                                   max_tokens=active_mt * 4, provider=_provider,
+                                   reasoning_effort=_effort)
 
         # 3f-5 -- same shared _run_chain_step() as the cloudflare branch
         # above; this branch differs only in `key_env` vs. `key_id` and
@@ -4299,6 +4433,7 @@ async def _walk_chain_once_stream(system_prompt: str, user_content: str, chain: 
     step_buckets = set()  # Phase 9c
 
     for i, step in enumerate(chain):
+        step = _step_with_effort(step, session_id)  # PV-08: effort from the run mode (a copy)
         provider = step["provider"]
         model = step["model"]
 
@@ -4386,6 +4521,10 @@ async def _walk_chain_once_stream(system_prompt: str, user_content: str, chain: 
             )
             if provider == "openrouter":
                 create_kwargs["extra_body"] = {"reasoning": {"exclude": True}}
+            # PV-08: a resolved effort (Groq gpt-oss, Gemini) goes out on the
+            # streaming path too; {} for a step outside the effort scheme.
+            create_kwargs.update(_openai_shaped_effort_kwargs(
+                provider, model, _valid_step_effort(step, provider)))
             try:
                 try:
                     response_stream = client.chat.completions.create(

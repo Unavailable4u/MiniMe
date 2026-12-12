@@ -74,6 +74,7 @@ from utils.llm_client import PauseRequestedMidRetry  # NEW — Patch 7
 from utils.llm_client import ShutdownRequested, shutdown_requested  # NEW — Bug fix 2026-08-27 (Ctrl+C audit)
 from utils.llm_client import RunStopped  # NEW — 2026-09-27 deadline-resume fix: was only referenced in a comment before, never imported
 from eo import run_guard  # NEW — audit fix 2026-09-25: cancel flag / failure breaker / token budget
+from eo import run_settings  # NEW — PV-08: the run mode, for reasoning effort in utils/llm_client.py
 
 # D1 audit fix -- these print()s were the only signal a Langfuse span
 # failed to open/close; grep-able marker (TRACE_EXPORT_FAILED) added so
@@ -784,7 +785,7 @@ def execute_graph(agent_names: list, role_names: list = None, task_text: str = N
     approval_roles = set(approval_roles) if approval_roles else set()
     no_conversation_context_roles = set(no_conversation_context_roles) if no_conversation_context_roles else set()
 
-    with _open_session_trace(session_id, task_text, domain, mode):
+    with _open_session_trace(session_id, task_text, domain, mode), run_settings.scope(session_id, mode):  # PV-08
         return _run_loop(
             agent_names=agent_names, role_names=role_names, idx=0, results={},
             auto_inserted={}, stage_revisits={}, task_text=task_text,
@@ -1971,7 +1972,7 @@ def resume_graph(session_id: str, decision: dict) -> dict:
     # session_id reattaches to the exact same trace rather than minting a
     # second one — a paused-and-resumed run shows up in Langfuse as one
     # continuous tree with a gap in it, not two separate traces.
-    with _open_session_trace(session_id, task_text, domain, mode):
+    with _open_session_trace(session_id, task_text, domain, mode), run_settings.scope(session_id, mode):  # PV-08
         result = _run_loop(
             agent_names=agent_names, role_names=role_names, idx=idx, results=results,
             auto_inserted=auto_inserted, stage_revisits=stage_revisits, task_text=task_text,
