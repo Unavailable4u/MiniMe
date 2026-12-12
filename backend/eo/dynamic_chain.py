@@ -1,4 +1,31 @@
 """
+eo/dynamic_chain.py — the shared fallback-chain builders (build_fallback_chain,
+build_fallback_chain_excluding, chain_step_for) that ~32 agent modules call.
+
+PV-10 of the provider consolidation (provider_consolidation_guide, PV-10): the
+three public builders keep their names and signatures but now sit on the model
+catalog (eo/model_catalog.py) instead of ranking ~50 free-tier accounts:
+
+  * build_fallback_chain(role, ...) is the role's slot chain: the slot's
+    preferred models, then every other catalog model (the tail rule, PD-11).
+    No role depends on one model and no step is pinned to a key.
+  * A step is {"provider", "model", "pool", "key_env", "effort_class"}. `key_env`
+    is only a HINT; from PV-14 the key balancer picks the key at call time.
+  * build_fallback_chain_excluding(role, exclude_keys) clears the hint of every
+    step whose hint is excluded; it never removes a step and is never empty.
+  * chain_step_for(agent_key) accepts any key name, old or new, and returns the
+    default step of that key's pool.
+  * `quota_status` is accepted and ignored (nothing is ranked by quota any more).
+
+The quota-ranking helpers below (_rank_accounts, _candidate_pool,
+_ensure_cross_org_redundancy, _dynamic_max_chain_steps, _rank_by_live_headroom,
+_headroom_score, _org_for, _cloudflare_token_env_for) are no longer called by the
+builders. They stay in place, unused, until PV-15 deletes them once grep proves
+they have no callers. Everything from here to the end of this docstring is the
+history of the old design.
+
+Original description:
+
 eo/dynamic_chain.py — shared quota-aware, cooldown-aware, multi-provider
 fallback-chain builder for REAL-ACTION agents.
 
@@ -41,9 +68,11 @@ inside-the-function import is safe.
 """
 import logging
 import os
+import re
 import sys
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from eo import model_catalog as _catalog  # PV-10; pure module, no import cycle
 from eo.registry import AGENT_CAPABILITIES
 
 # Phase 5, Patch C: loud, non-fatal "we have no redundancy for this role
@@ -53,30 +82,21 @@ from eo.registry import AGENT_CAPABILITIES
 # the whole signal.
 _logger = logging.getLogger("eo.dynamic_chain")
 
-# Kept in sync with agents/generic_worker.py's own PROVIDER_DEFAULT_MODEL
-# (see that file for the full per-provider pinning history/reasoning).
-# Duplicated on purpose, not imported -- this module has zero dependency
-# on agents/generic_worker.py in either direction, so neither file's
-# import order can ever create a cycle with the other.
-PROVIDER_DEFAULT_MODEL = {
-    # llama-3.3-70b-versatile decommissioned by Groq; migrated to
-    # openai/gpt-oss-120b, same single-value pick and reasoning as
-    # agents/generic_worker.py's own copy of this dict (see that file's
-    # comment for the full trace) -- kept in sync deliberately.
-    "groq": "openai/gpt-oss-120b",
-    "cerebras": "gpt-oss-120b",
-    # OR-3f: kept in sync with agents/generic_worker.py's own addition of
-    # this entry (see that file for the full reasoning) -- needed for the
-    # same reason there: this module's own _chain_step_for()-equivalent
-    # looks up PROVIDER_DEFAULT_MODEL.get(provider, "") for whatever
-    # AGENT_CAPABILITIES-selected account it lands on, and OpenRouter
-    # accounts are now a real possibility in that pool.
-    "openrouter": "openrouter/free",
-    "mistral": "mistral-large-latest",
-    "gemini": "gemini-3.1-flash-lite",
-    "huggingface": "openai/gpt-oss-120b:fastest",
-    "cloudflare": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-}
+# PV-10: the default model of each chat provider, READ FROM THE CATALOG (the
+# first catalog model of that provider): groq -> openai/gpt-oss-120b,
+# gemini -> gemini-3.1-flash-lite, anthropic -> claude-haiku-5-5. The old
+# hand-kept table (cerebras, openrouter/free, mistral-large-latest, the HF and
+# Cloudflare models, ...) named providers and aliases that no longer exist.
+# agents/generic_worker.py keeps its own copy for eo/quota_sentinel.py until
+# PV-15; nothing in this module reads that one.
+def _provider_default_models() -> dict:
+    defaults = {}
+    for spec in _catalog.MODELS.values():
+        defaults.setdefault(spec["provider"], spec["id"])
+    return defaults
+
+
+PROVIDER_DEFAULT_MODEL = _provider_default_models()
 
 # Same reasoning as generic_worker.py's own constants: 3 accounts deep is
 # enough to survive one exhausted account plus one full provider-wide
@@ -164,18 +184,45 @@ def _cloudflare_token_env_for(account_id_env: str) -> str:
                      f"— add its naming pattern to _cloudflare_token_env_for().")
 
 
+def _pool_of_key(key_env: str):
+    """The catalog pool a (new-style) key variable name belongs to, or None.
+    `DEV_GROQ_API_KEY` serves both Groq pools; the first one (groq-120b) wins."""
+    for pool, spec in _catalog.POOLS.items():
+        if key_env == spec["dev_key_env"] or re.fullmatch(re.escape(spec["key_prefix"]) + r"[0-9]+", key_env):
+            return pool
+    return None
+
+
 def chain_step_for(agent_key: str) -> dict:
-    """agent_key (an AGENT_CAPABILITIES key) -> a ready-to-use
-    generate_text() chain step dict."""
-    info = AGENT_CAPABILITIES[agent_key]
-    provider = info["provider"]
-    step = {"provider": provider, "model": PROVIDER_DEFAULT_MODEL.get(provider, ""), "key_env": agent_key}
-    if provider == "cloudflare":
-        account_id_env = info.get("key_id", agent_key)
-        step = {"provider": provider, "model": PROVIDER_DEFAULT_MODEL.get(provider, ""),
-                 "account_id_env": account_id_env,
-                 "token_env": _cloudflare_token_env_for(account_id_env)}
-    return step
+    """Any key variable name (old or new) -> the default step of that key's pool:
+
+        {"provider", "model", "pool", "key_env", "effort_class"}
+
+    `key_env` is the (resolved) key name, a HINT, never a pin (PD-11). The model
+    is the one the pool serves. PV-10 behaviour:
+
+      * a new name (`PROD_GROQ_120B_KEY_2`, a `DEV_*` key) keeps its own number;
+      * an old Groq, Gemini or Anthropic name maps to the primary key of the
+        matching pool (`GROQ_API_KEY_9` -> a groq-120b step);
+      * a name of a RETIRED provider (Cloudflare, Mistral, OpenRouter,
+        HuggingFace) returns the default slot's primary step and logs a warning
+        (eo.model_catalog.resolve_legacy_key_env), so a resumed run or an old
+        Panel plan never fails on it;
+      * an unknown name (a typo, a non-string, `PERPLEXITY_API_KEY`, which is a
+        search key) raises KeyError, as the old table lookup did.
+    """
+    resolved = _catalog.resolve_legacy_key_env(agent_key)  # KeyError for an unknown name
+    pool = _pool_of_key(resolved)
+    if pool is None:
+        raise KeyError(agent_key)
+    model = next(spec for spec in _catalog.MODELS.values() if spec["pool"] == pool)
+    return {
+        "provider": model["provider"],
+        "model": model["id"],
+        "pool": pool,
+        "key_env": resolved,
+        "effort_class": _catalog.effort_class(_catalog.DEFAULT_SLOT),
+    }
 
 
 def _dynamic_max_chain_steps(quota_status: dict) -> int:
@@ -400,59 +447,72 @@ def _ensure_cross_org_redundancy(role: str, chain_keys: list, quota_status: dict
 
 
 def build_fallback_chain(role: str, quota_status: dict = None, max_steps: int = None) -> list:
-    """Returns a ready-to-use generate_text() chain (list of step dicts),
-    quota-ranked and spread across providers, cooldown-aware. This is the
-    fix for agents/hardware_speccer.py and agents/architecture_diagrammer.py's
-    old length-1 hardcoded CHAIN: instead of one fixed key_env, this picks
-    the least-used, not-currently-cooling-down account tagged for `role`
-    (falling back to the whole pool if nothing is tagged), then adds up
-    to `max_steps` more accounts on OTHER providers so a single exhausted
-    key or a provider-wide outage no longer ends the call.
+    """Returns a ready-to-use generate_text() chain (a list of step dicts) for
+    `role`: the preferred models of the role's slot, then every other catalog
+    model (the tail rule, PD-11), so no role ever depends on one model.
 
-    role: the AGENT_CAPABILITIES natural_roles tag to prefer (e.g.
-        "hardware_speccer", "architecture_diagrammer"). If nothing is
-        tagged for this role yet, _best_match() already degrades
-        gracefully to the full account pool ranked by quota alone -- see
-        eo/panel.py's own docstring.
-    quota_status: pass eo.quota_sentinel.get_quota_snapshot() if you
-        already fetched it this call (saves a second snapshot fetch);
-        None fetches a fresh one.
-    max_steps: None computes it dynamically from how many providers
-        currently have a live account (see _dynamic_max_chain_steps),
-        same as generic_worker.py's own Fix 4a.
+    PV-10: this used to rank ~50 free-tier accounts by quota and live headroom.
+    It is now `slot_chain(slot_for_role(role), role)[:max_steps]`:
 
-    Returns [] only if literally every configured account is excluded/
-    cooling down -- callers should fall back to their own static CHAIN
-    in that case (belt-and-suspenders, should be very rare).
+      * each step is {"provider", "model", "pool", "key_env", "effort_class"};
+        `key_env` is a HINT (the pool's primary key), never a pin: from PV-14
+        the key balancer picks the key at call time;
+      * `effort_class` is ROLE_EFFORT_CLASS[role] if the role has an override,
+        otherwise the class of its slot (fast -> light, work and long ->
+        standard, code and vote-* -> heavy);
+      * an unknown role runs on the `work` slot with one warning; it never
+        raises.
+
+    role: the role name (e.g. "hardware_speccer", "architecture_diagrammer").
+    quota_status: accepted for compatibility and ignored; nothing is ranked by
+        quota any more.
+    max_steps: None returns the whole chain (the slot's own models and the
+        tail). An integer keeps only that many leading steps.
     """
-    from eo.quota_sentinel import get_quota_snapshot  # deferred — see module docstring
+    chain = _catalog.slot_chain(_catalog.slot_for_role(role), role)
+    if max_steps is not None:
+        chain = chain[:max(0, max_steps)]
+    return chain
 
-    if quota_status is None:
-        quota_status = get_quota_snapshot()
-    if max_steps is None:
-        max_steps = _dynamic_max_chain_steps(quota_status)
 
-    chain_keys = _rank_accounts(role, quota_status, exclude=set(), max_steps=max_steps)
-    chain_keys = _ensure_cross_org_redundancy(role, chain_keys, quota_status, start_exclude=set())
-    return [chain_step_for(k) for k in chain_keys]
+def _resolved_exclusions(exclude_keys, slot: str) -> set:
+    """`exclude_keys` (a set, list or None; a lone string counts as one name)
+    as a set of current key names: old names are resolved to the pool key they
+    now mean, names that cannot be resolved are kept as given, and anything that
+    is not a string is ignored. Never raises."""
+    if not exclude_keys:
+        return set()
+    if isinstance(exclude_keys, str):
+        exclude_keys = [exclude_keys]
+    resolved = set()
+    for name in exclude_keys:
+        if not isinstance(name, str):
+            continue
+        try:
+            resolved.add(_catalog.resolve_legacy_key_env(name, slot=slot))
+        except KeyError:
+            resolved.add(name)
+    return resolved
 
 
 def build_fallback_chain_excluding(role: str, exclude_keys, quota_status: dict = None) -> list:
-    """Same as build_fallback_chain(), but starting from a caller-supplied
-    `exclude_keys` set/list -- for parallel worker pools (see
-    agents/hardware_speccer.py's _populate_prices()) that already handed
-    out N distinct accounts to N worker threads and want each thread's
-    OWN fallback chain to skip the accounts its sibling threads are
-    already using (and their providers, same provider-spreading logic),
-    not just the one account that thread started on.
+    """Same chain as build_fallback_chain(role), for parallel worker pools (see
+    agents/hardware_speccer.py's _populate_prices() and eo/executor.py's
+    concurrent groups) that already handed distinct keys to sibling workers.
+
+    PV-10: legacy names in `exclude_keys` are resolved to their current pool
+    key; every step whose key hint is excluded has the hint CLEARED (its
+    `key_env` is dropped), so the balancer picks another key of that pool at call
+    time (PV-14; until then eo.model_catalog.step_key_hint gives the pool's
+    primary key). It NEVER removes a step and NEVER returns an empty chain: with
+    only a few accounts, excluding the siblings' keys would otherwise exclude
+    everything, and _populate_prices() relies on getting a usable chain back.
+    `quota_status` is accepted and ignored.
     """
-    from eo.quota_sentinel import get_quota_snapshot  # deferred — see module docstring
-
-    if quota_status is None:
-        quota_status = get_quota_snapshot()
-    max_steps = _dynamic_max_chain_steps(quota_status)
-
-    chain_keys = _rank_accounts(role, quota_status, exclude=set(exclude_keys), max_steps=max_steps)
-    chain_keys = _ensure_cross_org_redundancy(role, chain_keys, quota_status,
-                                               start_exclude=set(exclude_keys))
-    return [chain_step_for(k) for k in chain_keys]
+    slot = _catalog.slot_for_role(role)
+    excluded = _resolved_exclusions(exclude_keys, slot)
+    chain = _catalog.slot_chain(slot, role)
+    for step in chain:
+        if step.get("key_env") in excluded:
+            del step["key_env"]
+    return chain

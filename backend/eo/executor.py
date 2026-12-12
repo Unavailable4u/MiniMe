@@ -1781,7 +1781,14 @@ def resume_graph(session_id: str, decision: dict) -> dict:
     role_names = list(snapshot["role_names"])
     idx = snapshot["idx"]
     results = dict(snapshot["results"])
-    key_overrides = snapshot["key_overrides"]
+    # PV-10: the one place a stored plan's account names come back from storage.
+    # A run paused before the registry shrank to the catalog keys may name
+    # GROQ_API_KEY_7 or GEMINI_API_KEY_14; resolve each to the key of the right
+    # pool (a HINT, PD-11) so nothing downstream fails on a retired name. No chain
+    # STEP is ever stored in the snapshot, so there is nothing for
+    # resolve_legacy_step to do here.
+    from eo.panel import resolve_key_overrides  # deferred: eo.panel imports this package
+    key_overrides = resolve_key_overrides(snapshot["key_overrides"])
     auto_inserted = snapshot["auto_inserted"]
     stage_revisits = snapshot.get("stage_revisits", {})
     path = snapshot["path"]

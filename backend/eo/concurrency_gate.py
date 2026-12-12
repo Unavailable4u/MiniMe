@@ -117,6 +117,12 @@ def _candidate_identity(step: dict) -> "tuple[str, str, str]":
     provider = step["provider"]
     model = step.get("model", "")
     key = step.get("account_id_env") or step.get("key_env")
+    if key is None:
+        # PV-10 interim (removed with this module's internals in PV-15): a step whose key
+        # hint was cleared (build_fallback_chain_excluding) is gated on the primary key
+        # of its pool, the key the retry engine will actually use for it.
+        from eo.model_catalog import step_key_hint
+        key = step_key_hint(step)
     return provider, key, model
 
 

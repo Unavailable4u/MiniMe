@@ -129,6 +129,7 @@ from eo import conversation_memory  # NEW — Part 23
 from eo.data_store import list_sections as _ds_list_sections  # NEW — Patch C3
 from eo.data_store import read_section as _ds_read_section  # NEW — Patch C3b
 from eo.data_store import write_section as _ds_write_section  # NEW — Patch C3
+from eo import model_catalog  # PV-10; pure module, no import cycle
 from eo.quota_sentinel import get_quota_snapshot
 # AGENT_CAPABILITIES/get_role_prompt deliberately NOT imported here at the
 # top of the file -- see the matching import at the BOTTOM of this file
@@ -650,24 +651,15 @@ def _cloudflare_token_env_for(account_id_env: str) -> str:
 
 
 def _chain_step_for(agent_key: str) -> dict:
-    info = AGENT_CAPABILITIES[agent_key]
-    provider = info["provider"]
-    step = {"provider": provider, "model": PROVIDER_DEFAULT_MODEL.get(provider, ""), "key_env": agent_key}
-    if provider == "cloudflare":
-        # BUGFIX: this used to replace `step` with a dict that had no
-        # "model" key at all. utils/llm_client.py's generate_text() reads
-        # step["model"] unconditionally at the top of its per-step loop,
-        # before it branches on provider == "cloudflare" -- so every chain
-        # step routed to a Cloudflare account raised a bare KeyError('model')
-        # (surfaced to the user as a red "model" error in Notebooks'
-        # Mind Map / Workflows / any other generic_worker-backed panel).
-        # Keep "model" (same PROVIDER_DEFAULT_MODEL default computed above)
-        # alongside the cloudflare-specific account_id_env/token_env fields.
-        account_id_env = info.get("key_id", agent_key)
-        step = {"provider": provider, "model": PROVIDER_DEFAULT_MODEL.get(provider, ""),
-                 "account_id_env": account_id_env,
-                 "token_env": _cloudflare_token_env_for(account_id_env)}
-    return step
+    """PV-10: a thin wrapper over eo.dynamic_chain.chain_step_for (deferred
+    import, see the module-level note above about the registry cycle). Any key
+    name, old or new, gives the default step of that key's pool:
+    {"provider", "model", "pool", "key_env" (a hint), "effort_class"}. Same name
+    and signature as before; the Cloudflare branch is gone with the provider.
+    """
+    from eo.dynamic_chain import chain_step_for  # deferred — see module-level note above
+
+    return chain_step_for(agent_key)
 
 
 # Fix A (reliability guide, §3 "Fix A"): how many accounts deep a single
@@ -708,52 +700,20 @@ def _dynamic_max_chain_steps(quota_status: dict) -> int:
 
 
 def _build_fallback_chain(role: str, quota_status: dict, max_steps: int = MAX_CHAIN_STEPS) -> list:
+    """PV-10: a thin wrapper over eo.dynamic_chain.build_fallback_chain (deferred
+    import, see the module-level note above).
+
+    It used to call eo.panel._best_match() up to `max_steps` times and return
+    agent_key STRINGS that run() turned into steps one by one. It now returns
+    the role's ready-to-use chain STEPS: the preferred models of the role's slot
+    followed by every other catalog model (the tail rule, PD-11), each step
+    {"provider", "model", "pool", "key_env" (a hint), "effort_class"}.
+    `quota_status` is accepted and ignored. `max_steps=None` returns the whole
+    chain; an integer keeps that many leading steps.
     """
-    Fix A: replaces the old "pick exactly one account" behavior with a real
-    multi-step fallback chain. Previously run() called _best_match() once
-    and wrapped that single account in a length-1 chain, so the very first
-    429/exhausted account was also the last -- generate_text()'s own
-    fallback-chain walk (utils/llm_client.py) never got anything to fall
-    through to.
+    from eo.dynamic_chain import build_fallback_chain  # deferred — see module-level note above
 
-    This calls eo.panel._best_match() up to `max_steps` times, growing an
-    `exclude` set each round so no account is picked twice. It also prefers
-    spreading the chain across DIFFERENT providers: each round first tries
-    _best_match() with every account from an already-used provider excluded
-    too, and only allows a repeat provider if that leaves no candidate at
-    all. This means a provider-wide event (e.g. every Groq key hitting its
-    daily TPD cap at once, as in the RuntimeError this fix addresses) can't
-    take out the whole chain -- Cerebras/GitHub/Mistral/Cloudflare accounts
-    are still tried.
-
-    Returns a list of agent_key strings (0 to max_steps of them), in the
-    order they should be attempted. An empty list means no account is
-    available at all, same meaning as _best_match() returning None today.
-    """
-    from eo.panel import _best_match  # deferred — see module-level note above
-
-    chain_keys = []
-    used_providers = set()
-    exclude = set()
-
-    for _ in range(max_steps):
-        provider_exclude = exclude | {
-            key for key, info in AGENT_CAPABILITIES.items()
-            if info.get("provider") in used_providers
-        }
-        candidate = _best_match(role, quota_status, exclude=provider_exclude)
-        if candidate is None:
-            # No fresh-provider candidate left this round -- allow a repeat
-            # provider rather than leaving this chain slot empty, as long as
-            # it's not an account already earlier in the chain.
-            candidate = _best_match(role, quota_status, exclude=exclude)
-        if candidate is None:
-            break  # genuinely nothing left in the whole account pool
-        chain_keys.append(candidate)
-        exclude.add(candidate)
-        used_providers.add(AGENT_CAPABILITIES[candidate].get("provider"))
-
-    return chain_keys
+    return build_fallback_chain(role, quota_status, max_steps=max_steps)
 
 
 def parse_next_tag(raw_text: str) -> tuple:
@@ -956,21 +916,34 @@ def run(role: str, task_text: str, input_keys: list = None, session_id: str = No
         # tried FIRST and given every chance to succeed; it's only once
         # it's exhausted that this reaches for the live, quota-ranked
         # pool instead of dead-ending.
+        #
+        # PV-10 (PD-11): the Panel's choice is a PREFERENCE, never a requirement.
+        # A stored or old name (GROQ_API_KEY_7, GEMINI_API_KEY_14, ...) is
+        # resolved to the key of the right pool for this role's slot
+        # (resolve_legacy_key_env) and passed on as the step's key hint; the
+        # rest of the chain is the role's slot chain, minus the model the
+        # preferred step already covers.
         agent_key = key_override if isinstance(key_override, str) else key_override[0]
-        chain = [_chain_step_for(agent_key)] if agent_key else []
+        chain = []
+        if agent_key:
+            slot = model_catalog.slot_for_role(role)
+            preferred = dict(_chain_step_for(
+                model_catalog.resolve_legacy_key_env(agent_key, slot=slot)))
+            preferred["effort_class"] = model_catalog.effort_class(slot, role)
+            chain = [preferred]
         quota_status = get_quota_snapshot()
-        extra_keys = _build_fallback_chain(role, quota_status,
-                                            max_steps=_dynamic_max_chain_steps(quota_status))
-        chain += [_chain_step_for(k) for k in extra_keys if k != agent_key]
+        covered = {(c["provider"], c["model"]) for c in chain}
+        chain += [
+            step for step in _build_fallback_chain(role, quota_status, max_steps=None)
+            if (step["provider"], step["model"]) not in covered
+        ]
     else:
-        # Fix A: real multi-step, multi-provider fallback chain instead of
-        # a single _best_match() pick wrapped in a length-1 chain.
-        # Fix 4a: chain length is now computed from live account/provider
-        # health at call time instead of the old flat MAX_CHAIN_STEPS.
+        # PV-10: the role's slot chain (its preferred models, then every other
+        # catalog model). The chain length is no longer computed from live
+        # provider health (_dynamic_max_chain_steps): the whole chain is the
+        # point of the tail rule (PD-11).
         quota_status = get_quota_snapshot()
-        chain_keys = _build_fallback_chain(role, quota_status,
-                                            max_steps=_dynamic_max_chain_steps(quota_status))
-        chain = [_chain_step_for(k) for k in chain_keys]
+        chain = _build_fallback_chain(role, quota_status, max_steps=None)
 
     # Patch C7 — deferred import, not a top-level one; see this
     # module's own docstring (Patch C7 paragraph) for why.
@@ -1078,9 +1051,7 @@ def run(role: str, task_text: str, input_keys: list = None, session_id: str = No
         if key_override or chain_override is not None:
             raise
         retry_quota_status = get_quota_snapshot()
-        retry_chain_keys = _build_fallback_chain(
-            role, retry_quota_status, max_steps=_dynamic_max_chain_steps(retry_quota_status))
-        retry_chain = [_chain_step_for(k) for k in retry_chain_keys]
+        retry_chain = _build_fallback_chain(role, retry_quota_status, max_steps=None)  # PV-10
         if not retry_chain:
             raise
         raw = generate_text(

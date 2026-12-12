@@ -736,3 +736,39 @@ def test_pool_order_examples():
 def test_pool_order_raises_on_an_unknown_slot():
     with pytest.raises(KeyError):
         mc.pool_order("nope")
+
+
+# ---------------------------------------------------------------------------
+# step_key_hint (PV-10): the key a chain step asks for, also when its hint was cleared
+# ---------------------------------------------------------------------------
+
+def test_step_key_hint_returns_the_steps_own_hint():
+    assert mc.step_key_hint({"provider": "groq", "model": "openai/gpt-oss-120b",
+                             "pool": "groq-120b", "key_env": "PROD_GROQ_120B_KEY_2"}) == "PROD_GROQ_120B_KEY_2"
+
+
+def test_step_key_hint_falls_back_to_the_primary_key_of_the_steps_pool():
+    assert mc.step_key_hint({"provider": "groq", "model": "openai/gpt-oss-20b", "pool": "groq-20b"}) == "PROD_GROQ_20B_KEY_1"
+    assert mc.step_key_hint({"pool": "anthropic", "key_env": None}) == "PROD_ANTHROPIC_KEY_1"
+    assert mc.step_key_hint({"pool": "gemini", "key_env": ""}) == "PROD_GEMINI_KEY_1"
+
+
+def test_step_key_hint_finds_the_pool_from_provider_and_model_when_the_step_has_none():
+    assert mc.step_key_hint({"provider": "groq", "model": "openai/gpt-oss-20b"}) == "PROD_GROQ_20B_KEY_1"
+    assert mc.step_key_hint({"provider": "gemini", "model": "gemini-3.1-flash-lite"}) == "PROD_GEMINI_KEY_1"
+    # a pool name the catalog does not have is ignored in favour of provider + model
+    assert mc.step_key_hint({"pool": "nope", "provider": "anthropic", "model": "claude-haiku-5-5"}) == "PROD_ANTHROPIC_KEY_1"
+
+
+def test_step_key_hint_follows_the_dev_keys(monkeypatch):
+    monkeypatch.setenv("MINIME_USE_DEV_KEYS", "1")
+    monkeypatch.setenv("DEV_GROQ_API_KEY", "x")
+    assert mc.step_key_hint({"pool": "groq-20b"}) == "DEV_GROQ_API_KEY"
+
+
+@pytest.mark.parametrize("step", [
+    None, "PROD_GROQ_120B_KEY_1", 7, [], {}, {"provider": "mistral", "model": "mistral-medium-latest"},
+    {"pool": ["groq-120b"]}, {"provider": ["groq"], "model": {"a": 1}},
+])
+def test_step_key_hint_is_none_for_a_step_that_names_no_catalog_pool_and_never_raises(step):
+    assert mc.step_key_hint(step) is None

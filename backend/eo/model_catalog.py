@@ -449,6 +449,30 @@ def slot_chain(slot: str, role=None) -> list:
     return steps
 
 
+def step_key_hint(step):
+    """The key variable NAME a chain step asks for, or None when it names none.
+
+    A step's `key_env` is a hint (PD-11). PV-10 clears it on purpose in
+    `eo.dynamic_chain.build_fallback_chain_excluding` ("any key of this pool
+    but the ones my siblings use"). Until the balancer picks the key at call
+    time (PV-14), whoever has to run such a step needs a concrete name: this
+    returns the step's own `key_env` when it has one, otherwise `primary_key`
+    of its pool (the step's `pool`, or the pool of its provider/model pair in
+    the catalog). None for a step that names no catalog pool (a malformed
+    step, a model the catalog does not know) and for a non-dict. Never raises.
+    """
+    if not isinstance(step, dict):
+        return None
+    hint = step.get("key_env")
+    if isinstance(hint, str) and hint:
+        return hint
+    pool = step.get("pool")
+    if not isinstance(pool, str) or pool not in POOLS:
+        model_key = model_key_for(step.get("provider"), step.get("model"))
+        pool = MODELS[model_key]["pool"] if model_key else None
+    return primary_key(pool) if pool else None
+
+
 def pool_order(slot: str) -> list:
     """Pool names in the order a slot prefers them: the pool of each of the
     slot's own models in turn, then the pools of the tail models, each pool

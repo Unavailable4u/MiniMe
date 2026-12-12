@@ -23,7 +23,7 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | PV-07 | Key balancer, the rate-limit manager | 2026-12-12 | _(this commit)_ | _(your run; 8,308 expected)_ |
 | PV-08 | Reasoning effort by run mode | 2026-12-12 | _(this commit)_ | _(your run; 8,565 expected)_ |
 | PV-09 | Registry becomes a view of the catalog | 2026-12-12 | _(this commit)_ | _(your run; 8,676 expected)_ |
-| PV-10 | Chain builders on the catalog | | | |
+| PV-10 | Chain builders on the catalog | 2026-12-13 | _(this commit)_ | _(your run; 8,773 expected)_ |
 | PV-11a | Replace hardcoded chains, batch a | | | |
 | PV-11b | Replace hardcoded chains, batch b | | | |
 | PV-11c | Replace hardcoded chains, batch c | | | |
@@ -728,3 +728,80 @@ checked on top of `main` at `8cfcf15` (PV-08). **Between PV-09 and PV-10 do not 
 10. **Lint.** CI's `ruff check .` (ruff 0.17.1, `select = E4/E7/E9/F`) was failing on `main` with one F401 that this patch did
     not cause: `tests/unit/test_credit_pools.py` (PV-06) imported `utils.llm_client` and never used it. The import is removed
     here, and `ruff check .` is clean on the patched tree.
+
+
+## Notes PV-10 (2026-12-13): chain builders on the catalog
+
+Changes `backend/eo/dynamic_chain.py`, `backend/agents/generic_worker.py`, `backend/eo/executor.py` (one line), and three small
+transitional pieces (note 4) in `backend/eo/model_catalog.py`, `backend/utils/llm_client.py` and `backend/eo/concurrency_gate.py`.
+Adds `tests/unit/test_dynamic_chain_catalog.py`, rewrites `tests/integration/test_dynamic_chain_redundancy_gate.py`, and adds
+`step_key_hint` tests to `test_model_catalog.py`. Built and checked on top of `main` at the PV-09 commit.
+**Between PV-10 and PV-11 the app is runnable again** (the note 6 hazard of PV-09 is closed); see notes 4 and 5 first.
+
+1. **What it does.** `build_fallback_chain(role, quota_status=None, max_steps=None)` is
+   `slot_chain(slot_for_role(role), role)[:max_steps]`: the slot's preferred models, then every other catalog model once (the
+   tail rule, PD-11). A step is `{provider, model, pool, key_env, effort_class}`; `key_env` is a hint (the pool's primary key).
+   `build_fallback_chain_excluding(role, exclude_keys, quota_status=None)` resolves legacy names in `exclude_keys`
+   (`resolve_legacy_key_env`, slot of the role; a name it cannot resolve is kept as given, a non-string is ignored, a lone
+   string counts as one name), **drops** the `key_env` of every step whose hint is excluded, never removes a step and is never
+   empty. `chain_step_for(agent_key)` resolves any name and returns the default step of that key's pool (a new name keeps its own
+   number; old Groq, Gemini and Anthropic names map to their pool; a retired-provider name returns the default slot's primary
+   step and logs a warning; an unknown name, a non-string or `PERPLEXITY_API_KEY` raises `KeyError`). `PROVIDER_DEFAULT_MODEL`
+   is read from the catalog: `{groq: openai/gpt-oss-120b, gemini: gemini-3.1-flash-lite, anthropic: claude-haiku-5-5}`.
+   Names and signatures are unchanged for all 32 caller files; `quota_status` is accepted and ignored, and the builders no
+   longer call `get_quota_snapshot`. The ranking helpers (`_rank_accounts`, `_candidate_pool`, `_ensure_cross_org_redundancy`,
+   `_dynamic_max_chain_steps`, `_rank_by_live_headroom`, `_headroom_score`, `_org_for`, `_cloudflare_token_env_for`) stay in
+   place, unused, with their own tests, until PV-15.
+2. **`generic_worker.py`.** `_chain_step_for` and `_build_fallback_chain` are thin wrappers (deferred imports, as the module's
+   cycle note requires). **Two things differ from "same behaviour behind the same names".** (a) `_build_fallback_chain` returned
+   a list of key *names* that `run()` turned into steps one by one with `_chain_step_for`; with models now differing inside one
+   chain, that round trip would drop the slot's and the role's `effort_class` and could not tell two models of one provider
+   apart. It now returns the steps themselves. Its only caller is `run()`; nothing else in the tree or the tests used it.
+   (b) `run()` no longer passes `_dynamic_max_chain_steps(...)` (3 to 6 by live providers, which is always 3 with three
+   providers) but `max_steps=None`. With 3 the fourth model of every chain (the tail) was cut off, which breaks the tail rule for
+   every generic role. `_dynamic_max_chain_steps` in `generic_worker.py` is now unused and waits for PV-15 like the one in
+   `dynamic_chain.py`. The `key_override` path resolves the name with `resolve_legacy_key_env(name, slot=slot_for_role(role))`,
+   puts that step first (hint, `effort_class` of the role) and then the role's whole slot chain **minus the model that first
+   step already covers**, so a Panel choice is a preference and every model stays reachable. An unknown name still raises
+   `KeyError`, as before.
+3. **Stored plans (spec step 3).** No chain *step* is ever stored: the paused-run snapshot (`paused_execution:<session>`) holds
+   `agent_names`, `role_names` and `key_overrides` (account *names*) and nothing else, so there is nothing for
+   `resolve_legacy_step` to pass. The single place the names come back from storage is `resume_graph()`; it now passes
+   `snapshot["key_overrides"]` through `eo.panel.resolve_key_overrides` (written and tested in PV-09 for exactly this, and not
+   wired anywhere until now). The stored snapshot itself is left as it was written. Without this line a resumed run handed the
+   old name to agents that still index their own tables (hazard H7).
+4. **Transitional pieces (each is deleted by the patch named).** The old retry engine reads `step["key_env"]` in three places and
+   cannot run a step whose hint was cleared, and `hardware_speccer._populate_prices` and the executor's concurrent groups pass
+   exactly such chains to `generate_text`. Without a fix every second parallel worker would hit `KeyError: 'key_env'` (in
+   `_populate_prices` that is swallowed per part, so it would show up only as missing prices). So: `model_catalog.step_key_hint(step)`
+   (the step's own hint, else `primary_key` of its pool, else None; never raises; tested), used by `llm_client._step_with_key_hint`
+   at the two chain walkers and at the look-ahead (**removed in PV-14**, when the balancer picks the key), and by
+   `concurrency_gate._candidate_identity` (**removed with the module's internals in PV-15**). Until PV-14 "another key of the pool"
+   therefore means the pool's primary key; with one key per pool that is the only key there is anyway.
+5. **Not in this patch.** The `long` slot has no role (guide 4.1: "none: chosen by size") and the builders receive no prompt, so
+   nothing here routes a long prompt to `long` or checks that `gpt-oss-120b` fits; the catalog's comment that this check happens
+   "at chain-build time (PV-10)" is not backed by PV-10's own spec. Decide where it lives (the place that sees the prompt) before
+   PV-14. Also: `ROLE_TO_SLOT` is still empty, so every role runs on `work` (one warning per role per process) until PV-11; the
+   retry in `generic_worker.run()` after a full failure now rebuilds an identical chain, so it is one more full pass, not a
+   fresh ranking; and `generic_worker.PROVIDER_DEFAULT_MODEL` (read by `eo/quota_sentinel.py`) is untouched.
+6. **Test expectations changed (all listed here).** `tests/integration/test_dynamic_chain_redundancy_gate.py`: the three tests
+   asserted the old quota ranking and the forced second organisation; rewritten for the same three intents (a Groq cascade cannot
+   give an all-Groq chain; a step cap keeps the leading steps and two steps span two providers; quota and headroom no longer
+   reorder anything). Two of the three failed on the unchanged file, as expected. No other existing test changed. The tests of the
+   unused helpers (`test_dynamic_chain_cross_org_redundancy.py`, `_headroom_score.py`, `_rank_by_headroom.py`) still pass and are
+   removed with the helpers in PV-17.
+7. **New tests (97).** `test_dynamic_chain_catalog.py`: one invariant test per role tag of `registry_before.json` (40: non-empty,
+   every catalog model once with the slot's own models first, at least two providers, five-field steps with the pool hint,
+   excluding every configured key gives the same steps and no hint), effort classes by slot and by role override, unknown and
+   non-string roles, `max_steps`, ignored `quota_status`, no `get_quota_snapshot` call, dev keys, exclusion (legacy names, odd
+   input, lone string), `chain_step_for` (new, old, retired, unknown names, `DEV_*`), stored retired steps, the generic worker's
+   wrappers, override preference, whole-tail chain, resolved old names (fast slot gives the Groq-20b pool), a caller-reserved chain
+   used as given, and a pause/resume round trip showing `key_override` handed to the agent is `PROD_GEMINI_KEY_1` for a stored
+   `GEMINI_API_KEY_14`. Each of the transitional and resume pieces was reverted once to confirm its test fails without it.
+8. **Suite numbers.** Full run of `tests/unit tests/integration tests/static` on the PV-09 tree plus this patch, Python 3.12,
+   reduced environment (no `torch` or `laya`; `m2c` installed editable as in CI), one process: **8,773 passed, 0 failed, 107
+   skipped, 9 xfailed** (PV-09: 8,676, plus the 97 new cases). `ruff check .` is clean. **Replace the row with your own full run.**
+   One integration test (`test_hello_run_e2e`) failed once in a run made before `m2c` was installed and passes with and without
+   this patch afterwards; it is environment, not this change.
+9. **Done-when still to do by you.** The guide also asks for a staging run of one Balanced build, end to end. That needs real
+   keys and was not done here.

@@ -1496,6 +1496,23 @@ def _step_with_effort(step: dict, session_id) -> dict:
     return {**step, "effort": value, "effort_level": level}
 
 
+def _step_with_key_hint(step):
+    """PV-10 interim, removed by PV-14 (the balancer picks the key then).
+
+    eo.dynamic_chain.build_fallback_chain_excluding clears the `key_env` hint of
+    a step whose key a sibling worker already uses ("any key of this pool"). The
+    retry engine below still reads `step["key_env"]` to know which key to call,
+    so a step without one gets the primary key of its pool
+    (eo.model_catalog.step_key_hint). Returns the step itself when it already
+    has a key or names no catalog pool (then the old behaviour is unchanged),
+    otherwise a shallow copy: the caller's chain is never mutated.
+    """
+    if not isinstance(step, dict) or step.get("key_env") or step.get("provider") == "cloudflare":
+        return step
+    hint = _model_catalog.step_key_hint(step)
+    return {**step, "key_env": hint} if hint else step
+
+
 def _reasoning_headroom(provider: str, model: str, step: "dict | None") -> int:
     """Extra max_tokens for hidden reasoning on this step: REASONING_HEADROOM at
     the step's abstract level. 0 for a step that carries no effort, and for a
@@ -3002,7 +3019,7 @@ def _remaining_chain_headroom(chain: list, from_index: int, estimated_tokens: in
     default."""
     results = []
     for j in range(from_index + 1, len(chain)):
-        step = chain[j]
+        step = _step_with_key_hint(chain[j])  # PV-10 interim
         provider = step["provider"]
         model = step["model"]
         if provider == "cloudflare":
@@ -3958,6 +3975,7 @@ def _walk_chain_once(system_prompt: str, user_content: str, chain: list, agent_n
 
     for i, step in enumerate(chain):
         step = _step_with_effort(step, session_id)  # PV-08: effort from the run mode (a copy)
+        step = _step_with_key_hint(step)  # PV-10 interim: a cleared hint gets the pool's primary key
         provider = step["provider"]
         model = step["model"]
         is_last = i == len(chain) - 1
@@ -4434,6 +4452,7 @@ async def _walk_chain_once_stream(system_prompt: str, user_content: str, chain: 
 
     for i, step in enumerate(chain):
         step = _step_with_effort(step, session_id)  # PV-08: effort from the run mode (a copy)
+        step = _step_with_key_hint(step)  # PV-10 interim: a cleared hint gets the pool's primary key
         provider = step["provider"]
         model = step["model"]
 
