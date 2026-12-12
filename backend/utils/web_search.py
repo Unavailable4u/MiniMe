@@ -28,8 +28,27 @@ allowlist one BD_VENDOR_DOMAINS entry at a time (so it can report which
 specific vendor a listing came from), and does that by calling
 search(query, domains=[single_domain]) in its own loop -- that looping is
 part_price_finder's own choice, not this module's.
+
+PV-05 -- Perplexity behind the same search() (provider consolidation guide,
+PD-7: Perplexity becomes the only search provider). The signature and the
+return shape do not change; only which provider answers does, chosen by the
+SEARCH_BACKEND environment variable:
+
+    legacy      Tavily first, Exa if Tavily returns nothing (the code above,
+                untouched). This is the default until PV-18 flips it, so
+                merging PV-05 changes nothing in production by itself.
+    perplexity  Perplexity's Search API (POST https://api.perplexity.ai/search),
+                key PERPLEXITY_API_KEY, read through eo/model_catalog.py. It is
+                the ONLY provider in this mode: no fall-through to Tavily or
+                Exa, and a missing key gives an empty list and one warning.
+
+An unset or empty SEARCH_BACKEND means the default; an unknown value is
+reported once and also means the default. The Tavily/Exa code and its keys
+stay until the rollback paths are removed (PV-20).
 """
+import logging
 import os
+import time
 
 import requests
 
@@ -37,12 +56,21 @@ from utils.llm_client import log_usage
 
 from datetime import UTC, datetime
 
+from eo import model_catalog as _model_catalog  # PV-05: perplexity_key(), the one reader of the key name
 from memory.bus import read as bus_read
 from memory.bus import write as bus_write
 
 TAVILY_URL = "https://api.tavily.com/search"
 EXA_URL = "https://api.exa.ai/search"
+PERPLEXITY_URL = "https://api.perplexity.ai/search"
 REQUEST_TIMEOUT = 12
+
+# PV-05: which provider search() uses. See the module docstring.
+SEARCH_BACKEND_ENV = "SEARCH_BACKEND"
+BACKEND_LEGACY = "legacy"
+BACKEND_PERPLEXITY = "perplexity"
+_BACKENDS = (BACKEND_LEGACY, BACKEND_PERPLEXITY)
+DEFAULT_SEARCH_BACKEND = BACKEND_LEGACY  # PV-18 changes this one line to BACKEND_PERPLEXITY
 
 
 # Audit fix 2026-09-25: Tavily rejects queries beyond a few hundred
@@ -58,7 +86,8 @@ def search(query: str, domains: list[str] | None = None, max_results: int = 3,
            agent_name: str = "web_search") -> list[dict]:
     """Returns [{"url", "snippet", "title"}, ...]. Empty list only if BOTH
     providers come back empty (missing key, request failure, or a
-    genuine no-results response) -- every current caller already treats
+    genuine no-results response) -- or, with SEARCH_BACKEND=perplexity
+    (PV-05), if Perplexity alone does -- every current caller already treats
     "no results" as a normal, non-fatal outcome (see
     part_price_finder.py's `if not snippets` branch), so this never
     raises.
@@ -68,6 +97,9 @@ def search(query: str, domains: list[str] | None = None, max_results: int = 3,
     than lumping every caller's search usage under one label.
     """
     query = (query or "").strip()[:MAX_QUERY_CHARS]
+    if _search_backend() == BACKEND_PERPLEXITY:
+        # PV-05: the only provider in this mode -- no Tavily/Exa fall-through.
+        return _search_perplexity(query, domains, max_results, agent_name)
     results = _search_tavily(query, domains, max_results, agent_name)
     if results:
         return results
@@ -196,3 +228,199 @@ def _search_exa(query: str, domains: list[str] | None, max_results: int,
     except Exception as exc:
         print(f"  [web_search] Exa failed: {exc}")
         return []
+
+
+# ---------------------------------------------------------------------------
+# PV-05 -- Perplexity Search API.
+#
+# Request (guide PV-05, and docs.perplexity.ai/api-reference/search-post read
+# on 2026-12-11): POST /search, `Authorization: Bearer <key>`, JSON body
+# {"query", "max_results", optional "search_domain_filter"}. max_results is
+# 1-20. search_domain_filter is an ALLOW-list unless an entry starts with "-"
+# (then it is a deny-list, and one request may not mix the two), so only bare
+# include-domains are ever sent. The guide caps the list at 20; the docs page
+# says the API accepts more (200), the guide's smaller number is kept.
+# Response: {"id", "results": [{"title", "url", "snippet", "date",
+# "last_updated"}]}, best first; `date` and `last_updated` are dropped because
+# search() has always returned exactly url/snippet/title.
+#
+# Policy: search() never raises. Up to 3 attempts. A network error, a 429 or a
+# 5xx waits 1 s, 2 s (and 4 s if a later attempt is ever added) before the
+# next attempt, or the response's Retry-After when it has one (capped at 10 s).
+# A 400/401/402/403 (and any other 4xx) is final: the status and the first 300
+# characters of the body are logged and [] is returned; 401/402/403 also go to
+# the error log because the key is dead or out of credit. A call is logged with
+# log_usage() only when Perplexity answered 200 (billed per successful request,
+# no token charge, so tokens=None). The key value never appears in any log line.
+# ---------------------------------------------------------------------------
+
+_logger = logging.getLogger("utils.web_search")
+
+PERPLEXITY_MAX_RESULTS_CAP = 20          # the API's limit for the default search type
+PERPLEXITY_MAX_DOMAINS = 20              # the guide's cap on search_domain_filter
+_PERPLEXITY_ATTEMPTS = 3
+_PERPLEXITY_BACKOFF_S = (1.0, 2.0, 4.0)  # wait before attempt 2, 3, ... (index = attempt - 1)
+_PERPLEXITY_RETRY_AFTER_CAP_S = 10.0     # never wait longer than this for a Retry-After
+_PERPLEXITY_ERROR_LOG_STATUSES = (401, 402, 403)   # key dead or out of credit
+_DEFAULT_MAX_RESULTS = 3                 # search()'s own default
+
+_warned_once: set = set()
+
+
+def _warn_once(tag: str, message: str) -> None:
+    """Prints `message` the first time `tag` is seen in this process, so a
+    misconfiguration is visible without flooding the log on every search."""
+    if tag in _warned_once:
+        return
+    _warned_once.add(tag)
+    print(f"  [web_search] {message}")
+
+
+def _search_backend() -> str:
+    """The provider search() uses: SEARCH_BACKEND (case and surrounding
+    spaces ignored) when it is a known value, otherwise DEFAULT_SEARCH_BACKEND.
+    An unknown value is reported once, never raised."""
+    raw = os.environ.get(SEARCH_BACKEND_ENV, "").strip().lower()
+    if not raw:
+        return DEFAULT_SEARCH_BACKEND
+    if raw in _BACKENDS:
+        return raw
+    _warn_once(f"backend:{raw}",
+               f"{SEARCH_BACKEND_ENV}={raw!r} is not one of {list(_BACKENDS)}; "
+               f"using {DEFAULT_SEARCH_BACKEND!r}.")
+    return DEFAULT_SEARCH_BACKEND
+
+
+def _perplexity_max_results(max_results) -> int:
+    """`max_results` as an int inside the API's range. Anything that is not a
+    positive number falls back to search()'s own default of 3."""
+    try:
+        value = int(max_results)
+    except (TypeError, ValueError):
+        return _DEFAULT_MAX_RESULTS
+    if value < 1:
+        return _DEFAULT_MAX_RESULTS
+    return min(value, PERPLEXITY_MAX_RESULTS_CAP)
+
+
+def _perplexity_domain_filter(domains) -> list:
+    """The allow-list for `search_domain_filter`: strings only, trimmed and
+    lower-cased, blanks and repeats dropped, at most 20 kept. An entry that
+    starts with "-" is dropped: it would turn the request into a deny-list
+    (and the API refuses a mix), and every caller means "only these"."""
+    out, seen = [], set()
+    for domain in domains or []:
+        if not isinstance(domain, str):
+            continue
+        domain = domain.strip().lower()
+        if not domain or domain.startswith("-") or domain in seen:
+            continue
+        seen.add(domain)
+        out.append(domain)
+        if len(out) == PERPLEXITY_MAX_DOMAINS:
+            break
+    return out
+
+
+def _perplexity_wait_s(attempt: int, resp=None) -> float:
+    """Seconds to wait after failed attempt number `attempt` (1-based): the
+    response's Retry-After when it is a non-negative number (capped), else the
+    fixed 1 s / 2 s / 4 s steps."""
+    default = _PERPLEXITY_BACKOFF_S[min(attempt, len(_PERPLEXITY_BACKOFF_S)) - 1]
+    if resp is None:
+        return default
+    try:
+        wait = float(resp.headers.get("Retry-After"))
+    except (AttributeError, TypeError, ValueError):
+        return default
+    if wait != wait or wait < 0:  # NaN or negative
+        return default
+    return min(wait, _PERPLEXITY_RETRY_AFTER_CAP_S)
+
+
+def _perplexity_results(resp, max_results: int) -> list[dict]:
+    """Maps a 200 response to [{"url", "snippet", "title"}]. Entries with no
+    usable url are skipped; a missing snippet or title becomes ""."""
+    try:
+        data = resp.json()
+    except ValueError:
+        print("  [web_search] Perplexity returned 200 with a body that is not JSON.")
+        return []
+    items = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        print("  [web_search] Perplexity returned 200 without a results list.")
+        return []
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url")
+        if not isinstance(url, str) or not url.strip():
+            continue
+        snippet, title = item.get("snippet"), item.get("title")
+        out.append({
+            "url": url,
+            "snippet": snippet if isinstance(snippet, str) else "",
+            "title": title if isinstance(title, str) else "",
+        })
+    return out[:max_results]
+
+
+def _search_perplexity(query: str, domains: list[str] | None, max_results: int,
+                       agent_name: str) -> list[dict]:
+    key = _model_catalog.perplexity_key()
+    if not key:
+        _warn_once("perplexity_no_key",
+                   f"{SEARCH_BACKEND_ENV}={BACKEND_PERPLEXITY} but "
+                   f"{_model_catalog.PERPLEXITY_KEY_ENV} is not set; web search "
+                   f"returns no results until it is (there is no fall-back "
+                   f"provider in this mode).")
+        return []
+    if not query:
+        return []
+    wanted = _perplexity_max_results(max_results)
+    payload = {"query": query, "max_results": wanted}
+    domain_filter = _perplexity_domain_filter(domains)
+    if domain_filter:
+        payload["search_domain_filter"] = domain_filter
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+
+    for attempt in range(1, _PERPLEXITY_ATTEMPTS + 1):
+        is_last = attempt == _PERPLEXITY_ATTEMPTS
+        try:
+            resp = requests.post(PERPLEXITY_URL, json=payload, headers=headers,
+                                 timeout=REQUEST_TIMEOUT)
+        except requests.RequestException as exc:
+            print(f"  [web_search] Perplexity request failed "
+                  f"({type(exc).__name__}), attempt {attempt}/{_PERPLEXITY_ATTEMPTS}.")
+            if is_last:
+                return []
+            time.sleep(_perplexity_wait_s(attempt))
+            continue
+        except Exception as exc:
+            print(f"  [web_search] Perplexity request failed ({type(exc).__name__}) "
+                  f"-- not retrying.")
+            return []
+
+        status = resp.status_code
+        if status == 200:
+            log_usage("perplexity", _model_catalog.PERPLEXITY_KEY_ENV, tokens=None,
+                      agent_name=agent_name)
+            return _perplexity_results(resp, wanted)
+        if status == 429 or status >= 500:
+            print(f"  [web_search] Perplexity answered {status}, "
+                  f"attempt {attempt}/{_PERPLEXITY_ATTEMPTS}.")
+            if is_last:
+                return []
+            time.sleep(_perplexity_wait_s(attempt, resp))
+            continue
+        # 400 (malformed), 401/402/403 (key dead or out of credit) and any other
+        # 4xx: the same request would fail the same way, so nothing to retry.
+        message = (f"Perplexity rejected the request ({status}): "
+                   f"{resp.text[:300]!r} -- not retrying.")
+        print(f"  [web_search] {message}")
+        if status in _PERPLEXITY_ERROR_LOG_STATUSES:
+            _logger.error("web_search: %s (check %s: dead key or no credit)", message,
+                          _model_catalog.PERPLEXITY_KEY_ENV)
+        return []
+    return []

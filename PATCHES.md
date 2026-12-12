@@ -18,7 +18,7 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | PV-02 | Anthropic native step in `llm_client.py`, and the six pins | 2026-12-10 | c7e5c66 | 8012/0 (note 9) |
 | PV-03 | Anthropic adapter for the code agent | 2026-12-11 | c7e5c66 | 19 new adapter tests pass; nothing selects it |
 | PV-04 | Local embeddings behind `utils/embedding.py` | 2026-12-11 | c7e5571 | 16 new tests pass; parity gate NOT run; default stays `hf` |
-| PV-05 | Perplexity search behind `utils/web_search.search()` | | | |
+| PV-05 | Perplexity search behind `utils/web_search.search()` | 2026-12-12 | _(this commit)_ | _(your run; 8,184 expected)_ |
 | PV-06 | Prices, credits, credit pools | | | |
 | PV-07 | Key balancer, the rate-limit manager | | | |
 | PV-08 | Reasoning effort by run mode | | | |
@@ -397,3 +397,55 @@ Every deletion is listed here by file, with the date and the commit. None yet.
 - Empty string: the old path sends it to HuggingFace as-is (behaviour unknown offline; the script's section [4] prints it). The local path returns a vector for it.
 - Callers of `embed_text_with_fallback()` log usage against the returned label; with the local backend that label is `"local"` (log_usage("huggingface", "local", ...)), which is harmless but will show a bogus `usage:huggingface:local` counter until PV-15/PV-20 clean up.
 - Local model concurrency is not limited: simultaneous embeds each run a forward pass (EMBED_THREADS=2 each). Measure under load in staging.
+
+## Notes PV-05 (2026-12-12)
+
+Changes `backend/utils/web_search.py`; adds `backend/tests/unit/test_web_search_perplexity.py` and
+`backend/tests/manual/test_perplexity.py`; adds a comment above `SEARCH_BACKEND` in `backend/.env.example`. `search(query,
+domains, max_results, agent_name)` keeps its signature and its `[{"url", "snippet", "title"}]` result, so no caller changes.
+**Production behaviour is unchanged by this patch**: the default backend is still Tavily then Exa, as the guide says
+("default stays `legacy` until staging passes"); PV-18 flips the one constant `DEFAULT_SEARCH_BACKEND`.
+
+1. **What `SEARCH_BACKEND=perplexity` does, per the guide.** Perplexity only (no Tavily/Exa fall-through, not even on an empty
+   answer); no key means `[]` and one log line; the query is stripped and cut to `MAX_QUERY_CHARS` first, as before. Body
+   `{"query", "max_results" (clamped 1 to 20), "search_domain_filter" (bare lower-case domains, at most 20)}`, header
+   `Authorization: Bearer`, `timeout=REQUEST_TIMEOUT`. Up to 3 attempts: a `requests.RequestException`, a 429 or a 5xx waits
+   1 s, then 2 s (the `Retry-After` header instead, when it has one, capped at 10 s). A 400, 401, 402, 403 and any other 4xx is
+   final: status and the first 300 characters of the body are logged, and 401/402/403 also go to the error log
+   (`logging.getLogger("utils.web_search")`, because the key is dead or out of credit). Results map to url/snippet/title,
+   entries without a url are skipped, at most `max_results` come back, and `log_usage("perplexity", "PERPLEXITY_API_KEY",
+   tokens=None)` runs once per 200 (not per attempt, not on failures).
+2. **Where I chose and the guide is silent.** An entry starting with `-` is dropped from the domain list (it would make the
+   request a deny-list, which the API refuses to mix with an allow-list). An empty query makes no request. Any non-`requests`
+   exception (a bug of ours) is not retried. A 200 with a broken body is still logged as a billed request, because Perplexity
+   bills a successful request.
+3. **One difference from the API page.** The guide caps `search_domain_filter` at 20; the docs page read on 2026-12-11 says the
+   API accepts up to 200. The guide's 20 is kept (no caller passes more than 10). `max_tokens_per_page`, which the page also
+   documents, is not sent: the guide's body has only `query`, `max_results` and the domain list, so snippet length is
+   Perplexity's default. If snippets turn out too long for the prompts built from them, that is the one knob to add.
+4. **`.env.example` already says `SEARCH_BACKEND=perplexity`** (Appendix C of the guide is the final state; the post-merge audit
+   annotated it as inert until PV-05). It is now read, but only the code default decides what an unset variable means, so
+   `legacy` stays in force until PV-18. Anyone who copies the template to `.env` selects Perplexity, and with no
+   `PERPLEXITY_API_KEY` gets no search results; the comment above the line now says so. The value is left as the guide has it.
+5. **Input for PV-06's gate: one price lookup is several requests.** The guide's gate assumes one user search is one request.
+   For `web_researcher` and `component_spec_lookup` that is true. For `part_price_finder.find_price()` it is not: it makes one
+   `search()` call per vendor, 6 for `BD_VENDOR_DOMAINS` and 2 more for `INTL_VENDOR_DOMAINS` when all six come back empty,
+   so an uncached part costs 6 requests (8 at most), or $0.03 to $0.04 at $5 per 1,000. `eo/price_cache.py` caches the result,
+   which is why this is a per-new-part cost. Measure the real count in the staging check below.
+6. **Not done here (needs a key and a staging deploy).** The guide's staging check: one real research task and one price
+   lookup with `SEARCH_BACKEND=perplexity`, non-empty results with plausible domains, and the request count per user-visible
+   search. `tests/manual/test_perplexity.py` (6 tests, skipped without `PERPLEXITY_API_KEY`, 6 billed requests a run) is the
+   only thing that talks to the real API and **has not been run**. `component_spec_lookup` sends `"<part> datasheet
+   filetype:pdf"`; I did not check whether Perplexity honours that operator, so look at those results in the live run.
+7. **Tests.** 137 new unit tests (the guide's list: result mapping, domains forwarded and cut to 20, `max_results` clamped, 429
+   then 200, 500 three times gives `[]` after exactly 3 requests, 400 and 401 not retried with the 401 at error level, missing
+   key once, `legacy` still reaching Tavily; plus routing, usage logging, key-never-printed, six parallel searches and a
+   wire-level group running the real `requests` library against a local HTTP server). 8,047 (main after the audit) + 137 =
+   8,184. One full run of `tests/unit tests/integration tests/static` on Python 3.13 in a reduced environment (no torch or
+   `laya`; `guardrails-ai` installed with `--no-deps`; 3 xdist workers) gave 8,184 passed, 0 failed, 107 skipped, 9 xfailed.
+   **Replace the table row's numbers with your own full run**, as the baseline note asks. `ruff check` (the pinned
+   selection) is clean. A mutation check (25 deliberate breakages, among them the key in the body, a fall-through to
+   Tavily, the default flipped, 2 or 4 attempts, only timeouts retried, a wrong backoff or `Retry-After` cap, 200 instead of
+   20 domains, `-` entries kept, logging on every status, no error-level log, an untruncated body, an extra body key, an extra
+   `date` key and the key printed) failed the tests every time. The dummy key in the tests is low-entropy on purpose, so the
+   gitleaks generic-key rule in CI has nothing to flag.
