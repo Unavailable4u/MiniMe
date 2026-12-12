@@ -13,11 +13,11 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 
 | Patch | Title | Date | Commit | Tests passed/failed |
 | --- | --- | --- | --- | --- |
-| PV-00 | Baseline, tag, leak scan, counts | 2026-12-10 | _(this commit)_ | see Baseline |
+| PV-00 | Baseline, tag, leak scan, counts | 2026-12-10 | fba75c5 | see Baseline |
 | PV-01 | Model catalog, key pools and legacy alias function | 2026-12-10 | fba75c5 | 7915/0 |
-| PV-02 | Anthropic native step in `llm_client.py`, and the six pins | 2026-12-10 | _(this commit)_ | 8012/0 (note 9) |
-| PV-03 | Anthropic adapter for the code agent | 2026-12-11 | _(this commit)_ | 19 new adapter tests pass; nothing selects it |
-| PV-04 | Local embeddings behind `utils/embedding.py` | 2026-12-11 | _(this commit)_ | 16 new tests pass; parity gate NOT run; default stays `hf` |
+| PV-02 | Anthropic native step in `llm_client.py`, and the six pins | 2026-12-10 | c7e5c66 | 8012/0 (note 9) |
+| PV-03 | Anthropic adapter for the code agent | 2026-12-11 | c7e5c66 | 19 new adapter tests pass; nothing selects it |
+| PV-04 | Local embeddings behind `utils/embedding.py` | 2026-12-11 | c7e5571 | 16 new tests pass; parity gate NOT run; default stays `hf` |
 | PV-05 | Perplexity search behind `utils/web_search.search()` | | | |
 | PV-06 | Prices, credits, credit pools | | | |
 | PV-07 | Key balancer, the rate-limit manager | | | |
@@ -344,6 +344,35 @@ unchanged.
    baseline note asks.
 10. **Not done in this environment:** a clean Python 3.12 virtualenv with the whole of `requirements.txt` installed and
     `pip check` (the resolver dry run was clean), and the backend image build (`backend.Dockerfile`).
+
+## Post-merge audit of PV-00..PV-04 (2026-12-12)
+
+Merged `provider-consolidation` into `main` (PV-00..PV-07 are additive and may be on main, guide section 7), then
+checked every patch against the guide and its Appendix B/C. Result: PV-01..PV-04 follow the guide; three gaps fixed.
+
+Checked and fine: Appendix B (every row, plus a sweep of every key name in code/config/`.env.example`: the only names
+it does not cover are historical Cerebras names that survive only in comments, bare `OPENROUTER_API_KEY` in the code
+agent (PV-13) and the search/part keys, which are out of scope); Appendix C vs `.env.example`; the six pins (all >= 16
+days old on 2026-12-10, none yanked, no known vulnerabilities, `pip check` clean on a lean install); no chain selects
+Anthropic; `_get_anthropic` has `max_retries=0`; no `temperature`/`top_p`/`top_k`/prefill; only `text` blocks are read;
+PV-03 is registered and `codeagent/wiring.py` is untouched.
+
+Fixed here:
+
+1. **Rollback tag was missing.** `pre-provider-consolidation` existed on no remote. Created at `121e06c` (the baseline
+   `main`); push it with `git push origin pre-provider-consolidation`.
+2. **`.env.example` flipped a default early.** PV-01 appended Appendix C (the final, post-cutover block) which says
+   `EMBEDDING_BACKEND=local`. PV-04 says the default stays `hf` until the gate passes and PV-18 flips it, so the template
+   now says `hf`. (`SEARCH_BACKEND=perplexity` is inert until PV-05 and is annotated.)
+3. **Commit cells** for PV-00/02/03/04 filled in above.
+
+Dependencies: `laya` (and torch/transformers through it) moved out of `requirements.txt` into `requirements-laya.txt`;
+torch comes from PyTorch's CPU index (`requirements-torch-cpu.txt`) because plain `pip install torch` on Linux pulls the
+CUDA stack. The Docker image installs both, so the Laya guards and `EMBEDDING_BACKEND=local` still work there; CI and
+dev installs are lean and fail open as before. Not verified: the CPU-wheel install and the image build (sandbox cannot
+reach download.pytorch.org or Docker). Still unverified from PV-04: `EMBEDDING_REVISION`; check with
+`git ls-remote https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2` (the hash must be a commit that
+contains `model.safetensors`, `tokenizer.json` and `special_tokens_map.json`, the files the Docker bake downloads).
 
 ## Deletions
 
