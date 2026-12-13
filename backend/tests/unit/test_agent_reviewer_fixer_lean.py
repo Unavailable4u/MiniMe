@@ -8,11 +8,8 @@ review+fix pass over a single small code module.
      KEYS["tier1_code"] and used; omitting it falls back to reading
      KEYS["tier1_code"] from the bus; neither present raises
      MissingDependencyError("code_writer_lean", ...).
-  2. CHAIN shape: exactly 6 steps -- 2 Groq, 3 OpenRouter (using the
-     3 distinct key slots), 1 Gemini fallback -- generate_text is
-     called with this static chain whenever eo.dynamic_chain's
-     build_fallback_chain() comes back empty (Patch 8.9's fix); a
-     non-empty dynamic chain takes precedence over it.
+  2. The chain (PV-11c): the catalog's chain for the role
+     "reviewer_fixer_lean", with no static list of its own.
   3. Parsing: valid JSON response updates code + issues_found;
      malformed JSON degrades to the ORIGINAL code with a explanatory
      issue, never propagating garbage downstream.
@@ -56,19 +53,9 @@ class TestModuleResolution:
 
 
 # ---------------------------------------------------------------------------
-# 2. CHAIN shape (Patch 8.9 fix: real per-step key redundancy)
+# 2. Chain selection
 # ---------------------------------------------------------------------------
 class TestChainShape:
-    @pytest.fixture(autouse=True)
-    def _static_chain(self, monkeypatch):
-        """run() resolves its chain via eo.dynamic_chain.build_fallback_chain(
-        "reviewer_fixer_lean") and only falls back to the static module
-        CHAIN when that returns []. These tests pin the static CHAIN's
-        shape, so force the empty-dynamic case -- otherwise the chain
-        under test would depend on whichever accounts/quota state the
-        machine running the suite happens to have."""
-        monkeypatch.setattr("eo.dynamic_chain.build_fallback_chain", lambda role, *a, **k: [])
-
     def test_run_prefers_the_dynamic_chain_when_available(self, fake_bus, mock_llm, monkeypatch):
         dynamic = [{"provider": "mistral", "model": "m", "key_env": "MISTRAL_API_KEY"}]
         roles_asked = []
@@ -82,36 +69,6 @@ class TestChainShape:
         reviewer_fixer_lean.run(module=SAMPLE_MODULE)
         assert mock_llm.mock.call_args.kwargs["chain"] == dynamic
         assert roles_asked == ["reviewer_fixer_lean"]
-
-    def test_chain_has_exactly_six_steps(self, fake_bus, mock_llm):
-        mock_llm.set_json_response({"issues_found": [], "code": "x"})
-        reviewer_fixer_lean.run(module=SAMPLE_MODULE)
-        chain = mock_llm.mock.call_args.kwargs["chain"]
-        assert len(chain) == 6
-
-    def test_first_two_steps_are_groq(self, fake_bus, mock_llm):
-        mock_llm.set_json_response({"issues_found": [], "code": "x"})
-        reviewer_fixer_lean.run(module=SAMPLE_MODULE)
-        chain = mock_llm.mock.call_args.kwargs["chain"]
-        assert chain[0]["provider"] == "groq"
-        assert chain[1]["provider"] == "groq"
-        assert chain[0]["model"] != chain[1]["model"]
-
-    def test_openrouter_steps_use_three_distinct_key_envs(self, fake_bus, mock_llm):
-        mock_llm.set_json_response({"issues_found": [], "code": "x"})
-        reviewer_fixer_lean.run(module=SAMPLE_MODULE)
-        chain = mock_llm.mock.call_args.kwargs["chain"]
-        openrouter_steps = [s for s in chain if s["provider"] == "openrouter"]
-        assert len(openrouter_steps) == 3
-        key_envs = {s["key_env"] for s in openrouter_steps}
-        assert key_envs == {"OPENROUTER_API_KEY_1", "OPENROUTER_API_KEY_2", "OPENROUTER_API_KEY_3"}
-
-    def test_last_step_is_gemini_fallback(self, fake_bus, mock_llm):
-        mock_llm.set_json_response({"issues_found": [], "code": "x"})
-        reviewer_fixer_lean.run(module=SAMPLE_MODULE)
-        chain = mock_llm.mock.call_args.kwargs["chain"]
-        assert chain[-1]["provider"] == "gemini"
-        assert chain[-1]["key_env"] == "GEMINI_API_KEY_1"
 
     def test_agent_name_is_reviewer_fixer_lean_label(self, fake_bus, mock_llm):
         mock_llm.set_json_response({"issues_found": [], "code": "x"})

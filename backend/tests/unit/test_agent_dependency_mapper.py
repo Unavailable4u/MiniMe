@@ -153,20 +153,9 @@ class TestCodePreview:
 
 
 # ---------------------------------------------------------------------------
-# 4. run(): dynamic vs static fallback chain
+# 4. run(): chain selection
 # ---------------------------------------------------------------------------
 class TestChainSelection:
-    def test_static_fallback_chain_used_when_dynamic_chain_empty(
-        self, fake_bus, mock_llm, fake_dynamic_chain
-    ):
-        write(KEYS["submitted_code"], SUBMITTED_CODE)
-        mock_llm.set_json_response(VALID_MAP)
-
-        dependency_mapper.run()
-
-        used_chain = mock_llm.mock.call_args.args[2]
-        assert used_chain == dependency_mapper.FALLBACK_CHAIN
-
     def test_dynamic_chain_used_when_non_empty(self, fake_bus, mock_llm, monkeypatch):
         custom_chain = [{"provider": "cloudflare", "model": "custom", "account_id_env": "A", "token_env": "T"}]
         fake_mod = type("M", (), {"build_fallback_chain": staticmethod(lambda role: custom_chain)})()
@@ -177,7 +166,7 @@ class TestChainSelection:
         dependency_mapper.run()
 
         used_chain = mock_llm.mock.call_args.args[2]
-        assert used_chain == custom_chain
+        assert used_chain == [{**custom_chain[0], "json_mode": True}]
 
 
 # ---------------------------------------------------------------------------

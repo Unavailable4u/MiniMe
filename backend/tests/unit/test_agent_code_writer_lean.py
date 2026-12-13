@@ -8,10 +8,8 @@ Code Writer). Things worth locking down per its own docstring/history:
      and used; omitted, falls back to reading it off the bus, raising
      MissingDependencyError (a structured error, NOT a bare ValueError —
      see eo/errors.py) when neither exists.
-  2. CHAIN (OR-3d): three independent OpenRouter accounts, then a Gemini
-     fallback — same "genuinely independent steps" shape
-     prompt_writer_lean.py's CHAIN has, not the old fake "same key three
-     times" rotation.
+  2. The chain (PV-11c): the catalog's chain for the role
+     "code_writer_lean", with no static list of its own.
   3. _strip_fences() drops a bare language tag on the first line after
      the fence, but only when that first line is alphabetic (a real
      code line starting with e.g. "def " must survive).
@@ -83,36 +81,10 @@ class TestModuleSpecSourcing:
 
 
 # ---------------------------------------------------------------------------
-# 3. CHAIN composition (OR-3d)
+# 3. Chain selection
 # ---------------------------------------------------------------------------
 
 class TestChainComposition:
-    def test_chain_has_four_steps(self):
-        assert len(code_writer_lean.CHAIN) == 4
-
-    def test_first_three_steps_are_openrouter_on_independent_accounts(self):
-        openrouter_steps = code_writer_lean.CHAIN[:3]
-        assert all(step["provider"] == "openrouter" for step in openrouter_steps)
-        key_envs = [step["key_env"] for step in openrouter_steps]
-        assert key_envs == ["OPENROUTER_API_KEY_1", "OPENROUTER_API_KEY_2", "OPENROUTER_API_KEY_3"]
-        assert len(set(key_envs)) == 3  # genuinely independent, not one key x3
-
-    def test_last_step_is_gemini_fallback(self):
-        last = code_writer_lean.CHAIN[-1]
-        assert last["provider"] == "gemini"
-        assert last["key_env"] == "GEMINI_API_KEY_1"
-
-    def test_run_uses_the_module_chain_when_dynamic_chain_is_empty(self, fake_bus, mock_llm, monkeypatch):
-        # Since 2026-09-26, run() asks eo.dynamic_chain.build_fallback_chain()
-        # first and only falls back to the static module CHAIN when that
-        # comes back empty (every account excluded/cooling down).
-        monkeypatch.setattr("eo.dynamic_chain.build_fallback_chain", lambda role, *a, **k: [])
-        mock_llm.set_response("print('hi')")
-        spec = {"name": "greeter", "description": "prints hi", "language": "python"}
-        code_writer_lean.run(module_spec=spec)
-        chain = mock_llm.mock.call_args.kwargs.get("chain") or mock_llm.mock.call_args[0][2]
-        assert chain == code_writer_lean.CHAIN
-
     def test_run_prefers_the_dynamic_chain_for_its_own_role(self, fake_bus, mock_llm, monkeypatch):
         dynamic = [{"provider": "groq", "model": "m", "key_env": "GROQ_API_KEY"}]
         roles_asked = []

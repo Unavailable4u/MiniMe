@@ -26,7 +26,7 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | PV-10 | Chain builders on the catalog | 2026-12-13 | _(this commit)_ | _(your run; 8,773 expected)_ |
 | PV-11a | Replace hardcoded chains, batch a | 2026-12-13 | _(this commit)_ | _(your run; 8,823 expected)_ |
 | PV-11b | Replace hardcoded chains, batch b | 2026-12-13 | _(this commit)_ | _(your run; 8,863 expected)_ |
-| PV-11c | Replace hardcoded chains, batch c | | | |
+| PV-11c | Replace hardcoded chains, batch c | 2026-12-14 | _(this commit)_ | _(your run; 8,890 expected)_ |
 | PV-11d | Replace hardcoded chains, batch d | | | |
 | PV-11e | Replace hardcoded chains, batch e | | | |
 | PV-12 | Committees, reviewers and the role-coverage test | | | |
@@ -382,7 +382,10 @@ Every deletion is listed here by file, with the date and the commit.
 | --- | --- | --- | --- | --- | --- |
 | `backend/eo/registry.py` | The literal `AGENT_CAPABILITIES = {...}` (53 accounts, about 440 lines). The name stays and is now built from the catalog; the old text is in git at tag `pre-provider-consolidation`. | 2026-12-12 | _(this commit)_ | `grep -rnE "AGENT_CAPABILITIES(\[\|\.get\()[\"']"` over `backend` finds no code or test indexing it by a literal key; the provider and role tags are kept in `tests/fixtures/registry_before.json` | 8,676 passed, 0 failed (note 9) |
 | `backend/tests/unit/test_eo_worker_pool.py` | The quota-ranked rotation tests, replaced by cycling tests | 2026-12-12 | _(this commit)_ | the module no longer imports `get_quota_snapshot` (a test pins it) | same run |
-
+| `backend/agents/code_writers.py` | `MODELS`, `EXTRA_FALLBACK_STEPS`, `_model_rotation_chain()`, `_extra_fallback_chain_steps()` (the role chain already holds every model) | 2026-12-14 | _(this commit)_ | `grep -rnE "_model_rotation_chain|_extra_fallback_chain_steps|EXTRA_FALLBACK_STEPS" backend` finds nothing | 8,890 passed, 0 failed (PV-11c note 7) |
+| `backend/agents/security_scanner.py` | `CLOUDFLARE_MODEL`, `_token_env_for()`, `_slot_for()`, `_resolve_override_slots()` (Cloudflare account/token pairs) | 2026-12-14 | _(this commit)_ | `grep -rnwE "_slot_for|_resolve_override_slots" backend` finds nothing; `security_scanner._token_env_for` has no caller | 8,890 passed, 0 failed (PV-11c note 7) |
+| `backend/agents/` (nine files) | Static `CHAIN` / `FALLBACK_CHAIN` literals, `MODEL_KEYS`, `OPENROUTER_*`, `CLOUDFLARE_*`, `GROQ_MODEL`, and the `or <static chain>` clauses | 2026-12-14 | _(this commit)_ | each name was read only by its own module and that module's tests | 8,890 passed, 0 failed (PV-11c note 7) |
+| `backend/tests/` | Tests of the deleted chains and of the scanner's two deleted helpers | 2026-12-14 | _(this commit)_ | the code they tested is gone | 8,890 passed, 0 failed (PV-11c note 7) |
 
 ## Notes PV-03 (2026-12-11)
 
@@ -929,6 +932,48 @@ model choice), `eo/dynamic_chain.py` (one new helper), `eo/model_catalog.py` (`R
    cases in `test_no_legacy_keys.py`.
 7. **Suite.** `tests/unit tests/integration tests/static`, Python 3.12, reduced environment as in PV-10 (`m2c` installed):
    **8,863 passed, 0 failed, 107 skipped, 9 xfailed** (PV-11a: 8,823, reproduced before the change). `ruff check .` clean.
+   **Replace the row with your own full run.**
+8. **Not done here.** The guide's staging run of a task that uses these files needs real keys. Python 3.11 (the other CI
+   version) was not run.
+
+## Notes PV-11c (2026-12-14): replace hardcoded chains, batch c (code)
+
+Built and checked on top of the PV-11b commit. Files: `agents/code_writer_lean.py`, `code_writers.py`, `test_writer.py`,
+`fixer_pool.py`, `deploy_config_writer.py`, `reviewer.py`, `reviewer_fixer_lean.py`, `security_scanner.py`,
+`performance_reviewer.py`, `dependency_mapper.py`; also `eo/dynamic_chain.py` (one argument on the 11b helper),
+`eo/model_catalog.py` (`ROLE_TO_SLOT`) and a comment in `agents/generic_worker.py`.
+
+1. **Measured first.** The lint found 36 retired names in code in the ten files (code_writer_lean 4, code_writers 2,
+   test_writer 1, fixer_pool 7, deploy_config_writer 3, reviewer 4, reviewer_fixer_lean 6, security_scanner 5,
+   performance_reviewer 2, dependency_mapper 2). All are at 0 now, and the ten files are in `CLEAN_FILES`. Every
+   `agent_name=` format is unchanged.
+2. **Roles added to `ROLE_TO_SLOT`** (10, all `code`): `code_writer_lean`, `implementer`, `test_writer`, `fixer`,
+   `deploy_config_writer`, `verifier`, `reviewer_fixer_lean`, `security_reviewer`, `performance_reviewer`,
+   `dependency_mapper`. No `ROLE_EFFORT_CLASS` entry (the slot's class is heavy).
+3. **What each file does now.** Single-call agents take `build_fallback_chain(<own role>)`. The pools
+   (`code_writers`, `reviewer`, `fixer_pool`, `security_scanner`) take their role's chain through
+   `build_fallback_chain_preferring`. `dependency_mapper` sets `json_mode` on every step (before, only its static
+   fallback had it). `code_writers`' spec fallback uses the `implementer` chain.
+4. **Judgment calls, in order of how much they could matter.**
+   - **Model and cost change, watch it.** Every agent in this batch now starts on Haiku 5.5 (paid), where it started on
+     OpenRouter, Cloudflare, Groq or Gemini models. That is the `code` slot's order. PV-19 eval candidates.
+   - **Rotation keys do not reorder the chain.** New `move_first=False`: a key picked by a pool's own rotation is set
+     on its step and the slot's order stays, so parallel code workers all start on Haiku. A caller's `key_override`
+     does move its model first. PV-11b's `work` pools still spread workers over providers; that is unchanged here.
+   - **`security_scanner` no longer raises on an unknown `key_override`.** It warns and uses the role chain, like
+     every other agent (PD-11: no key is required). Its labels (`scanner_<key>`) now carry catalog key names.
+   - **`fixer_pool` default size** is `FIXER_WORKERS = 3`, the old number of keys.
+5. **Test expectations changed (all listed here).** `test_agent_code_writer_lean.py`, `test_agent_reviewer_fixer_lean.py`,
+   `test_agent_dependency_mapper.py`, `test_agent_deploy_config_writer.py`: the tests of the static chains are deleted;
+   dependency_mapper's dynamic-chain case now expects `json_mode`. `test_key_override.py`: overrides use catalog key
+   names, the Cloudflare fixture is gone, the fixer default compares with the role chain, and "unknown override raises"
+   became "is ignored". `test_pv09_private_worker_selectors.py`: the scanner returns names like the others; its two
+   helper tests are deleted. `test_eo_worker_pool.py`: three tests of a role tag with no slot now remove the
+   `implementer` mapping first, assertions unchanged.
+6. **New tests.** `test_pv11c_chains.py` (role map, `move_first=False`, the role and order each call site asks for) and
+   ten cases in `test_no_legacy_keys.py`.
+7. **Suite.** `tests/unit tests/integration tests/static`, Python 3.12, reduced environment as in PV-10 (`m2c` installed):
+   **8,890 passed, 0 failed, 107 skipped, 9 xfailed** (PV-11b: 8,863). `ruff check .` clean.
    **Replace the row with your own full run.**
 8. **Not done here.** The guide's staging run of a task that uses these files needs real keys. Python 3.11 (the other CI
    version) was not run.

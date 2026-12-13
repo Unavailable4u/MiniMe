@@ -2,25 +2,16 @@
 agents/code_writers.py — Code Writer Pool (Part 4, agent #3 of the v5
 Master Blueprint).
 
-Rewritten from the old OpenRouter/sequential version to match the blueprint
-exactly:
-- Provider: Cerebras only (no OpenRouter anywhere in this system).
-- Concurrency: up to 5 modules written genuinely in parallel via
-  ThreadPoolExecutor, one worker per Cerebras key (CEREBRAS_API_KEY_1..5).
-- Model rotation: each worker cycles through 3 models in order if one
-  fails -- gpt-oss-120b -> qwen-3-235b-a22b-instruct-2507 -> llama-4-scout-17b
-  -- staying on its own assigned key throughout (workers don't share keys).
+Modules are written genuinely in parallel via ThreadPoolExecutor, one worker
+per selected account (5 workers, 8 in Expert and Beast). If there are more
+modules than workers, accounts are reused round-robin.
 
-If there are more than 5 modules in a cycle, keys are reused round-robin
-(modules 6, 7... share a key with modules 1, 2...) rather than failing --
-an edge case the blueprint doesn't explicitly cover, but sharing beats
-crashing.
+Every worker takes the catalog's chain for the role "implementer"
+(eo/model_catalog.py ROLE_TO_SLOT). Its account is a key hint (PD-11); a
+caller's key_override also moves that key's model to the front.
 
-Stage 6 step 6 addition: model rotation now goes through utils.llm_client's
-generate_text() instead of a hand-rolled Cerebras client + retry loop, so
-each worker's calls get usage-logged and fire usage_update events, same
-as code_writer_lean.py. session_id/tier are optional passthroughs from
-run() -- leaving them unset keeps behavior identical to before.
+Each call goes through utils.llm_client's generate_text(), so it is
+usage-logged and fires usage_update events.
 """
 
 import json
@@ -39,28 +30,6 @@ from relay.emitter import emit_event
 from utils.llm_client import generate_text
 
 load_dotenv()
-
-# OR-3e: Cerebras -> OpenRouter. Was a real 3-model rotation
-# (gpt-oss-120b/zai-glm-4.7/gemma-4-31b, see the old NOTE below, kept for
-# history) because Cerebras' catalog has several distinct production
-# models. OpenRouter's free tier is auto-routed -- "openrouter/free" (not
-# a pinned model slug, see utils/llm_client.py's OR-1 notes) picks the
-# underlying model itself, so there's no equivalent per-model variety to
-# preserve. What still matters, and is still preserved, is 3 STEPS: each
-# one gets its own live account from _model_rotation_chain()'s pool below,
-# so a cooldown on one account still only takes out one step, not the
-# whole worker.
-#
-# OLD NOTE (Cerebras-era, kept for history): Cerebras's public-endpoint
-# catalog only guaranteed gpt-oss-120b as a production model as of
-# mid-2026; the qwen-3-235b and llama-4-scout models this list previously
-# rotated to had been removed from the public endpoint (they 404'd).
-# zai-glm-4.7 and gemma-4-31b were the preview-tier models at the time.
-MODELS = [
-    "openrouter/free",
-    "openrouter/free",
-    "openrouter/free",
-]
 
 # Migration Part 9 §2: replaces the old static KEY_ENVS + RESERVE_KEY_ENVS
 # lists (which kept reserve accounts idle outside Expert/Beast) with a
@@ -88,102 +57,6 @@ def _select_workers(worker_count: int, key_override=None, session_id: str = None
     only role this wrapper ever selects for."""
     return _select_workers_for_role(ROLE_TAG, worker_count, key_override,
                                      session_id=session_id, agent_name=ROLE_TAG)
-
-
-# Fix 2 (reliability audit, follow-up to Fix 1): the chain built in
-# _write_one_module() below only ever rotates MODELS on ONE fixed
-# Cerebras key -- it never tries a different key, let alone a different
-# provider. If that one Cerebras account is rate-limited/exhausted (even
-# with Fix 1 making generate_text() correctly treat that as transient),
-# there was nothing else in the chain to fall through to.
-#
-# This appends up to EXTRA_FALLBACK_STEPS more chain steps drawn from
-# OTHER accounts -- any provider -- using the exact same ranked-by-quota
-# selection eo/panel.py's _best_match() already does for ordinary
-# hiring, so a Cerebras-wide outage no longer fails this worker outright.
-#
-# Imports are deferred inside the function, not at module level, on
-# purpose: eo/registry.py imports agents.code_writers at load time (same
-# as agents.generic_worker), and eo.panel/agents.generic_worker each
-# import back from eo.registry -- an module-level import here would
-# close that same circular loop agents/generic_worker.py's own docstring
-# already flags and avoids the same way.
-EXTRA_FALLBACK_STEPS = 2
-
-
-def _extra_fallback_chain_steps(primary_key_env: str, already_used: set = None) -> list:
-    from agents.generic_worker import _chain_step_for
-    from eo.panel import _best_match
-    from eo.quota_sentinel import get_quota_snapshot
-
-    quota_status = get_quota_snapshot()
-    # already_used (NEW): the keys _model_rotation_chain() below already
-    # spent on this worker's own MODELS rotation, so this tail doesn't
-    # re-offer one of those as a "different" account.
-    exclude = {primary_key_env} | (already_used or set())
-    steps = []
-    for _ in range(EXTRA_FALLBACK_STEPS):
-        candidate = _best_match(ROLE_TAG, quota_status, exclude=exclude)
-        if candidate is None:
-            break
-        exclude.add(candidate)
-        steps.append(_chain_step_for(candidate))
-    return steps
-
-
-# Fix 3 (reliability audit, follow-up to Fix 2) -- follows the exact bug
-# code_writer_lean.py's 2026-08-12 fix already found and fixed in the
-# tier-1 pipeline (see that file's docstring): the MODELS rotation below
-# used to read the SAME key_env for all three model names, so three
-# "different" models were really one Cerebras quota bucket -- a single
-# 429/cooldown on that one account skipped all three at once. That's the
-# "code_writer_1 ... skipped -- still cooling down" trio you get in the
-# logs when CEREBRAS_API_KEY_1 gets rate-limited.
-#
-# code_writer_lean.py could just hardcode three sibling keys
-# (CEREBRAS_API_KEY_1/_2/_3) because it's a fixed single-worker pipeline.
-# This file can't do that the same way: `key_env` here is whichever
-# account eo/worker_pool.py's fairness rotation handed THIS worker for
-# THIS run, so a second hardcoded key could just as easily collide with
-# a DIFFERENT worker's own assigned key running concurrently in the same
-# ThreadPoolExecutor. Instead, each step after the first asks the same
-# quota-/cooldown-aware picker _extra_fallback_chain_steps() above
-# already uses for another live account from the SAME natural-roles pool
-# (implementer-tagged Cerebras keys only, so the model names stay
-# accurate to what's actually being called) -- falling back to
-# `primary_key_env` only once that pool is genuinely exhausted, which
-# just degrades to the old (safe, if not independent) behavior instead
-# of raising.
-def _model_rotation_chain(primary_key_env: str) -> list:
-    from eo.panel import _is_cooling_down, _sorted_by_quota
-    from eo.quota_sentinel import get_quota_snapshot
-    from eo.registry import AGENT_CAPABILITIES
-
-    quota_status = get_quota_snapshot()
-    # OR-3e: was "cerebras" -- see eo/registry.py's matching migration of
-    # this same pool's account entries. cerebras_pool is kept as the local
-    # variable name (not renamed to openrouter_pool) since it's only ever
-    # read a few lines below and renaming it added a diff for no
-    # behavioral reason; the docstring above and this comment are the
-    # source of truth on what it actually holds now.
-    cerebras_pool = [
-        k for k, info in AGENT_CAPABILITIES.items()
-        if info.get("provider") == "openrouter" and ROLE_TAG in info.get("natural_roles", [])
-    ]
-    exclude = {primary_key_env}
-    key_envs = [primary_key_env]
-    for _ in range(len(MODELS) - 1):
-        candidates = [
-            k for k in cerebras_pool
-            if k not in exclude and not _is_cooling_down(k, quota_status)
-        ]
-        if not candidates:
-            key_envs.append(primary_key_env)  # pool exhausted -- degrade, don't crash
-            continue
-        candidate = _sorted_by_quota(candidates, quota_status)[0]
-        exclude.add(candidate)
-        key_envs.append(candidate)
-    return [{"provider": "openrouter", "model": m, "key_env": k} for m, k in zip(MODELS, key_envs)]
 
 
 SYSTEM_PROMPT = """You are a focused implementer. Write complete, runnable Python code
@@ -218,11 +91,11 @@ def _strip_fences(code: str) -> str:
 
 def _write_one_module(module_spec: dict, key_env: str, worker_id: int,
                        session_id: str = None, path: str = None,
-                       domain: str = None, design_approach: str = None) -> tuple[str, str]:
+                       domain: str = None, design_approach: str = None,
+                       key_is_override: bool = False) -> tuple[str, str]:
     """
-    Runs on one worker thread with one fixed Cerebras key. Tries each model
-    in MODELS, in order, staying on this same key throughout, via
-    generate_text() (so usage gets logged). Returns (module_name, code).
+    Runs on one worker thread with one preferred account, via generate_text()
+    (so usage gets logged). Returns (module_name, code).
 
     worker_id is this worker's key-slot number (1-5) for labeling only --
     it's not unique per module when there are more than 5 modules and keys
@@ -248,15 +121,8 @@ def _write_one_module(module_spec: dict, key_env: str, worker_id: int,
                    payload={"summary": summary, "duration_ms": duration_ms})
         return name, code
 
-    # Fix 3: each MODELS step now gets its own live Cerebras account where
-    # possible, instead of all three sharing key_env's single quota bucket
-    # (see _model_rotation_chain()'s docstring above).
-    chain = _model_rotation_chain(key_env)
-    # Fix 2: extend past the model rotation with a few steps on OTHER
-    # accounts/providers (see _extra_fallback_chain_steps() above),
-    # instead of failing as soon as every key the rotation touched is
-    # exhausted.
-    chain += _extra_fallback_chain_steps(key_env, already_used={step["key_env"] for step in chain})
+    from eo.dynamic_chain import build_fallback_chain_preferring  # deferred: it imports eo.registry
+    chain = build_fallback_chain_preferring(ROLE_TAG, key_env, move_first=key_is_override)
     spec_for_prompt = dict(module_spec)
     if design_approach:
         # Patch 8 — folded into the SAME per-module JSON prompt payload
@@ -333,12 +199,8 @@ Output ONLY a JSON object with a "modules" key containing a list. Each module mu
 - "edge_cases": list of edge cases to handle
 
 Respond with ONLY valid JSON, no markdown, no explanation."""
-    # Quota-reality fix, §4 (2026-07-30): GitHub Models retired in full --
-    # its fallback step is removed here, not replaced.
-    chain = [
-        {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY"},
-        {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY"},
-    ]
+    from eo.dynamic_chain import build_fallback_chain  # deferred: it imports eo.registry
+    chain = build_fallback_chain(ROLE_TAG)
     try:
         raw_text = generate_text(
             spec_prompt, f"Task: {task_text}", chain,
@@ -375,15 +237,12 @@ def run(session_id: str = None, path: str = None, expanded: bool = False,
     build_execution_graph_from_hires(), threaded through by
     eo.executor.execute_graph()):
 
-    key_override: None (default) -> today's exact behavior, this module
-        picks its own worker keys from KEY_ENVS/RESERVE_KEY_ENVS via
-        _worker_keys(expanded), as it always has.
-    key_override: a single key_env string -> use ONLY that account for
-        every module in this call (the Panel decided one specific,
-        under-quota Cerebras account should do this hire's work).
+    key_override: None (default) -> workers from the registry's pool
+        (_select_workers()).
+    key_override: a single key_env string -> every module prefers that account.
     key_override: a list of key_env strings -> use exactly those accounts
         as the parallel worker pool for this call, instead of
-        _worker_keys(expanded) -- this is what a multi-hire "implementer"
+        the registry's pool -- this is what a multi-hire "implementer"
         staffing decision (build_execution_graph_from_hires()'s
         list-handling) turns into.
 
@@ -419,6 +278,7 @@ def run(session_id: str = None, path: str = None, expanded: bool = False,
                 _write_one_module, module, key_envs[i % len(key_envs)],
                 (i % len(key_envs)) + 1, session_id=session_id, path=path,
                 domain=domain, design_approach=design_approach,
+                key_is_override=bool(key_override),
             ): module
             for i, module in enumerate(modules)
         }

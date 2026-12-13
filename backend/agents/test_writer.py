@@ -13,11 +13,8 @@ sandbox_tester.py appends this test code after a module's code when
 present, so a module can "pass" the sandbox run only if it doesn't error
 out AND its own generated tests don't raise AssertionError.
 
-- Model: Groq `qwen/qwen3.6-27b`. GitHub Models fallback removed
-  2026-07-30 (quota-reality fix §4, full retirement) and not replaced.
-- No dedicated key split -- this is a single sequential call per cycle,
-  same low-volume tier as Idea Planner / Prompt Writer / Report Writer,
-  so it shares the default GROQ_API_KEY.
+The models come from the catalog's chain for the role "test_writer"
+(eo/model_catalog.py ROLE_TO_SLOT). One sequential call per cycle.
 """
 
 import json
@@ -33,24 +30,6 @@ from memory.bus import KEYS, read, write
 from utils.llm_client import generate_text
 
 load_dotenv()
-
-# Quota-reality fix, §3: Groq qwen/qwen3-32b -> qwen/qwen3.6-27b.
-# qwen/qwen3-32b doesn't appear anywhere in Groq's current live
-# free-tier model table (confirmed via GET /v1/models, 2026-07-30) --
-# qwen/qwen3.6-27b is the live model in that same family.
-# Quota-reality fix, §4 (2026-07-30): GitHub Models retired in full --
-# its fallback step is removed here, not replaced. This agent keeps
-# whatever redundancy already sat in front of it (nothing else changes).
-# FALLBACK_CHAIN: last-resort static chain, used ONLY if
-# eo/dynamic_chain.py's build_fallback_chain() below returns nothing at
-# all (every registered account excluded/cooling down at once -- should
-# be very rare). This used to be the ONLY chain this module ever tried
-# (module-level CHAIN, one entry, GROQ_API_KEY) -- see run()'s real call
-# below, which now builds a live, quota-ranked, multi-provider chain
-# instead.
-FALLBACK_CHAIN = [
-    {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY"},
-]
 
 SYSTEM_PROMPT = """You are a test writer for an autonomous build loop. You will be
 given JSON containing one or more freshly-written code modules. For each module,
@@ -103,11 +82,8 @@ def _has_unsafe_except(code: str) -> bool:
 
 def _strip_fences(text: str) -> str:
     text = text.strip()
-    # qwen3-32b (a reasoning model) used to prepend a <think>...</think>
-    # block before its actual answer -- strip it before fence-stripping.
-    # Kept after the §3 swap to qwen/qwen3.6-27b as a defensive no-op:
-    # harmless if that model doesn't emit the tag, still correct if it
-    # does (unconfirmed either way as of this fix).
+    # A reasoning model may put a <think>...</think> block before its answer;
+    # strip it before fence-stripping.
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     if text.startswith("```"):
         text = text.split("```")[1]
@@ -135,16 +111,11 @@ def run(session_id: str = None, domain: str = None):
     # on top of generate_text()'s own chain-walk fallback — a real
     # multi-provider outage retried the whole CHAIN up to 4 times with
     # real sleeps (1/2/4/8s) in between, on top of generate_text() already
-    # having walked every step in CHAIN once per attempt. generate_text()
+    # having walked every step in the chain once per attempt. generate_text()
     # is the single source of retry/fallback behavior now.
     #
-    # Bug fix (2026-08-12): deferred import -- see eo/dynamic_chain.py's
-    # module docstring for why this can't be a module-level import.
-    # Quota-ranked, cooldown-aware, spread across providers -- replaces
-    # the old single-entry CHAIN that had nothing to fall back to when
-    # its one key rate-limited.
-    from eo.dynamic_chain import build_fallback_chain
-    chain = build_fallback_chain("test_writer") or FALLBACK_CHAIN
+    from eo.dynamic_chain import build_fallback_chain  # deferred: it imports eo.registry
+    chain = build_fallback_chain("test_writer")
 
     raw_text = generate_text(SYSTEM_PROMPT, user_content, chain, agent_name="Test Writer",
                               session_id=session_id, domain=domain)

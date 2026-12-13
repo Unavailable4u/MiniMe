@@ -5,16 +5,9 @@ Blueprint).
 Replaces the fixing half of the old agents/fixer_tester.py. Testing is now
 a separate agent: agents/sandbox_tester.py (#10).
 
-- Provider: OpenRouter `openrouter/free` (auto-router across OpenRouter's
-  current free-model roster -- see utils/llm_client.py's OPENROUTER_BASE_URL
-  comment for why a pinned model slug isn't safe here), 3 genuinely parallel
-  workers. Migrated off Cerebras per reliability_overhaul_plan.md OR-3a
-  (Cerebras moved to a paid tier; see OR-2's .env.example note).
-- Keys: OPENROUTER_API_KEY_6, OPENROUTER_API_KEY_7, OPENROUTER_API_KEY_8 --
-  kept isolated from the Code Writer Pool's keys #1-#5, same numbering
-  convention the old CEREBRAS_API_KEY_6/7/8 slots used.
-- Fallback: Cloudflare Workers AI, key #3 (CLOUDFLARE_ACCOUNT_ID_3 /
-  CLOUDFLARE_API_KEY_3), same pattern as reviewer.py's key #2 fallback.
+- 3 genuinely parallel workers (FIXER_WORKERS), or one per account a caller
+  names, each taking the catalog's chain for the role "fixer"
+  (eo/model_catalog.py ROLE_TO_SLOT).
 - Unlike the Reviewer Pool (all 3 workers independently look at ALL code,
   then get merged), the Fixer Pool partitions modules round-robin across
   workers -- fixing module A doesn't need to see module B, so splitting
@@ -67,24 +60,8 @@ from utils.llm_client import generate_text
 
 load_dotenv()
 
-# OR-3a: Cerebras -> OpenRouter. "openrouter/free" (not a pinned model slug)
-# per utils/llm_client.py's OPENROUTER_BASE_URL comment -- OpenRouter's free
-# roster rotates fast enough that hardcoding a slug isn't safe.
-OPENROUTER_MODEL = "openrouter/free"
-OPENROUTER_KEY_ENVS = ["OPENROUTER_API_KEY_6", "OPENROUTER_API_KEY_7", "OPENROUTER_API_KEY_8"]
-
-# Cloudflare fallback -- key #3 in the production roster.
-# Using llama-3.3-70b-instruct-fp8-fast rather than the smaller
-# llama-3.1-8b-instruct: it was the more reliable of the two at returning
-# parseable JSON under this prompt. NOTE: this fallback used to be pinned
-# to Cloudflare's JSON Mode with an explicit schema (see git history) --
-# since the swap to generate_text() (which has no response_format
-# support), that decode-time constraint is gone. _extract_json()'s
-# forgiving parse + _normalize_entry()'s shape coercion below are the
-# remaining safety net for malformed output on this path.
-CLOUDFLARE_ACCOUNT_ID_ENV = "CLOUDFLARE_ACCOUNT_ID_3"
-CLOUDFLARE_TOKEN_ENV = "CLOUDFLARE_API_KEY_3"
-CLOUDFLARE_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+# How many fixers run in parallel when the caller names no accounts.
+FIXER_WORKERS = 3
 
 SYSTEM_PROMPT = """You are a bug-fixing engineer. You will be given JSON containing
 one or more code modules and a list of review issues found in them. Resolve every
@@ -187,16 +164,13 @@ def _run_one_worker(worker_index: int, key_env: str, modules: dict, review_notes
                      session_id: str = None, path: str = None,
                      domain: str = None) -> tuple:
     """
-    Runs on one thread with one fixed OpenRouter key. Fixes only the modules
-    assigned to this worker. Falls back to the shared Cloudflare account #3
-    (via generate_text()'s chain) if OpenRouter is unavailable or errors
-    transiently -- including the request-count-cliff case, since OR-1d's
-    ledger gating + the existing empty-output retry cover that path.
-    Returns (modules_dict, next_destination) -- modules_dict
-    is the fixed modules (or unchanged, not a crash, if both providers
-    fail) so one bad worker doesn't lose the rest of the pool's output.
-    next_destination is this worker's own NEXT: vote, or None if both
-    providers failed, the output wasn't valid JSON, or this worker had no
+    Runs on one thread and fixes only the modules assigned to this worker,
+    with the catalog's chain for the role "fixer" (the caller's account, if it
+    named one, goes first). Returns (modules_dict, next_destination) --
+    modules_dict is the fixed modules (or unchanged, not a crash, if every
+    model fails) so one bad worker doesn't lose the rest of the pool's output.
+    next_destination is this worker's own NEXT: vote, or None if every model
+    failed, the output wasn't valid JSON, or this worker had no
     modules assigned at all.
 
     Stage 6 step 5: fires agent_start/agent_done. Unlike Code Writer
@@ -231,11 +205,8 @@ def _run_one_worker(worker_index: int, key_env: str, modules: dict, review_notes
         + "\n\nReview issues relevant to these modules:\n" + json.dumps(relevant, indent=2)
     )
 
-    chain = [
-        {"provider": "openrouter", "model": OPENROUTER_MODEL, "key_env": key_env},
-        {"provider": "cloudflare", "model": CLOUDFLARE_MODEL,
-         "account_id_env": CLOUDFLARE_ACCOUNT_ID_ENV, "token_env": CLOUDFLARE_TOKEN_ENV},
-    ]
+    from eo.dynamic_chain import build_fallback_chain_preferring  # deferred: it imports eo.registry
+    chain = build_fallback_chain_preferring("fixer", key_env)
 
     try:
         raw = generate_text(SYSTEM_PROMPT + NEXT_TAG_INSTRUCTION, user_prompt, chain,
@@ -284,19 +255,14 @@ def run_fixer_pool(session_id: str = None, path: str = None, key_override=None,
     account-selection decision for this hire (mirrors code_writers.py's
     run(); see that module's docstring for the full three-case explanation).
 
-    Note: fixer_pool.py has no expanded/reserve-pool concept today (unlike
-    code_writers.py/reviewer.py), so "default" here just means
-    OPENROUTER_KEY_ENVS as before -- key_override doesn't interact with any
-    mode-based sizing, there's nothing to fall back to but the fixed
-    3-key list. (OR-3a: was CEREBRAS_KEY_ENVS; renamed when the provider
-    moved off Cerebras, OPENROUTER_RESERVE_1-3 exist in .env.example if a
-    real reserve tier gets built later.)
+    Note: fixer_pool.py has no expanded/reserve-pool concept (unlike
+    code_writers.py/reviewer.py).
 
-    key_override: None (default) -> today's exact behavior, OPENROUTER_KEY_ENVS.
-    key_override: a single key_env string -> use ONLY that account; all
-        modules go through one worker.
-    key_override: a list of key_env strings -> use exactly those accounts
-        as the parallel fixer pool for this call, instead of OPENROUTER_KEY_ENVS.
+    key_override: None (default) -> FIXER_WORKERS workers on the role's chain.
+    key_override: a single key_env string -> one worker, preferring that
+        account; all modules go through it.
+    key_override: a list of key_env strings -> one worker per name, each
+        preferring its own.
 
     Migration Part 11 §2: return shape changed from the bare
     {module_name: {...}} dict to {"fixed_code": {...}, "next_destination": ...}
@@ -316,7 +282,7 @@ def run_fixer_pool(session_id: str = None, path: str = None, key_override=None,
         review_notes = {"issues": [], "summary": ""}
 
     if key_override is None:
-        key_envs = OPENROUTER_KEY_ENVS
+        key_envs = [None] * FIXER_WORKERS
     elif isinstance(key_override, list):
         key_envs = key_override
     else:

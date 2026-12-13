@@ -225,7 +225,7 @@ def chain_step_for(agent_key: str) -> dict:
     }
 
 
-def build_fallback_chain_preferring(role: str, key_env) -> list:
+def build_fallback_chain_preferring(role: str, key_env, move_first: bool = True) -> list:
     """build_fallback_chain(role) for one worker of a parallel pool that was
     handed a key name (PV-11b).
 
@@ -236,6 +236,10 @@ def build_fallback_chain_preferring(role: str, key_env) -> list:
     where it is and carries the key: a worker's rotation never moves a role onto
     a model its slot does not list. No step is added or removed. A missing or
     unknown name leaves the role's chain as it is.
+
+    move_first=False (PV-11c) only sets the key on its step and keeps the slot's
+    order. The code pools use it for keys their own rotation picked, so every
+    worker starts on the slot's first model; a caller's key_override moves it.
     """
     chain = build_fallback_chain(role)
     if not key_env or not isinstance(key_env, str):
@@ -250,7 +254,7 @@ def build_fallback_chain_preferring(role: str, key_env) -> list:
     for index, step in enumerate(chain):
         if step["pool"] == pool:
             step["key_env"] = name
-            if index < len(_catalog.SLOTS[slot]):
+            if move_first and index < len(_catalog.SLOTS[slot]):
                 chain.insert(0, chain.pop(index))
             break
     return chain

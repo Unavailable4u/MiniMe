@@ -1,18 +1,13 @@
 """
 agents/reviewer.py — Reviewer Pool
 
-Rewritten from a single Cerebras call to match the blueprint:
-- Provider: Groq (openai/gpt-oss-120b), 3 genuinely parallel workers.
-- Keys: GROQ_API_KEY_6, GROQ_API_KEY_7, GROQ_API_KEY_8 -- one dedicated
-  key per worker, isolated from the shared GROQ_API_KEY used by the
-  low-volume sequential agents (Idea Planner, Prompt Writer, Test Writer,
-  Report Writer, Gatekeeper).
-- Fallback: if a worker's Groq call fails, it falls back to Cloudflare
-  Workers AI using key #2 (CLOUDFLARE_API_KEY_2 / CLOUDFLARE_ACCOUNT_ID_2),
-  same account/key pair already used elsewhere in the production roster.
-- The 3 independent review outputs are merged by review_aggregator.py
+- 3 genuinely parallel workers (5 in Expert and Beast), each taking the
+  catalog's chain for the role "verifier" (eo/model_catalog.py ROLE_TO_SLOT).
+  A worker's account is a key hint; a caller's key_override also moves that
+  key's model to the front.
+- The independent review outputs are merged by review_aggregator.py
   (deterministic, no LLM) into the single review_notes object that
-  fixer_tester.py already expects -- no change needed downstream.
+  fixer_tester.py already expects.
 
 Migration Part 11 §2: each worker's prompt also gets NEXT_TAG_INSTRUCTION
 appended (agents/generic_worker.py's shared tag mechanism), so a reviewer
@@ -59,8 +54,6 @@ from utils.llm_client import generate_text
 
 load_dotenv()
 
-GROQ_MODEL = "openai/gpt-oss-120b"
-
 # Migration Part 9 §2.1: replaces the old static GROQ_KEY_ENVS +
 # GROQ_RESERVE_KEY_ENVS lists with a registry-driven pool, ranked by live
 # quota every run — same pattern as code_writers.py, see that module's
@@ -84,14 +77,6 @@ def _select_workers(worker_count: int, key_override=None) -> list:
     # (the registry is now a view of the catalog, a handful of keys); the keys are hints (PD-11).
     return [ranked[i % len(ranked)] for i in range(max(0, worker_count))]
 
-# Cloudflare fallback -- key #2 in the production roster, per the
-# blueprint's "Cloudflare Workers AI ... key #2" cell for this agent.
-CLOUDFLARE_ACCOUNT_ID_ENV = "CLOUDFLARE_ACCOUNT_ID_2"
-CLOUDFLARE_TOKEN_ENV = "CLOUDFLARE_API_KEY_2"
-# Not pinned by the blueprint for this specific fallback slot -- using the
-# same general-purpose instruct model chosen for the EO panel's Cloudflare
-# member for consistency. Swap if you want a different Workers AI model.
-CLOUDFLARE_MODEL = "@cf/meta/llama-3.1-8b-instruct"
 
 SYSTEM_PROMPT = """You are a strict code reviewer. You will be given JSON containing
 multiple code modules submitted by different writers. List every bug, security risk,
@@ -119,11 +104,9 @@ def _strip_fences(text: str) -> str:
 
 def _run_one_worker(worker_index: int, key_env: str, user_prompt: str,
                      session_id: str = None, path: str = None,
-                     domain: str = None) -> tuple:
+                     domain: str = None, key_is_override: bool = False) -> tuple:
     """
-    Runs on one thread. Tries this worker's dedicated Groq key first,
-    falls back to the shared Cloudflare account #2 if Groq is unavailable
-    or errors transiently. Returns (review_dict, next_destination) --
+    Runs on one thread. Returns (review_dict, next_destination) --
     review_dict is a parsed review dict, or an empty review (not a crash)
     if both fail -- one bad worker shouldn't sink the whole pool's
     aggregation. next_destination is this worker's own NEXT: vote, or
@@ -145,11 +128,8 @@ def _run_one_worker(worker_index: int, key_env: str, user_prompt: str,
                payload={"label": f"Reviewer {worker_index}"})
     started = time.monotonic()
 
-    chain = [
-        {"provider": "groq", "model": GROQ_MODEL, "key_env": key_env},
-        {"provider": "cloudflare", "model": CLOUDFLARE_MODEL,
-         "account_id_env": CLOUDFLARE_ACCOUNT_ID_ENV, "token_env": CLOUDFLARE_TOKEN_ENV},
-    ]
+    from eo.dynamic_chain import build_fallback_chain_preferring  # deferred: it imports eo.registry
+    chain = build_fallback_chain_preferring(ROLE_TAG, key_env, move_first=key_is_override)
 
     try:
         raw = generate_text(SYSTEM_PROMPT + NEXT_TAG_INSTRUCTION, user_prompt, chain,
@@ -157,7 +137,7 @@ def _run_one_worker(worker_index: int, key_env: str, user_prompt: str,
                              domain=domain)  # Migration Part 2 §2.6: cost-tracking gap
     except RuntimeError as exc:
         print(f"  [Reviewer {worker_index}] {exc}")
-        result = {"issues": [], "summary": f"Reviewer {worker_index} produced no output (both providers failed)."}
+        result = {"issues": [], "summary": f"Reviewer {worker_index} produced no output (every model failed)."}
         duration_ms = int((time.monotonic() - started) * 1000)
         emit_event("agent_done", session_id=session_id, agent=agent_name, path=path,
                    payload={"summary": result["summary"], "duration_ms": duration_ms})
@@ -212,12 +192,10 @@ def run_reviewer(session_id: str = None, path: str = None, expanded: bool = Fals
     account-selection decision for this hire (mirrors code_writers.py's
     run(), see that module's docstring for the full three-case explanation):
 
-    key_override: None (default) -> today's exact behavior, picks
-        GROQ_KEY_ENVS/GROQ_RESERVE_KEY_ENVS via _worker_keys(expanded).
-    key_override: a single key_env string -> use ONLY that account for
-        all 3 (or however many) review workers this call.
-    key_override: a list of key_env strings -> use exactly those accounts
-        as the parallel reviewer pool for this call.
+    key_override: None (default) -> workers from the registry's pool.
+    key_override: a single key_env string -> every review worker prefers that
+        account.
+    key_override: a list of key_env strings -> those accounts are the pool.
     """
     submitted_code = read(KEYS["submitted_code"])
     if not submitted_code:
@@ -256,7 +234,8 @@ def run_reviewer(session_id: str = None, path: str = None, expanded: bool = Fals
     with ThreadPoolExecutor(max_workers=len(key_envs)) as executor:
         futures = {
             executor.submit(_run_one_worker, i + 1, key_env, user_prompt,
-                             session_id=session_id, path=path, domain=domain): i
+                             session_id=session_id, path=path, domain=domain,
+                             key_is_override=bool(key_override)): i
             for i, key_env in enumerate(key_envs)
         }
         for future in as_completed(futures):

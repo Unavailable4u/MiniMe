@@ -197,8 +197,8 @@ PROVIDER_DEFAULT_MODEL = {
     # OR-3e: added alongside the cerebras entry above (not replacing it --
     # CEREBRAS_API_KEY_6/7/8 and EO_PANEL_CEREBRAS_KEY are still live
     # Cerebras accounts in the registry, just outside this pool). Needed
-    # because code_writers.py's _extra_fallback_chain_steps() ->
-    # _chain_step_for() builds a chain step from PROVIDER_DEFAULT_MODEL.get(
+    # when code_writers.py's fallback tail (removed in PV-11c) used
+    # _chain_step_for(), which builds a chain step from PROVIDER_DEFAULT_MODEL.get(
     # provider, "") for whatever account eo/panel.py's _best_match() picks
     # as a "different provider" fallback -- now that the implementer/
     # content_writer/mech_* pool has OpenRouter accounts in it (see
@@ -617,8 +617,8 @@ def _cloudflare_token_env_for(account_id_env: str) -> str:
     """Base slots: CLOUDFLARE_ACCOUNT_ID_N -> CLOUDFLARE_API_KEY_N.
     Reserve slots: CF_SCANNER_RESERVE_N_ACCOUNT_ID -> CF_SCANNER_RESERVE_N_API_TOKEN.
     Same two-family naming pattern (and same reasoning for not being a
-    single blind substitution) as agents/security_scanner.py's own
-    _token_env_for() -- mirrored here rather than imported, since this
+    single blind substitution) as agents/security_scanner.py used before
+    PV-11c -- kept here rather than imported, since this
     module is loaded very early (see the circular-import note at the
     top of this file) and importing agents/security_scanner here would
     risk reintroducing that same cycle.

@@ -35,36 +35,6 @@ from utils.llm_client import generate_text
 
 load_dotenv()
 
-# FALLBACK_CHAIN: last-resort static chain, used ONLY if
-# eo/dynamic_chain.py's build_fallback_chain() below comes back empty
-# (every registered account excluded/cooling down at once -- should be
-# very rare). This used to be the ONLY chain this module ever tried --
-# its hardcoded CEREBRAS_API_KEY_1 third step was one of the six agents
-# in Patch 8.1's audit quietly sharing that single unmonitored,
-# un-fallback-able account with idea_planner.py/dataset_analyst.py/
-# output_organizer.py/responder.py/prompt_writer_lean.py/
-# reviewer_fixer_lean.py -- a cooldown on that one key took out every
-# one of their Cerebras fallback steps simultaneously. Same fix as
-# agents/hardware_speccer.py / agents/architecture_diagrammer.py: see
-# run_deploy_config_writer() below, which now builds a live, quota-
-# ranked, multi-provider chain instead.
-FALLBACK_CHAIN = [
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY"},
-    {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY"},
-    # OR-3c (reliability_overhaul_plan.md): Cerebras retired to a paid
-    # tier (see OR-2's .env.example note) -- was CEREBRAS_API_KEY_1,
-    # "openrouter/free" now (not a pinned model slug -- see
-    # utils/llm_client.py's OPENROUTER_BASE_URL comment). Note this one
-    # is NOT a rarely-hit last resort like idea_planner.py/report_writer.py:
-    # no key in eo/registry.py's AGENT_CAPABILITIES is tagged with the
-    # "deploy_config_writer" role, so
-    # build_fallback_chain("deploy_config_writer") below always returns
-    # empty and FALLBACK_CHAIN is the ONLY chain this file ever actually
-    # uses -- this step carried real, regular Cerebras traffic, not
-    # occasional overflow.
-    {"provider": "openrouter", "model": "openrouter/free", "key_env": "OPENROUTER_API_KEY_1"},
-]
-
 APPS_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "apps")
 
 DEPLOY_CONFIG_PLAN_KEY = "deploy_config_plan"
@@ -139,14 +109,8 @@ def run_deploy_config_writer(session_id: str = None, tier: int = None,
     if task_text:
         user_prompt += f"\n\nOriginal task: {task_text}"
 
-    # Patch 8.3: deferred import -- see eo/dynamic_chain.py's module
-    # docstring for why this can't be a module-level import (eo.registry
-    # imports this module at load time; eo.dynamic_chain imports
-    # eo.registry at ITS module level). Quota-ranked, cooldown-aware,
-    # spread across providers -- replaces the old static CHAIN's single
-    # shared Cerebras key with no fallback.
-    from eo.dynamic_chain import build_fallback_chain
-    chain = build_fallback_chain("deploy_config_writer") or FALLBACK_CHAIN
+    from eo.dynamic_chain import build_fallback_chain  # deferred: it imports eo.registry
+    chain = build_fallback_chain("deploy_config_writer")
 
     raw = generate_text(SYSTEM_PROMPT, user_prompt, chain, agent_name="Deploy Config Writer",
                          session_id=session_id, tier=tier, domain=domain)

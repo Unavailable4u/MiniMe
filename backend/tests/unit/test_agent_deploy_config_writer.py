@@ -189,19 +189,9 @@ class TestRunHappyPath:
 
 
 # ---------------------------------------------------------------------------
-# 4. run_deploy_config_writer(): dynamic vs static fallback chain
+# 4. run_deploy_config_writer(): chain selection
 # ---------------------------------------------------------------------------
 class TestChainSelection:
-    def test_static_fallback_chain_used_when_dynamic_chain_empty(
-        self, fake_bus, mock_llm, fake_dynamic_chain
-    ):
-        mock_llm.set_json_response(VALID_PLAN)
-
-        deploy_config_writer.run_deploy_config_writer()
-
-        used_chain = mock_llm.mock.call_args.args[2]
-        assert used_chain == deploy_config_writer.FALLBACK_CHAIN
-
     def test_dynamic_chain_used_when_non_empty(self, fake_bus, mock_llm, monkeypatch):
         custom_chain = [{"provider": "groq", "model": "custom", "key_env": "K"}]
         fake_mod = type("M", (), {"build_fallback_chain": staticmethod(lambda role: custom_chain)})()

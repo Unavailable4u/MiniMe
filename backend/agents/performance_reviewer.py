@@ -54,34 +54,6 @@ from utils.llm_client import generate_text
 
 load_dotenv()
 
-# Patch 8's own reserve key (env(example).txt: "-> RESERVE, untagged —
-# hold for §3 (logic_architect / performance_reviewer)", GEMINI_API_KEY_13
-# specifically — GEMINI_API_KEY_12 is logic_architect's, see eo/registry.py's
-# AGENT_CAPABILITIES entry). Two steps on the SAME key, not two different
-# accounts: gemini-3.1-flash-lite first for this advisory, mechanical-harness
-# role's sake (meaningfully higher free-tier daily headroom than the
-# gemini-3.6-flash every other tag-driven Gemini entry in this system runs
-# as), falling back to gemini-3.6-flash — the one Gemini model this whole
-# codebase has actually confirmed GA and non-404ing post-Patch-5b (see
-# agents/generic_worker.py's PROVIDER_DEFAULT_MODEL comment) — on the same
-# key if flash-lite's own quota or availability is the problem. This is a
-# genuinely single-account role by design (only 1 of the 2 reserve keys is
-# this role's), so it has no OTHER account to fall through to the way a
-# tag-driven generic_worker role does via _best_match()'s whole-pool
-# fallback — that's an acceptable, explicitly-accepted tradeoff for an
-# advisory-only role (see module docstring), not an oversight.
-CHAIN = [
-    {"provider": "gemini", "model": "gemini-3.1-flash-lite", "key_env": "GEMINI_API_KEY_13"},
-    # Quota-reality fix, §11b (2026-07-30): was GEMINI_API_KEY_13 on both
-    # steps (§6's single-account gap) -- different models, same key, so
-    # it was fine as a rate-limit fallback but zero protection against
-    # that one account being suspended/revoked/otherwise fully down.
-    # GEMINI_API_KEY_14 (one of the 5 newly-provisioned Gemini keys) gives
-    # this role genuine account-level redundancy: a suspended/revoked
-    # _13 no longer takes out both fallback rungs at once.
-    {"provider": "gemini", "model": "gemini-3.6-flash", "key_env": "GEMINI_API_KEY_14"},
-]
-
 SYSTEM_PROMPT = """You are a performance reviewer. Given a Python module's source code, \
 write a SEPARATE, SELF-CONTAINED Python script (not a modification of the module itself) that:
 1. Defines the module's source code as a string variable, or writes it to a temp file and \
@@ -208,15 +180,8 @@ def run(session_id: str = None, path: str = None, domain: str = None) -> dict:
     code = module_data.get("code", "") if isinstance(module_data, dict) else str(module_data)
     user_content = json.dumps({"module_name": module_name, "code": code})
 
-    # Bug fix (2026-09-26): deferred import -- see eo/dynamic_chain.py's
-    # module docstring for why this can't be a module-level import
-    # (eo.registry imports this module at load time; eo.dynamic_chain
-    # imports eo.registry at ITS module level, so importing it here up
-    # top would close a circular loop). Quota-ranked, cooldown-aware,
-    # spread across providers -- CHAIN above (two Gemini keys only) is
-    # now the last-resort fallback if the live pool comes back empty.
-    from eo.dynamic_chain import build_fallback_chain
-    chain = build_fallback_chain("performance_reviewer") or CHAIN
+    from eo.dynamic_chain import build_fallback_chain  # deferred: it imports eo.registry
+    chain = build_fallback_chain("performance_reviewer")
 
     try:
         raw = generate_text(

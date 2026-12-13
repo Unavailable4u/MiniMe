@@ -38,6 +38,17 @@ CLEAN_FILES = [
     "agents/correction_locator.py",
     "agents/source_manager.py",
     "agents/source_planner_lean.py",
+    # PV-11c, code
+    "agents/code_writer_lean.py",
+    "agents/code_writers.py",
+    "agents/test_writer.py",
+    "agents/fixer_pool.py",
+    "agents/deploy_config_writer.py",
+    "agents/reviewer.py",
+    "agents/reviewer_fixer_lean.py",
+    "agents/security_scanner.py",
+    "agents/performance_reviewer.py",
+    "agents/dependency_mapper.py",
 ]
 
 

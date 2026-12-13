@@ -223,6 +223,17 @@ ROLE_TO_SLOT: dict = {
     "source_planner_lean": "work",
     "source_quality_flagger": "fast",
     "overlapping_checker": "fast",
+    # PV-11c, code
+    "code_writer_lean": "code",
+    "implementer": "code",
+    "test_writer": "code",
+    "fixer": "code",
+    "deploy_config_writer": "code",
+    "verifier": "code",
+    "reviewer_fixer_lean": "code",
+    "security_reviewer": "code",
+    "performance_reviewer": "code",
+    "dependency_mapper": "code",
 }
 
 # ---------------------------------------------------------------------------

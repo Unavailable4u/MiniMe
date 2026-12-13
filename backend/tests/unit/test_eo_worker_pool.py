@@ -223,6 +223,7 @@ def test_the_preferred_pool_of_the_role_comes_first(monkeypatch):
 def test_a_role_with_no_slot_prefers_the_work_slot_without_a_warning(monkeypatch, caplog):
     monkeypatch.setattr(worker_pool, "AGENT_CAPABILITIES", _four_pool_capabilities())
     monkeypatch.setattr(mc, "_WARNED", set())
+    monkeypatch.delitem(mc.ROLE_TO_SLOT, "implementer")  # PV-11c mapped it to `code`
     with caplog.at_level("WARNING"):
         result = _select_workers("implementer", worker_count=4)
     assert result[0] == "PROD_GROQ_120B_KEY_1"
@@ -237,6 +238,7 @@ def test_the_fast_slot_prefers_the_small_groq_pool(monkeypatch):
 
 
 def test_all_keys_of_the_preferred_pool_come_before_the_next_pool(monkeypatch, clean_env):
+    monkeypatch.delitem(mc.ROLE_TO_SLOT, "implementer")  # the work slot's order (PV-11c mapped it to `code`)
     clean_env["PROD_GROQ_120B_KEY_1"] = "x"
     clean_env["PROD_GROQ_120B_KEY_2"] = "x"
     caps = _four_pool_capabilities(extra=["PROD_GROQ_120B_KEY_2"])
@@ -301,7 +303,8 @@ def test_every_role_tag_the_old_registry_had_can_still_be_selected(real_registry
         assert len(_select_workers(tag, 3)) == 3, tag
 
 
-def test_adding_a_key_changes_who_gets_selected_with_no_code_change(real_registry):
+def test_adding_a_key_changes_who_gets_selected_with_no_code_change(real_registry, monkeypatch):
+    monkeypatch.delitem(mc.ROLE_TO_SLOT, "implementer")  # the work slot's order (PV-11c mapped it to `code`)
     real_registry["PROD_GROQ_120B_KEY_1"] = "x"
     real_registry["PROD_GROQ_120B_KEY_2"] = "x"
     registry.refresh_agent_capabilities()
