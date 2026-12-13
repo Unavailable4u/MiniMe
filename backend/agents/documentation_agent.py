@@ -2,15 +2,9 @@
 agents/documentation_agent.py — Documentation Agent (Part 4, agent #14 of
 the v5 Master Blueprint).
 
-Provider: Mistral La Plateforme, "mistral-medium-latest" (the blueprint
-pins "Mistral Medium 3" -- using Mistral's rolling -latest alias so this
-doesn't silently 404 the next time they bump the point version, same
-reasoning idea_planner.py's comment gives for its Cerebras model choice).
-No fallback specified in the blueprint for this agent.
-
-Mistral's API is OpenAI-compatible, so this reuses the `openai` package
-already in requirements.txt (same trick GitHub Models uses in
-llm_client.py) rather than adding the `mistralai` SDK as a new dependency.
+Its models come from the catalog: the chain of the role "documentation_agent"
+(eo/model_catalog.py ROLE_TO_SLOT), called through generate_text() so the call
+is usage-logged like every other agent's.
 
 Runs after file_manager.py: docs describe what actually got written to
 disk this cycle, not what was merely planned.
@@ -31,36 +25,6 @@ from utils.llm_client import generate_text
 
 load_dotenv()
 
-# No fallback specified in the blueprint for this agent -- single-step
-# chain. Using the -latest alias, see module docstring. Now routed through
-# generate_text() (llm_client.py's new "mistral" provider) instead of a
-# hand-rolled client, so this call actually gets usage-logged like every
-# other agent -- previously it logged nothing at all.
-CHAIN = [
-    {"provider": "mistral", "model": "mistral-medium-latest", "key_env": "MISTRAL_API_KEY"},
-    # Gemini/Mistral/HF rollout, Patch 5 (§4b): this agent had a single
-    # account and zero fallback -- like structure_architect.py, it's
-    # called directly with its own CHAIN and never goes through
-    # AGENT_CAPABILITIES (see the rollout guide's §1 table), so the tag
-    # in eo/registry.py's "documentation_writer" role is decorative and
-    # the only real fix is appending steps here. Gemini first (distinct
-    # provider lineage, so a Mistral-wide outage doesn't take out both
-    # the primary and first fallback at once), then a second Mistral
-    # account as the last resort. mistral-medium-latest kept for
-    # MISTRAL_API_KEY_5 to match this agent's existing model pin (see
-    # module docstring) rather than switching to the mistral-large
-    # default other roles use -- no reason to change model choice for a
-    # fallback account on the same provider doing the identical job.
-    {"provider": "gemini", "model": "gemini-3.6-flash", "key_env": "GEMINI_API_KEY_8"},
-    {"provider": "mistral", "model": "mistral-medium-latest", "key_env": "MISTRAL_API_KEY_5"},
-    # Quota-reality fix, §11c (2026-07-30): was two fallback accounts
-    # (Gemini + one Mistral); MISTRAL_API_KEY_8 (one of the 3
-    # newly-provisioned Mistral keys) is the real third account §7 asked
-    # for -- Mistral publishes no daily cap, only RPS, so this is
-    # genuinely the lowest-leverage of the 16-key wiring work, but it's
-    # still real redundancy this agent didn't have before.
-    {"provider": "mistral", "model": "mistral-medium-latest", "key_env": "MISTRAL_API_KEY_8"},
-]
 APPS_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "apps")
 
 SYSTEM_PROMPT = """You are a technical writer. You will be given a summary of
@@ -114,19 +78,13 @@ def run(session_id: str = None, tier: int = None, domain: str = None) -> dict:
     # on top of generate_text()'s own chain-walk fallback — a real
     # multi-provider outage retried the whole CHAIN up to 4 times with
     # real sleeps (1/2/4/8s) in between, on top of generate_text() already
-    # having walked every step in CHAIN once per attempt. generate_text()
+    # having walked every step in the chain once per attempt. generate_text()
     # is the single source of retry/fallback behavior now.
     #
-    # Bug fix (2026-09-26): deferred import -- see eo/dynamic_chain.py's
-    # module docstring for why this can't be a module-level import
-    # (eo.registry imports this module at load time; eo.dynamic_chain
-    # imports eo.registry at ITS module level, so importing it here up
-    # top would close a circular loop). Quota-ranked, cooldown-aware,
-    # spread across providers -- CHAIN above (Mistral/Gemini, 4 hand-picked
-    # accounts) is now only the last-resort fallback if the live pool
-    # comes back completely empty.
+    # Deferred import: eo.registry imports this module at load time and
+    # eo.dynamic_chain imports eo.registry at its own module level.
     from eo.dynamic_chain import build_fallback_chain
-    chain = build_fallback_chain("documentation_agent") or CHAIN
+    chain = build_fallback_chain("documentation_agent")
 
     raw_text = generate_text(SYSTEM_PROMPT, user_prompt, chain, agent_name="Documentation Agent",
                               session_id=session_id, tier=tier, domain=domain)

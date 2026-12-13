@@ -8,11 +8,10 @@ paper (round-robin over keys if there are more papers than workers, exactly
 like code_writers.py already handles more than 5 modules). Each worker
 extracts a fixed set of structured fields (sample size, methodology,
 population, outcome, effect size) from one paper's title/abstract into
-JSON. Cheaper than code generation, so this runs on Groq's fast pool
-rather than needing Cerebras's code-tuned models -- see the
-"extraction_table_builder" tag added to the existing Reviewer Pool
-accounts in eo/registry.py's AGENT_CAPABILITIES (base 3 + reserve 2,
-same accounts, same fairness-rotation selection code_writers.py uses).
+JSON. The models come from the catalog's chain for the role
+"extraction_table_builder"; the accounts come from the same tag in
+eo/registry.py's AGENT_CAPABILITIES, with the same fairness rotation
+code_writers.py uses.
 
 The merge step is a REAL, deliberate deviation from a agents/
 review_aggregator.py-style port (Part 3 §3.5's own reasoning): each
@@ -58,24 +57,9 @@ from utils.llm_client import generate_text
 
 load_dotenv()
 
-# Two-model fallback per worker, same key throughout -- shorter than
-# code_writers.py's 3-model Cerebras rotation because extraction is a
-# much smaller, cheaper completion (a handful of short fields, not a
-# whole module), not because reliability matters less.
-MODELS = [
-    # llama-3.3-70b-versatile decommissioned by Groq; migrated to the two
-    # models Groq's decommission notice suggested in its place.
-    "openai/gpt-oss-120b",
-    "qwen/qwen3.6-27b",
-    "llama-3.1-8b-instant",
-]
-
 FIELD_NAMES = ["sample_size", "methodology", "population", "outcome", "effect_size"]
 
-# Matches the "extraction_table_builder" tag added to the Reviewer Pool
-# accounts (GROQ_API_KEY_6/7/8 + GROQ_RESERVE_1/2) in eo/registry.py's
-# AGENT_CAPABILITIES -- reusing that pool rather than inventing a new
-# one, same reasoning code_writers.py's ROLE_TAG follows for "implementer".
+# The registry tag that makes an account eligible, and the catalog role.
 ROLE_TAG = "extraction_table_builder"
 
 SYSTEM_PROMPT = """You are a careful research-extraction assistant. Given one paper's \
@@ -139,7 +123,7 @@ def _paper_key(paper: dict) -> str:
 def _extract_one_paper(paper: dict, key_env: str, worker_id: int,
                         session_id: str = None, path: str = None,
                         domain: str = None) -> tuple[str, dict]:
-    """Runs on one worker thread with one fixed Groq key. Returns
+    """Runs on one worker thread with one preferred key. Returns
     (paper_key, fields_dict). worker_id is this worker's key-slot number
     for labeling only -- not unique per paper once keys get reused
     round-robin for more papers than workers, same as code_writers.py."""
@@ -158,7 +142,9 @@ def _extract_one_paper(paper: dict, key_env: str, worker_id: int,
                    payload={"summary": summary, "duration_ms": duration_ms})
         return paper_key, fields
 
-    chain = [{"provider": "groq", "model": m, "key_env": key_env} for m in MODELS]
+    # PV-11b: the role's chain; this worker's key is a preference (PD-11).
+    from eo.dynamic_chain import build_fallback_chain_preferring  # deferred: it imports eo.registry
+    chain = build_fallback_chain_preferring("extraction_table_builder", key_env)
     user_content = json.dumps({"title": title, "abstract": paper.get("abstract") or ""})
 
     fallback = {name: None for name in FIELD_NAMES}

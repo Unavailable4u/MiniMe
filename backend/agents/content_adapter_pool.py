@@ -112,7 +112,7 @@ def _strip_fences(text: str) -> str:
 def _write_one_variant(platform: str, core_message: str, key_env: str, worker_id: int,
                         session_id: str = None, path: str = None,
                         domain: str = None) -> tuple[str, str]:
-    """Runs on one worker thread with one fixed account. Returns
+    """Runs on one worker thread with one preferred account. Returns
     (platform, content). Mirrors code_writers.py's _write_one_module()
     almost exactly — same generate_text()/agent_start/agent_done shape —
     with one addition: prepends this session's workspace-facts/
@@ -143,13 +143,9 @@ def _write_one_variant(platform: str, core_message: str, key_env: str, worker_id
         context_parts.insert(0, f"--- Brand voice & recent context ---\n{conv_context}")
     user_content = "\n\n".join(context_parts)
 
-    # OR-3e: Cerebras -> OpenRouter -- key_env is resolved by
-    # eo/worker_pool.py's _select_workers_for_role() against
-    # eo/registry.py's AGENT_CAPABILITIES, which now hands out
-    # OPENROUTER_API_KEY_N/OPENROUTER_RESERVE_N accounts for this role tag
-    # (content_writer) instead of CEREBRAS_*. "openrouter/free" is
-    # OpenRouter's own auto-router, not a pinned model slug.
-    chain = [{"provider": "openrouter", "model": "openrouter/free", "key_env": key_env}]
+    # PV-11b: the role's chain; this worker's key is a preference (PD-11).
+    from eo.dynamic_chain import build_fallback_chain_preferring  # deferred: it imports eo.registry
+    chain = build_fallback_chain_preferring(ROLE_TAG, key_env)
 
     try:
         raw = generate_text(
@@ -192,13 +188,8 @@ where they apply: "twitter", "linkedin", "instagram_caption", \
 identifier if none of those fit.
 
 Respond with ONLY valid JSON, no markdown, no explanation."""
-    # Quota-reality fix, §4 (2026-07-30): GitHub Models retired in full --
-    # its fallback step is removed here, not replaced. This agent keeps
-    # whatever redundancy already sat in front of it (nothing else changes).
-    chain = [
-        {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY"},
-        {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY"},
-    ]
+    from eo.dynamic_chain import build_fallback_chain  # deferred: it imports eo.registry
+    chain = build_fallback_chain(ROLE_TAG)
     try:
         raw_text = generate_text(
             brief_prompt, f"Task: {task_text}", chain,

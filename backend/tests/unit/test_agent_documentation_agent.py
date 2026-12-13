@@ -28,6 +28,7 @@ import pytest
 
 import memory.bus as bus_module
 from agents import documentation_agent
+from eo.dynamic_chain import build_fallback_chain
 from eo import knowledge_graph
 
 
@@ -99,10 +100,8 @@ class TestStripFences:
 # 2. run(): batched read_many() usage and generate_text() call shape
 # ---------------------------------------------------------------------------
 class TestGenerateTextCall:
-    def test_dynamic_chain_takes_precedence_over_static_chain(self, monkeypatch):
-        # Since 2026-09-26, run() asks eo.dynamic_chain.build_fallback_chain(
-        # "documentation_agent") first; the static CHAIN is only the
-        # last-resort fallback when that returns [].
+    def test_the_chain_is_asked_for_by_role(self, monkeypatch):
+        # run() asks eo.dynamic_chain.build_fallback_chain("documentation_agent").
         dynamic = [{"provider": "groq", "model": "m", "key_env": "GROQ_API_KEY"}]
         roles_asked = []
         captured = {}
@@ -133,16 +132,14 @@ class TestGenerateTextCall:
             captured["kwargs"] = kwargs
             return _doc_response()
 
-        # Empty dynamic chain -> run() falls back to the static CHAIN
-        # (pinned here so the assertion doesn't depend on whichever
-        # accounts/quota state the machine running the suite has).
-        monkeypatch.setattr("eo.dynamic_chain.build_fallback_chain", lambda role, *a, **k: [])
         monkeypatch.setattr(documentation_agent, "generate_text", _fake_generate_text)
 
         documentation_agent.run(session_id="s1", tier=3, domain="coding")
 
         assert captured["system_prompt"] == documentation_agent.SYSTEM_PROMPT
-        assert captured["chain"] == documentation_agent.CHAIN
+        # PV-11b: the real builder; the module carries no chain of its own.
+        assert captured["chain"] == build_fallback_chain("documentation_agent")
+        assert not hasattr(documentation_agent, "CHAIN")
         assert captured["kwargs"]["agent_name"] == "Documentation Agent"
         assert captured["kwargs"]["session_id"] == "s1"
         assert captured["kwargs"]["tier"] == 3

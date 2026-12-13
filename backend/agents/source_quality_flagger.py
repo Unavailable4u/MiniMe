@@ -15,7 +15,7 @@ this is a narrowing/flagging pass, not a verdict):
 
 2. Plagiarism/near-duplicate check -- literal reuse, not a re-implementation,
    of agents/duplication_checker.py's embedding infrastructure: same
-   shared Upstash Vector index, same embed_text()/log_usage() call shape,
+   shared Upstash Vector index, same embed_text() call,
    same imported SIMILARITY_THRESHOLD constant (so the two modules can
    never silently drift to different notions of "too similar"). Only
    difference is the id-prefix namespace ("sourcetext" vs
@@ -66,12 +66,11 @@ from eo.errors import MissingDependencyError
 from eo.graph_edges import create_edge
 from eo.knowledge_graph import write_node
 from memory.bus import KEYS, get_current_app_slug, read, vector_index, write
-from utils.llm_client import embed_text, log_usage
+from utils.llm_client import embed_text
 
 load_dotenv()
 
 ID_PREFIX = "sourcetext"
-HF_KEY_ENV = "HUGGINGFACE_API_KEY"
 
 # Only flag a zero-citation paper if it's had reasonable time to accrue
 # some -- a paper from this year having zero citations is normal, not a
@@ -174,8 +173,6 @@ def run(session_id: str = None, tier: int = None, domain: str = None) -> dict:
         except Exception as exc:
             print(f"  [Source Quality Flagger] embed failed for {paper.get('title')}: {exc}")
             continue
-        log_usage("huggingface", HF_KEY_ENV, None, session_id=session_id,
-                  tier=tier, agent_name="Source Quality Flagger", domain=domain)
 
         try:
             matches = vector_index().query(

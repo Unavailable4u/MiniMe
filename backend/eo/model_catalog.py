@@ -210,6 +210,19 @@ ROLE_TO_SLOT: dict = {
     "panel_member_b": "work",
     "panel_member_c": "work",
     "panel_brief_writer": "work",
+    # PV-11b, research, writing, analysis
+    "report_writer": "work",
+    "documentation_agent": "work",
+    "dataset_analyst": "work",
+    "structure_architect": "work",
+    "content_writer": "work",
+    "extraction_table_builder": "work",
+    "note_table_builder": "work",
+    "correction_locator": "work",
+    "source_manager": "work",
+    "source_planner_lean": "work",
+    "source_quality_flagger": "fast",
+    "overlapping_checker": "fast",
 }
 
 # ---------------------------------------------------------------------------

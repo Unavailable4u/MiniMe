@@ -25,7 +25,7 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | PV-09 | Registry becomes a view of the catalog | 2026-12-12 | _(this commit)_ | _(your run; 8,676 expected)_ |
 | PV-10 | Chain builders on the catalog | 2026-12-13 | _(this commit)_ | _(your run; 8,773 expected)_ |
 | PV-11a | Replace hardcoded chains, batch a | 2026-12-13 | _(this commit)_ | _(your run; 8,823 expected)_ |
-| PV-11b | Replace hardcoded chains, batch b | | | |
+| PV-11b | Replace hardcoded chains, batch b | 2026-12-13 | _(this commit)_ | _(your run; 8,863 expected)_ |
 | PV-11c | Replace hardcoded chains, batch c | | | |
 | PV-11d | Replace hardcoded chains, batch d | | | |
 | PV-11e | Replace hardcoded chains, batch e | | | |
@@ -879,3 +879,56 @@ holds the nine files, so later batches only append).
 8. **Not done here.** The guide's "staging run of a task that uses them" needs real keys. The grep that lists every role string
    passed to a builder (needed by PV-12's strict mode) is for the end of PV-11, not per batch; roles of later batches are still
    missing from `ROLE_TO_SLOT` and run on `work` with one warning until their batch lands.
+
+## Notes PV-11b (2026-12-13): replace hardcoded chains, batch b (research, writing, analysis)
+
+Built and checked on top of the PV-11a commit. Files with retired names: `agents/report_writer.py`,
+`agents/documentation_agent.py`, `agents/dataset_analyst.py`, `agents/structure_architect.py`,
+`agents/source_quality_flagger.py`, `agents/overlapping_checker.py`, `agents/content_adapter_pool.py`. Also changed:
+`agents/extraction_table_builder.py`, `agents/note_table_builder.py`, `agents/source_manager.py` (no name hit, but their own
+model choice), `eo/dynamic_chain.py` (one new helper), `eo/model_catalog.py` (`ROLE_TO_SLOT`).
+
+1. **Measured first.** The lint found 21 retired names in code in the seven files (report_writer 3, documentation_agent 4,
+   dataset_analyst 3, structure_architect 7, source_quality_flagger 1, overlapping_checker 1, content_adapter_pool 2). All are
+   at 0 now. `CLEAN_FILES` gained those seven plus the five "also reads the registry" files, which were already clean. Every
+   `agent_name=` string is untouched.
+2. **What each file does now.** Chains are built when needed, never at import.
+   - `report_writer`, `documentation_agent`, `dataset_analyst`: `build_fallback_chain(<own name>)`; the static `FALLBACK_CHAIN` /
+     `CHAIN` literals and the `or ...` clauses are deleted.
+   - `structure_architect`: `_chain()`, role `structure_architect`; every step keeps `timeout: 30`.
+   - `content_adapter_pool`: each variant worker (was a single `openrouter/free` step) and the brief fallback use the role
+     `content_writer`.
+   - `extraction_table_builder`, `note_table_builder`: `MODELS` (two of its three ids are not in the catalog) is deleted.
+   - `source_manager`: a chunk worker had a one-step chain, so one failing provider lost the chunk; it now has the whole chain.
+   - `overlapping_checker`, `source_quality_flagger`: the embedding `log_usage("huggingface", ...)` calls are removed (guide
+     step 4).
+   - `correction_locator`, `source_planner_lean`: no code change; they go through `generic_worker`, so the role map covers them.
+3. **Roles added to `ROLE_TO_SLOT`** (12): `source_quality_flagger`, `overlapping_checker` -> fast; `report_writer`,
+   `documentation_agent`, `dataset_analyst`, `structure_architect`, `content_writer`, `extraction_table_builder`,
+   `note_table_builder`, `correction_locator`, `source_manager`, `source_planner_lean` -> work. No `ROLE_EFFORT_CLASS` entry.
+   `source_quality_flagger` makes no model call; its entry only follows the guide's table.
+4. **Judgment calls, in order of how much they could matter.**
+   - **HuggingFace embedding calls of these two agents are no longer recorded.** `EMBEDDING_BACKEND` still defaults to `hf`
+     (PV-04), so until the default moves to `local` that usage is missing from the Token Usage tab. `memory_search`,
+     `duplication_checker`, `eo/knowledge_graph.py` and `eo/hw_reference.py` still record theirs.
+   - **A worker's key is a preference.** New `build_fallback_chain_preferring(role, key_env)`: a key of one of the slot's own
+     pools moves that model's step to the front, so parallel workers spread over providers. A key of a tail-only pool (groq-20b
+     for a `work` role) is set on its step without moving it: `worker_pool` rotates through every pool, and that rotation should
+     not put a `work` role on the 20b model. An unknown name is ignored with a warning. `generic_worker` and `responder` keep
+     their own rule (the caller's key always goes first).
+   - **Model change, watch it.** Content variants move from `openrouter/free`, table extraction from qwen / llama fallbacks, to
+     the `work` chain (gpt-oss-120b, Haiku, Gemini, then 20b). These are PV-19 eval candidates.
+5. **Test expectations changed (all listed here).** `test_agent_documentation_agent.py`: the empty-dynamic-chain case now
+   compares with the real role chain and asserts `CHAIN` is gone; one test renamed. `test_agent_dataset_analyst.py`: the
+   static-fallback test is deleted (the path no longer exists); one test renamed. `test_agent_content_adapter_pool.py`: the
+   single-step OpenRouter assertion now expects the role chain with the key first. `test_agent_source_manager_exec.py`: the same
+   for the chunk worker; three unused stubs of `_chain_step_for` removed. `test_agent_source_quality_flagger.py`: the two
+   `log_usage` tests are replaced by one asserting that an embedding records nothing. `test_agent_overlapping_checker.py`: the
+   autouse `log_usage` stub is removed.
+6. **New tests.** `test_pv11b_chains.py` (role map, the preferred-key helper, the role each call site asks for) and twelve
+   cases in `test_no_legacy_keys.py`.
+7. **Suite.** `tests/unit tests/integration tests/static`, Python 3.12, reduced environment as in PV-10 (`m2c` installed):
+   **8,863 passed, 0 failed, 107 skipped, 9 xfailed** (PV-11a: 8,823, reproduced before the change). `ruff check .` clean.
+   **Replace the row with your own full run.**
+8. **Not done here.** The guide's staging run of a task that uses these files needs real keys. Python 3.11 (the other CI
+   version) was not run.

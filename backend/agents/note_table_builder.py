@@ -80,21 +80,7 @@ from eo.quota_sentinel import get_quota_snapshot
 from eo.registry import AGENT_CAPABILITIES
 from utils.llm_client import generate_text
 
-# Two-model fallback per worker, same shorter-than-code_writers.py
-# reasoning agents/extraction_table_builder.py already gives: extraction
-# is a small, cheap completion, not a whole module.
-MODELS = [
-    # llama-3.3-70b-versatile decommissioned by Groq; migrated to the two
-    # models Groq's decommission notice suggested in its place.
-    "openai/gpt-oss-120b",
-    "qwen/qwen3.6-27b",
-    "llama-3.1-8b-instant",
-]
-
-# Reuses the exact same Reviewer Pool accounts agents/
-# extraction_table_builder.py already tagged for this shape of work
-# (see eo/registry.py's AGENT_CAPABILITIES) — same pool, one more tag,
-# not a new account allocation.
+# The registry tag that makes an account eligible, and the catalog role.
 ROLE_TAG = "note_table_builder"
 
 
@@ -139,7 +125,7 @@ def _system_prompt(field_names: list[str]) -> str:
 
 def _extract_one_item(iid: str, title: str, content: str, key_env: str,
                        field_names: list[str], session_id: str = None) -> tuple[str, dict]:
-    """Runs on one worker thread with one fixed Groq key -- mirrors
+    """Runs on one worker thread with one preferred key -- mirrors
     agents/extraction_table_builder.py's _extract_one_paper() shape
     exactly, just reading a plain (title, content) pair instead of a
     paper's title/abstract. Generalized over BOTH callers below: the
@@ -149,7 +135,9 @@ def _extract_one_item(iid: str, title: str, content: str, key_env: str,
     title + content straight off eo/knowledge_graph.py -- this function
     itself doesn't need to know which.
     """
-    chain = [{"provider": "groq", "model": m, "key_env": key_env} for m in MODELS]
+    # PV-11b: the role's chain; this worker's key is a preference (PD-11).
+    from eo.dynamic_chain import build_fallback_chain_preferring  # deferred: it imports eo.registry
+    chain = build_fallback_chain_preferring("note_table_builder", key_env)
     user_content = json.dumps({"title": title or "Untitled", "content": (content or "")[:4000]})
 
     fallback = {name: None for name in field_names}

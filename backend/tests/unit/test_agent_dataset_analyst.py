@@ -249,7 +249,7 @@ class TestRunSuccessPath:
         assert result["parsed_result"] == {"summary": "125 rows analyzed"}
         assert result["passed"] is True
 
-    def test_dynamic_chain_used_when_non_empty(
+    def test_the_built_chain_is_the_one_used(
         self, fake_bus, mock_llm, fake_run_one_module, tmp_path, monkeypatch
     ):
         custom_chain = [{"provider": "groq", "model": "custom-model", "key_env": "K"}]
@@ -262,17 +262,6 @@ class TestRunSuccessPath:
 
         used_chain = mock_llm.mock.call_args.args[2]
         assert used_chain == custom_chain
-
-    def test_static_fallback_chain_used_when_dynamic_chain_empty(
-        self, fake_bus, mock_llm, fake_run_one_module, fake_dynamic_chain, tmp_path
-    ):
-        path = _write_dataset(tmp_path)
-        mock_llm.set_response("print('x')")
-
-        dataset_analyst.run(dataset_path=path)
-
-        used_chain = mock_llm.mock.call_args.args[2]
-        assert used_chain == dataset_analyst.FALLBACK_CHAIN
 
     def test_generate_text_called_with_filename_in_system_prompt(
         self, fake_bus, mock_llm, fake_run_one_module, fake_dynamic_chain, tmp_path

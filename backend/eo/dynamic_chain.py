@@ -225,6 +225,37 @@ def chain_step_for(agent_key: str) -> dict:
     }
 
 
+def build_fallback_chain_preferring(role: str, key_env) -> list:
+    """build_fallback_chain(role) for one worker of a parallel pool that was
+    handed a key name (PV-11b).
+
+    The key is a PREFERENCE (PD-11). Its name, old or new, is resolved to a
+    catalog key. When that key's pool serves one of the role's slot models, the
+    model's step goes first and carries the key, so sibling workers spread over
+    the slot's providers. When it serves a model of the tail only, the step stays
+    where it is and carries the key: a worker's rotation never moves a role onto
+    a model its slot does not list. No step is added or removed. A missing or
+    unknown name leaves the role's chain as it is.
+    """
+    chain = build_fallback_chain(role)
+    if not key_env or not isinstance(key_env, str):
+        return chain
+    slot = _catalog.slot_for_role(role)
+    try:
+        name = _catalog.resolve_legacy_key_env(key_env, slot=slot)
+    except KeyError:
+        _logger.warning("%s: %r is not a known key name; ignoring it", role, key_env)
+        return chain
+    pool = _pool_of_key(name)
+    for index, step in enumerate(chain):
+        if step["pool"] == pool:
+            step["key_env"] = name
+            if index < len(_catalog.SLOTS[slot]):
+                chain.insert(0, chain.pop(index))
+            break
+    return chain
+
+
 def _dynamic_max_chain_steps(quota_status: dict) -> int:
     from eo.panel import _is_cooling_down  # deferred — see module docstring
 

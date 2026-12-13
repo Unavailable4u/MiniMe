@@ -53,39 +53,20 @@ from utils.llm_client import DROPPABLE_CONTEXT_MARKER, generate_text
 
 load_dotenv()
 
-# GROQ_API_KEY_9 first so this agent draws from a separate daily quota
-# than prompt_writer.py / gatekeeper.py, falling back to the shared
-# GROQ_API_KEY if key #9 isn't set -- same intent as the original
-# `os.getenv("GROQ_API_KEY_9") or os.getenv("GROQ_API_KEY")`, but now a
-# real two-step chain: generate_text() also falls through to the second
-# step on a transient provider error, not just a missing key, which the
-# original single-resolved-key version couldn't do.
-#
-# timeout=30 preserved from the original `Groq(..., timeout=30)` -- this
-# agent runs synchronously in the tier-3 pipeline right before file
-# operations, so a stalled call should fail fast and fall through to the
-# next chain step rather than hang the whole cycle. Routed through
-# generate_text() instead of a hand-rolled client so this call also gets
-# usage-logged -- previously it logged nothing.
-CHAIN = [
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY_9", "timeout": 30},
-    {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY_9", "timeout": 30},
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY", "timeout": 30},
-    {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY", "timeout": 30},
-    # Gemini/Mistral/HF rollout, Patch 4 (§4b): this role had exactly one
-    # real account (GROQ_API_KEY_9) plus one shared-pool fallback
-    # (GROQ_API_KEY) before this -- AGENT_CAPABILITIES tags do nothing
-    # for structure_architect (it's in REAL_ACTION_ROLES and never
-    # touches _best_match()/_select_workers(), see the rollout guide's
-    # §1 table), so the only real fix is appending steps to this CHAIN
-    # directly. gemini-3.6-flash matches PROVIDER_DEFAULT_MODEL["gemini"]
-    # -- no reason for this JSON-planning role to need pro-tier reasoning
-    # a fast/cheap model can't already do. Same timeout=30 as the two
-    # Groq steps above, same reasoning: fail fast, fall through.
-    {"provider": "gemini", "model": "gemini-3.6-flash", "key_env": "GEMINI_API_KEY_4", "timeout": 30},
-    {"provider": "gemini", "model": "gemini-3.6-flash", "key_env": "GEMINI_API_KEY_5", "timeout": 30},
-    {"provider": "gemini", "model": "gemini-3.6-flash", "key_env": "GEMINI_API_KEY_6", "timeout": 30},
-]
+# This agent runs synchronously in the tier-3 pipeline right before file
+# operations, so a stalled call should fail fast and fall through to the next
+# chain step rather than hang the whole cycle.
+STEP_TIMEOUT_SECONDS = 30
+
+
+def _chain() -> list:
+    """The catalog's chain for the role "structure_architect", each step with
+    this agent's timeout. Built per call, never at import: eo.registry imports
+    this module at load time and eo.dynamic_chain imports eo.registry."""
+    from eo.dynamic_chain import build_fallback_chain
+
+    return [{**step, "timeout": STEP_TIMEOUT_SECONDS}
+            for step in build_fallback_chain("structure_architect")]
 
 FILE_MAP_KEY = KEYS.get("file_map", "file_map")
 APP_SLUG_KEY = KEYS.get("app_slug", "app_slug")
@@ -317,20 +298,7 @@ def _code_plan(fixed_code: dict, session_id: str, tier: int, domain: str = None)
         + "\n\nNew/updated modules this cycle:\n" + json.dumps(modules_for_prompt, indent=2)
     )
 
-    # Bug fix (2026-09-26): deferred import -- see eo/dynamic_chain.py's
-    # module docstring for why this can't be a module-level import
-    # (eo.registry imports this module at load time; eo.dynamic_chain
-    # imports eo.registry at ITS module level, so importing it here up
-    # top would close a circular loop). Quota-ranked, cooldown-aware,
-    # spread across providers -- CHAIN above is now the last-resort
-    # fallback if the live pool comes back empty. (AGENT_CAPABILITIES
-    # tagging isn't required for this to help: build_fallback_chain()
-    # falls through to ranking the WHOLE account pool by live headroom
-    # whenever no natural_roles match exists for this role name.)
-    from eo.dynamic_chain import build_fallback_chain
-    chain = build_fallback_chain("structure_architect") or CHAIN
-
-    raw = generate_text(SYSTEM_PROMPT, user_prompt, chain, agent_name="Structure Architect",
+    raw = generate_text(SYSTEM_PROMPT, user_prompt, _chain(), agent_name="Structure Architect",
                          session_id=session_id, tier=tier, domain=domain)
     cleaned = _strip_fences(raw)
 
@@ -381,15 +349,7 @@ def _no_code_plan(task_text: str, session_id: str, tier: int, domain: str = None
         user_prompt += (DROPPABLE_CONTEXT_MARKER +
                          f"Plan produced for this task so far:\n{json.dumps(current_plan, indent=2)}")
 
-    # Bug fix (2026-09-26): same deferred-import / dynamic-chain wiring as
-    # _code_plan() above -- see that function's comment for the full
-    # reasoning. Kept as a separate build_fallback_chain() call (not a
-    # shared variable) since this function has its own call site and its
-    # own independent chance of landing on a different live-ranked chain.
-    from eo.dynamic_chain import build_fallback_chain
-    chain = build_fallback_chain("structure_architect") or CHAIN
-
-    raw = generate_text(NO_CODE_SYSTEM_PROMPT, user_prompt, chain,
+    raw = generate_text(NO_CODE_SYSTEM_PROMPT, user_prompt, _chain(),
                          agent_name="Structure Architect (no-code)",
                          session_id=session_id, tier=tier, domain=domain)
     cleaned = _strip_fences(raw)

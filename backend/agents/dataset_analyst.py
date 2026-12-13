@@ -53,35 +53,6 @@ from utils.llm_client import generate_text
 
 load_dotenv()
 
-# FALLBACK_CHAIN: last-resort static chain, used ONLY if
-# eo/dynamic_chain.py's build_fallback_chain() below comes back empty
-# (every registered account excluded/cooling down at once -- should be
-# very rare). This used to be the ONLY chain this module ever tried --
-# its hardcoded CEREBRAS_API_KEY_1 third step was one of six agents in
-# Patch 8.1's audit quietly sharing that single unmonitored,
-# un-fallback-able account (idea_planner.py, deploy_config_writer.py,
-# output_organizer.py, responder.py, prompt_writer_lean.py,
-# reviewer_fixer_lean.py were the other five) -- a cooldown on that one
-# key took out every one of their Cerebras fallback steps at once. Same
-# fix as agents/hardware_speccer.py / agents/architecture_diagrammer.py:
-# see run() below, which now builds a live, quota-ranked, multi-provider
-# chain instead.
-FALLBACK_CHAIN = [
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY"},
-    {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY"},
-    # OR-3c (reliability_overhaul_plan.md): Cerebras retired to a paid
-    # tier (see OR-2's .env.example note) -- was CEREBRAS_API_KEY_1,
-    # "openrouter/free" now (not a pinned model slug -- see
-    # utils/llm_client.py's OPENROUTER_BASE_URL comment). Note this one
-    # is NOT a rarely-hit last resort like idea_planner.py/report_writer.py
-    # above: no key in eo/registry.py's AGENT_CAPABILITIES is tagged with
-    # the "dataset_analyst" role, so build_fallback_chain("dataset_analyst")
-    # below always returns empty and FALLBACK_CHAIN is the ONLY chain this
-    # file ever actually uses -- this step carried real, regular Cerebras
-    # traffic, not occasional overflow.
-    {"provider": "openrouter", "model": "openrouter/free", "key_env": "OPENROUTER_API_KEY_1"},
-]
-
 # 2MB raw (before base64's ~33% inflation) -- generous for a CSV/TSV/JSON
 # a research or analysis task would realistically hand this agent, small
 # enough to embed directly in executed code without approaching E2B's
@@ -227,14 +198,10 @@ def run(task_text: str = None, dataset_path: str = None, session_id: str = None,
         "filename": filename,
     })
     try:
-        # Patch 8.4: deferred import -- see eo/dynamic_chain.py's module
-        # docstring for why this can't be a module-level import
-        # (eo.registry imports this module at load time; eo.dynamic_chain
-        # imports eo.registry at ITS module level). Quota-ranked,
-        # cooldown-aware, spread across providers -- replaces the old
-        # static CHAIN's single shared Cerebras key with no fallback.
+        # Deferred import: eo.registry imports this module at load time and
+        # eo.dynamic_chain imports eo.registry at its own module level.
         from eo.dynamic_chain import build_fallback_chain
-        chain = build_fallback_chain("dataset_analyst") or FALLBACK_CHAIN
+        chain = build_fallback_chain("dataset_analyst")
 
         raw = generate_text(
             SYSTEM_PROMPT.format(filename=filename), user_content, chain,

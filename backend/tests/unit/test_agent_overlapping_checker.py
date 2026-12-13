@@ -38,11 +38,6 @@ def _fake_embed(monkeypatch):
     monkeypatch.setattr(overlapping_checker, "embed_text", lambda text: [0.1, 0.2, 0.3])
 
 
-@pytest.fixture(autouse=True)
-def _fake_log_usage(monkeypatch):
-    monkeypatch.setattr(overlapping_checker, "log_usage", lambda *a, **k: None)
-
-
 # ---------------------------------------------------------------------------
 # 1. No candidates -> "new" without any LLM call
 # ---------------------------------------------------------------------------

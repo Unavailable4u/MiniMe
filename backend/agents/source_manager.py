@@ -374,14 +374,15 @@ def _run_sequential_pass(context: str, id_map: dict, session_id: str = None) -> 
 
 def _run_chunk_worker(context: str, id_map: dict, key_env: str, worker_id: int,
                        session_id: str = None, domain: str = None) -> tuple[list[dict], list[str]]:
-    """§2d: one chunk's worker. Runs on its own thread with one fixed,
-    pre-selected account -- direct generate_text(), not
+    """§2d: one chunk's worker. Runs on its own thread with one
+    pre-selected account as its preference -- direct generate_text(), not
     generic_worker.run(), same reasoning agents/content_adapter_pool.py
     and agents/extraction_table_builder.py's own per-worker functions
     give: generic_worker.run()'s own multi-step fallback-chain building
     is for the sequential default path, not a pool where each worker
-    already has ITS OWN specific account assigned by
-    eo/worker_pool.py's fairness ranking.
+    already has a preferred account assigned by eo/worker_pool.py. The
+    chain is the role's whole chain (PV-11b), so one provider failing does
+    not lose the chunk.
 
     Never raises outward: a transient failure on this one chunk's
     account (RuntimeError from generate_text, a malformed response)
@@ -389,8 +390,8 @@ def _run_chunk_worker(context: str, id_map: dict, key_env: str, worker_id: int,
     slice's hiccup break the whole upload" posture as everywhere else
     in this module -- the other chunks' workers are unaffected.
     """
-    from agents.generic_worker import _chain_step_for  # deferred -- same
-                                                          # circular-import
+    from eo.dynamic_chain import build_fallback_chain_preferring  # deferred --
+                                                          # same circular-import
                                                           # reason as above
 
     agent_name = f"source_manager_chunk_{worker_id}"
@@ -406,7 +407,8 @@ def _run_chunk_worker(context: str, id_map: dict, key_env: str, worker_id: int,
 
     try:
         raw = generate_text(
-            SOURCE_MANAGER_TOPIC_BRIEF, context, [_chain_step_for(key_env)],
+            SOURCE_MANAGER_TOPIC_BRIEF, context,
+            build_fallback_chain_preferring("source_manager", key_env),
             agent_name=agent_name, session_id=session_id, domain=domain,
         )
     except RuntimeError as exc:

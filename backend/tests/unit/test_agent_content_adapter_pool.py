@@ -32,6 +32,8 @@ mock.
 import json
 
 from agents import content_adapter_pool
+from eo.dynamic_chain import build_fallback_chain_preferring
+from eo.model_catalog import MODELS
 from memory.bus import KEYS, read, write
 
 
@@ -142,14 +144,17 @@ class TestWriteOneVariant:
         assert "CONTENT ADAPTER FAILED" in content
         assert "every provider in the chain failed" in content
 
-    def test_single_step_chain_uses_the_given_key_env(self, mock_llm, monkeypatch):
+    def test_role_chain_prefers_the_given_key_env(self, mock_llm, monkeypatch):
         monkeypatch.setattr(content_adapter_pool.conversation_memory, "get_full_context",
                              lambda session_id, owner_id=None: "")
         mock_llm.set_response("x")
-        content_adapter_pool._write_one_variant("twitter", "core msg", "OPENROUTER_API_KEY_3", 1)
+        content_adapter_pool._write_one_variant("twitter", "core msg", "PROD_ANTHROPIC_KEY_3", 1)
         chain = mock_llm.mock.call_args.args[2]
-        assert chain == [{"provider": "openrouter", "model": "openrouter/free",
-                           "key_env": "OPENROUTER_API_KEY_3"}]
+        # PV-11b: the whole role chain, with the worker's key and its model first.
+        assert chain == build_fallback_chain_preferring("content_writer", "PROD_ANTHROPIC_KEY_3")
+        assert chain[0]["provider"] == "anthropic"
+        assert chain[0]["key_env"] == "PROD_ANTHROPIC_KEY_3"
+        assert len(chain) == len(MODELS)
 
 
 # ---------------------------------------------------------------------------

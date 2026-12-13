@@ -23,6 +23,8 @@ import pytest
 
 import eo.notify as notify_module
 from agents import generic_worker, overlapping_checker, source_manager
+from eo.dynamic_chain import build_fallback_chain_preferring
+from eo.model_catalog import MODELS
 
 # ---------------------------------------------------------------------------
 # 1. _run_sequential_pass
@@ -133,22 +135,22 @@ class TestRunChunkWorker:
         assert start_events[0][1]["agent"] == "source_manager_chunk_3"
         assert "Chunk 3" in start_events[0][1]["payload"]["label"]
 
-    def test_calls_generate_text_with_chain_step_for_key_env(self, monkeypatch, mock_llm):
+    def test_calls_generate_text_with_the_role_chain_preferring_the_key(self, monkeypatch, mock_llm):
         mock_llm.set_response("raw output")
         monkeypatch.setattr(source_manager, "emit_event", lambda *a, **k: None)
         monkeypatch.setattr(source_manager, "_parse_mode_a_topics", lambda raw, ids: [])
         monkeypatch.setattr(source_manager, "_topics_to_ops", lambda topics: ([], []))
 
-        fake_step = {"provider": "openrouter", "model": "m", "key_env": "OPENROUTER_API_KEY_2"}
-        monkeypatch.setattr(generic_worker, "_chain_step_for", lambda key: fake_step)
-
-        source_manager._run_chunk_worker("the context", {"n1": {}}, "OPENROUTER_API_KEY_2", 1,
+        source_manager._run_chunk_worker("the context", {"n1": {}}, "PROD_GEMINI_KEY_2", 1,
                                           session_id="sess-9", domain="notes")
 
         args, kwargs = mock_llm.mock.call_args
         assert args[0] == source_manager.SOURCE_MANAGER_TOPIC_BRIEF
         assert args[1] == "the context"
-        assert args[2] == [fake_step]
+        # PV-11b: the whole chain (every model, so one provider cannot lose the chunk), the key first.
+        assert args[2] == build_fallback_chain_preferring("source_manager", "PROD_GEMINI_KEY_2")
+        assert len(args[2]) == len(MODELS)
+        assert args[2][0]["key_env"] == "PROD_GEMINI_KEY_2"
         assert kwargs["agent_name"] == "source_manager_chunk_1"
         assert kwargs["session_id"] == "sess-9"
         assert kwargs["domain"] == "notes"
@@ -165,8 +167,6 @@ class TestRunChunkWorker:
 
         monkeypatch.setattr(source_manager, "_parse_mode_a_topics", fake_parse)
         monkeypatch.setattr(source_manager, "_topics_to_ops", lambda topics: (["op"], ["id1"]))
-        monkeypatch.setattr(generic_worker, "_chain_step_for",
-                             lambda key: {"provider": "x", "model": "m", "key_env": key})
 
         ops, topic_ids = source_manager._run_chunk_worker(
             "ctx", {"n1": {}, "n2": {}}, "KEY_1", 1,
@@ -182,8 +182,6 @@ class TestRunChunkWorker:
                              lambda event_type, **kw: events.append((event_type, kw)))
         monkeypatch.setattr(source_manager, "_parse_mode_a_topics", lambda raw, ids: [])
         monkeypatch.setattr(source_manager, "_topics_to_ops", lambda topics: ([], ["a", "b"]))
-        monkeypatch.setattr(generic_worker, "_chain_step_for",
-                             lambda key: {"provider": "x", "model": "m", "key_env": key})
 
         source_manager._run_chunk_worker("ctx", {}, "KEY_1", 2)
         done_events = [e for e in events if e[0] == "agent_done"]
@@ -202,8 +200,6 @@ class TestRunChunkWorker:
         parse_called = {"count": 0}
         monkeypatch.setattr(source_manager, "_parse_mode_a_topics",
                              lambda raw, ids: parse_called.__setitem__("count", 1) or [])
-        monkeypatch.setattr(generic_worker, "_chain_step_for",
-                             lambda key: {"provider": "x", "model": "m", "key_env": key})
 
         ops, topic_ids = source_manager._run_chunk_worker("ctx", {"n1": {}}, "KEY_1", 1)
 

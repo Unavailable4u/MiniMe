@@ -12,7 +12,7 @@ per flagged pair -- then writes KEYS["source_quality_report"] and,
 when a session_id is given, the module's own
 stage_output:{session_id}:source_quality_flagger entry directly.
 
-vector_index()/embed_text()/log_usage()/write_node()/create_edge()/
+vector_index()/embed_text()/write_node()/create_edge()/
 write()/read() are all faked at the module level (bound-name imports),
 same posture test_agent_duplication_checker.py takes with its own
 sibling functions -- no real Upstash Vector or knowledge-graph call
@@ -481,29 +481,14 @@ class TestBusWriteAndLogging:
         result = source_quality_flagger.run()
         assert result["summary"] == "1 quality flag(s), 1 near-duplicate pair(s)."
 
-    def test_log_usage_called_with_huggingface_provider(
-        self, fake_bus, monkeypatch, fake_vector_index
-    ):
+    def test_an_embedding_logs_no_usage(self, fake_bus, monkeypatch, fake_vector_index):
+        """PV-11b (guide step 4): embeddings carry no usage record."""
         logged = []
-        monkeypatch.setattr(
-            source_quality_flagger, "log_usage",
-            lambda provider, key_env, *a, **k: logged.append((provider, key_env)),
-        )
+        monkeypatch.setattr("utils.llm_client.log_usage", lambda *a, **k: logged.append(a))
         _seed_report(monkeypatch, [_paper(paper_id="p1")])
         source_quality_flagger.run(session_id="sess-1", domain="research")
-        assert logged == [("huggingface", "HUGGINGFACE_API_KEY")]
-
-    def test_log_usage_not_called_when_no_paper_has_an_abstract(
-        self, fake_bus, monkeypatch, fake_vector_index
-    ):
-        logged = []
-        monkeypatch.setattr(
-            source_quality_flagger, "log_usage",
-            lambda *a, **k: logged.append(1),
-        )
-        _seed_report(monkeypatch, [_paper(abstract="")])
-        source_quality_flagger.run()
         assert logged == []
+        assert not hasattr(source_quality_flagger, "log_usage")
 
 
 # ---------------------------------------------------------------------------

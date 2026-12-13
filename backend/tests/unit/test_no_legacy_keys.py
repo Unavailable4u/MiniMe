@@ -25,6 +25,19 @@ CLEAN_FILES = [
     "agents/prompt_writer_lean.py",
     "agents/output_organizer.py",
     "eo/fact_summarizer.py",
+    # PV-11b, research, writing, analysis
+    "agents/report_writer.py",
+    "agents/documentation_agent.py",
+    "agents/dataset_analyst.py",
+    "agents/structure_architect.py",
+    "agents/source_quality_flagger.py",
+    "agents/overlapping_checker.py",
+    "agents/content_adapter_pool.py",
+    "agents/extraction_table_builder.py",
+    "agents/note_table_builder.py",
+    "agents/correction_locator.py",
+    "agents/source_manager.py",
+    "agents/source_planner_lean.py",
 ]
 
 

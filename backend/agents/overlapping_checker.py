@@ -58,7 +58,6 @@ from eo import laya_gate  # NEW — Laya migration Tier 4, see _arbitrate() belo
 from eo.registry import add_role_prompt, get_role_prompt
 from memory.bus import vector_index
 from utils.embedding import embed_text
-from utils.llm_client import log_usage
 from utils.similarity import DEFAULT_STOPWORDS, similarity
 
 ID_PREFIX = "topic"                 # own prefix — never collides with
@@ -69,7 +68,6 @@ TOP_K = 5
 LOW_THRESHOLD = 0.55                # below this: not worth an LLM call, tag "new"
 HIGH_THRESHOLD = 0.92               # above this: certain duplicate, skip the LLM call
                                      # and tag "duplicate" directly
-HF_KEY_ENV = "HUGGINGFACE_API_KEY"
 
 OVERLAPPING_CHECKER_BRIEF = (
     "A NEW topic was just extracted from an upload. Decide if it is the "
@@ -280,14 +278,6 @@ def check_topic(workspace_id: str, topic_id: str, name: str, summary: str,
     except Exception as exc:
         print(f"  [Overlapping Checker] embed failed for {topic_id}: {exc}")
         return {"tag": "new", "target_topic_id": None}
-
-    # embed_text() has no logging side effect of its own (same as
-    # agents/duplication_checker.py's and eo/knowledge_graph.py's own
-    # comments) — log right after the embed call succeeds, so a
-    # downstream Vector query failure below doesn't hide that the
-    # billable HF call already happened.
-    log_usage("huggingface", HF_KEY_ENV, None, session_id=session_id,
-               tier=tier, agent_name="Overlapping Checker", domain=domain)
 
     result = {"tag": "new", "target_topic_id": None}
     try:
