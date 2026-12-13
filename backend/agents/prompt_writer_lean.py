@@ -56,54 +56,11 @@ from eo import conversation_memory  # NEW — Part 23
 from memory.bus import KEYS, read, write
 from utils.llm_client import generate_text
 
-# Quota-reality fix, §4 (2026-07-30): GitHub Models retired in full --
-# its fallback step is removed here, not replaced.
-#
-# 2026-08-12 fix: that left a single Groq step with no real fallback,
-# sharing GROQ_API_KEY with prompt_writer.py -- one account cooldown and
-# both agents go down together. Lean-pipeline agents bypass
-# eo/registry.py's build_fallback_chain() by design (see eo/registry.py:
-# 110), so unlike prompt_writer.py's own fix this can't just call into
-# the registry -- it needs a real, hardcoded second-provider step
-# instead, same approach as reviewer_fixer_lean.py's Groq -> Cerebras
-# CHAIN.
-#
-# Patch 8.8 fix: that single Cerebras step read CEREBRAS_API_KEY_1 --
-# confirmed by Patch 8.1's audit as the same account hardcoded in
-# idea_planner.py, responder.py, and reviewer_fixer_lean.py too (this
-# file's own CHAIN was copied verbatim into reviewer_fixer_lean.py,
-# carrying the bug with it). A cooldown on that one account took out this
-# agent's entire fallback step at the same moment it took out the others.
-# Same exact fix as agents/code_writer_lean.py's 2026-08-12 fix (see that
-# file's docstring): each Cerebras step now uses its own real account
-# (CEREBRAS_API_KEY_1/_2/_3, siblings of the production 5-key pool -- see
-# eo/registry.py) instead of one shared key repeated three ways, plus a
-# genuine second-provider step (Gemini, its own key/account/
-# infrastructure) appended after them so a Cerebras-wide outage doesn't
-# take this agent down entirely either.
-#
-# OR-3b (reliability_overhaul_plan.md): Cerebras retired to a paid tier
-# (see OR-2's .env.example note) -- the 3-step rotation above is now
-# OpenRouter instead. "openrouter/free" for all three steps (not a pinned
-# model slug -- see utils/llm_client.py's OPENROUTER_BASE_URL comment on
-# why OpenRouter's free roster rotates too fast to hardcode a slug
-# safely); the redundancy here is across 3 separate OpenRouter accounts
-# (key_env), same role the 3 distinct Cerebras models used to play.
-# idea_planner.py and responder.py still read CEREBRAS_API_KEY_1 for now
-# -- that's a separate, not-yet-migrated file (OR-3d audit), unaffected
-# by this change.
-OPENROUTER_MODEL = "openrouter/free"
-OPENROUTER_KEYS = ["OPENROUTER_API_KEY_1", "OPENROUTER_API_KEY_2", "OPENROUTER_API_KEY_3"]
-
-CHAIN = [
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY"},
-    {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY"},
-] + [
-    {"provider": "openrouter", "model": OPENROUTER_MODEL, "key_env": k}
-    for k in OPENROUTER_KEYS
-] + [
-    {"provider": "gemini", "model": "gemini-3.6-flash", "key_env": "GEMINI_API_KEY_1"},
-]
+# PV-11a: this module no longer carries a static last-resort chain. The chain is
+# built when it is needed by eo.dynamic_chain.build_fallback_chain("prompt_writer_lean")
+# (the `fast` slot's models, then every other catalog model), and that call
+# never returns an empty chain, so there is nothing left for a literal to back
+# up. The old chain named Groq, OpenRouter and Mistral keys that no longer exist.
 
 SYSTEM_PROMPT = """You are a technical spec writer for a lean, single-file build \
 task. Given a task description, output ONLY a JSON object shaped like:
@@ -154,7 +111,7 @@ def run(task_text: str = None, session_id: str = None, path: str = None,
     # spread across providers -- CHAIN above is now the last-resort
     # fallback if the live pool comes back empty.
     from eo.dynamic_chain import build_fallback_chain
-    chain = build_fallback_chain("prompt_writer_lean") or CHAIN
+    chain = build_fallback_chain("prompt_writer_lean")  # PV-11a: never empty, no static fallback
 
     raw = generate_text(
         system_prompt=SYSTEM_PROMPT,

@@ -44,39 +44,19 @@ from eo.user_profile import PROFILE_SIGNAL_TYPES
 from eo.workspace_facts import CATEGORY_TO_SECTION
 from utils.llm_client import generate_text
 
-# Generic fallback chain. Deliberately NOT eo/sga.py's dedicated
-# per-account SGA_GROQ_1/2/3 keys (SGA is latency-sensitive; this call
-# runs once per tier-2/3 task, well after SGA is done, so no reason to
-# compete with it) and NOT GROQ_API_KEY / CEREBRAS_API_KEY_9 either —
-# per env(example).txt, GROQ_API_KEY is already shared by five
-# sequential production agents, and CEREBRAS_API_KEY_9 is the Structure
-# Architect's deliberately *isolated* key (kept off the shared pool
-# specifically to avoid queuing behind other agents' bursts — reusing
-# it here would undo that isolation). GROQ_RESERVE_1 / CEREBRAS_RESERVE_1
-# are the unfilled "reserved for Part 3" slots already sitting in the
-# env file for exactly this situation: a new agent that shouldn't
-# borrow another agent's dedicated quota. The former third-tier fallback
-# (GITHUB_MODELS_PAT) is removed, not replaced, per quota-reality fix §4
-# (2026-07-30, full GitHub Models retirement) -- Groq -> Cerebras is the
-# full chain now.
-CHAIN = [
-    # llama-3.3-70b-versatile decommissioned by Groq; migrated to the two
-    # models Groq's decommission notice suggested in its place.
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_RESERVE_1"},
-    {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_RESERVE_1"},
-    # OR-3f: Cerebras -> OpenRouter, same reserve slot (was
-    # CEREBRAS_RESERVE_1). "openrouter/free" is OpenRouter's own
-    # auto-router, not a pinned model slug (see utils/llm_client.py's
-    # OR-1 notes).
-    {"provider": "openrouter", "model": "openrouter/free", "key_env": "OPENROUTER_RESERVE_1"},
-    # Quota-reality fix, §4 (2026-07-30): GitHub Models retired in full --
-    # its fallback step is removed here, not replaced.
-]
+# PV-11a: the chain is the `fast` slot's chain for the role "fact_summarizer"
+# (eo/model_catalog.py ROLE_TO_SLOT), built when it is needed, never at import:
+# eo.dynamic_chain imports the registry, which imports this package. It
+# replaces the reserved GROQ_RESERVE_1 / OPENROUTER_RESERVE_1 accounts; the key
+# balancer (PV-14) now keeps this once-per-task call from competing with SGA.
+def _chain() -> list:
+    from eo.dynamic_chain import build_fallback_chain  # deferred: see the note above
+    return build_fallback_chain("fact_summarizer")
 
-# No provider in this chain supports response_format/json_mode on the
-# groq/cerebras/github (OpenAI-SDK-shaped) path in utils/llm_client.py
-# today — only the Cloudflare step supports json_mode, and this chain
-# doesn't use Cloudflare. So JSON is enforced by instruction only, and
+
+# No step of this chain is asked for response_format/json_mode (the
+# OpenAI-SDK-shaped path in utils/llm_client.py supports it only for
+# Cloudflare, which is no longer a provider). So JSON is enforced by instruction only, and
 # _parse() below strips a ```json fence the same way other structured-
 # output callers in this codebase already do, rather than assuming a
 # bare JSON body.
@@ -233,7 +213,7 @@ def extract_fact(task_text: str, answer_text: str, session_id: str = None) -> di
         raw = generate_text(
             system_prompt=SYSTEM_PROMPT,
             user_content=user_content,
-            chain=CHAIN,
+            chain=_chain(),
             agent_name="fact_summarizer",
             session_id=session_id,
         )

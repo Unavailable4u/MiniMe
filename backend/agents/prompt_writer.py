@@ -94,17 +94,11 @@ def _maybe_add_monitoring_module(specs: dict, session_id: str) -> dict:
         modules.append(dict(MONITORING_MODULE_SPEC))
     return specs
 
-# FALLBACK_CHAIN: last-resort static chain, used ONLY if
-# eo/dynamic_chain.py's build_fallback_chain() below returns nothing at
-# all (every registered account excluded/cooling down at once -- should
-# be very rare). This used to be the ONLY chain this module ever tried
-# (module-level CHAIN, one entry, GROQ_API_KEY, shared with every other
-# agent hardcoded onto that same key) -- see run()'s real call below,
-# which now builds a live, quota-ranked, multi-provider chain instead.
-FALLBACK_CHAIN = [
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY"},
-    {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY"},
-]
+# PV-11a: this module no longer carries a static last-resort chain. The chain is
+# built when it is needed by eo.dynamic_chain.build_fallback_chain("prompt_writer")
+# (the `fast` slot's models, then every other catalog model), and that call
+# never returns an empty chain, so there is nothing left for a literal to back
+# up. The old chain named Groq, OpenRouter and Mistral keys that no longer exist.
 
 SYSTEM_PROMPT = """You are a technical spec writer for an autonomous build loop.
 Given a cycle_goal, break it into 2-3 independent modules that can be built in parallel
@@ -132,7 +126,7 @@ def run(session_id: str = None, tier: int = None, domain: str = None):
     # that had nothing to fall back to when its one key (shared with
     # prompt_writer_lean.py) rate-limited.
     from eo.dynamic_chain import build_fallback_chain
-    chain = build_fallback_chain("prompt_writer") or FALLBACK_CHAIN
+    chain = build_fallback_chain("prompt_writer")  # PV-11a: never empty, no static fallback
 
     raw_text = generate_text(
         SYSTEM_PROMPT,

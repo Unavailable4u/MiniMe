@@ -83,7 +83,12 @@ def test_extract_fact_passes_the_chain_and_agent_name_through_to_generate_text(m
     monkeypatch.setattr(fact_summarizer, "generate_text", fake_generate_text)
     fact_summarizer.extract_fact("task", "answer", session_id="sess-1")
 
-    assert seen["chain"] == fact_summarizer.CHAIN
+    # PV-11a: the chain is the catalog's `fast` chain for the role, built per call
+    from eo import model_catalog as mc
+    from eo.dynamic_chain import build_fallback_chain
+    assert seen["chain"] == build_fallback_chain("fact_summarizer")
+    assert mc.slot_for_role("fact_summarizer") == "fast"
+    assert seen["chain"][0]["model"] == "openai/gpt-oss-20b"
     assert seen["agent_name"] == "fact_summarizer"
     assert seen["session_id"] == "sess-1"
     assert "task" in seen["user_content"]

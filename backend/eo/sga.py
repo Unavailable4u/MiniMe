@@ -9,7 +9,7 @@ Stage 3: SGA #1 + #2 + #3 in parallel. Aborts entirely if >~3s combined —
          full hand-off to eo/inspector.py, no partial SGA answer used.
 
 Which SGA is "Stage 1" rotates round-robin across calls so token usage
-stays balanced across all three dedicated accounts (see _rotate_start()).
+stays balanced across the three SGA agents (see _rotate_start()).
 
 Migration Part 26 §gap fix: SGA's own escalation judgment (via
 SYSTEM_PROMPT below) only ever weighs "can I answer this content
@@ -45,6 +45,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Mapping
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from eo import conversation_memory  # NEW — Part 23 fix, see _call_one() below
@@ -106,23 +107,40 @@ logger = logging.getLogger(__name__)
 # ESCALATE rates and answer quality after this change, same as any
 # model swap, and easy to revert by swapping the first two entries back
 # if that doesn't hold up.
-SGA_CHAINS = {
-    "sga_1": [
-        {"provider": "groq", "model": "openai/gpt-oss-20b", "key_env": "SGA_GROQ_1", "max_tokens": 1024},
-        {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "SGA_GROQ_1", "max_tokens": 1024},
-        {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "SGA_GROQ_1", "max_tokens": 1024},
-    ],
-    "sga_2": [
-        {"provider": "groq", "model": "openai/gpt-oss-20b", "key_env": "SGA_GROQ_2", "max_tokens": 1024},
-        {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "SGA_GROQ_2", "max_tokens": 1024},
-        {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "SGA_GROQ_2", "max_tokens": 1024},
-    ],
-    "sga_3": [
-        {"provider": "groq", "model": "openai/gpt-oss-20b", "key_env": "SGA_GROQ_3", "max_tokens": 1024},
-        {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "SGA_GROQ_3", "max_tokens": 1024},
-        {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "SGA_GROQ_3", "max_tokens": 1024},
-    ],
-}
+# PV-11a: the three SGA agents no longer have dedicated accounts (SGA_GROQ_1/2/3)
+# or their own model order. Every SGA chain is the `fast` slot's chain for the
+# role "sga" (gpt-oss-20b first, the speed choice the history above explains,
+# then the other catalog models), built when it is asked for, never at import
+# (eo.dynamic_chain imports the registry, which imports this package). Each
+# step keeps the explicit max_tokens above. Which key serves which SGA is the
+# key balancer's job (PV-14), not three hardcoded accounts.
+_SGA_AGENT_KEYS = ("sga_1", "sga_2", "sga_3")
+SGA_MAX_TOKENS = 1024
+
+
+def _sga_chain(agent_key: str) -> list:
+    if agent_key not in _SGA_AGENT_KEYS:
+        raise KeyError(agent_key)
+    from eo.dynamic_chain import build_fallback_chain  # deferred: see the note above
+    return [{**step, "max_tokens": SGA_MAX_TOKENS} for step in build_fallback_chain("sga")]
+
+
+class _SgaChains(Mapping):
+    """`SGA_CHAINS["sga_1"]` keeps working (eo/conversation_memory.py reads it),
+    but each lookup builds a fresh chain from the catalog instead of returning
+    a constant defined at import."""
+
+    def __getitem__(self, agent_key):
+        return _sga_chain(agent_key)
+
+    def __iter__(self):
+        return iter(_SGA_AGENT_KEYS)
+
+    def __len__(self):
+        return len(_SGA_AGENT_KEYS)
+
+
+SGA_CHAINS = _SgaChains()
 
 SYSTEM_PROMPT = """You are a fast, general-purpose first responder. Try to answer the task \
 directly and quickly. If you cannot answer confidently and quickly — because it needs real \

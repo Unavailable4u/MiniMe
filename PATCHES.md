@@ -24,7 +24,7 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | PV-08 | Reasoning effort by run mode | 2026-12-12 | _(this commit)_ | _(your run; 8,565 expected)_ |
 | PV-09 | Registry becomes a view of the catalog | 2026-12-12 | _(this commit)_ | _(your run; 8,676 expected)_ |
 | PV-10 | Chain builders on the catalog | 2026-12-13 | _(this commit)_ | _(your run; 8,773 expected)_ |
-| PV-11a | Replace hardcoded chains, batch a | | | |
+| PV-11a | Replace hardcoded chains, batch a | 2026-12-13 | _(this commit)_ | _(your run; 8,823 expected)_ |
 | PV-11b | Replace hardcoded chains, batch b | | | |
 | PV-11c | Replace hardcoded chains, batch c | | | |
 | PV-11d | Replace hardcoded chains, batch d | | | |
@@ -805,3 +805,77 @@ Adds `tests/unit/test_dynamic_chain_catalog.py`, rewrites `tests/integration/tes
    this patch afterwards; it is environment, not this change.
 9. **Done-when still to do by you.** The guide also asks for a staging run of one Balanced build, end to end. That needs real
    keys and was not done here.
+
+
+## Notes PV-11a (2026-12-13): replace hardcoded chains, batch a (intake and routing)
+
+Built and checked on top of the PV-10 commit. Files: `eo/sga.py`, `eo/inspector.py`, `eo/panel.py`, `agents/responder.py`,
+`agents/idea_planner.py`, `agents/prompt_writer.py`, `agents/prompt_writer_lean.py`, `agents/output_organizer.py`,
+`eo/fact_summarizer.py`, plus the comment-only mention in `eo/output_guard.py`. Also `eo/model_catalog.py` (`ROLE_TO_SLOT` and
+`ROLE_EFFORT_CLASS` entries) and the lint: `tests/unit/_legacy_key_lint.py`, `tests/unit/test_no_legacy_keys.py` (`CLEAN_FILES`
+holds the nine files, so later batches only append).
+
+1. **Measured first.** The guide's lint found 47 retired names in code in these nine files (sga 9, panel 11, inspector 4,
+   responder 4, idea_planner 3, prompt_writer 2, prompt_writer_lean 6, output_organizer 4, fact_summarizer 3); `output_guard.py`
+   had three in comments. All nine files are at 0 now. Every `agent_name=` string is untouched (usage labels).
+2. **What each file does now.** Every chain is built **when it is needed**, never at import (`eo.dynamic_chain` imports the
+   registry, which imports these modules): `build_fallback_chain("<role>")`, via a deferred import.
+   - `sga`: role `sga` (fast). `SGA_CHAINS` is kept as a read-only mapping that builds the chain on each lookup, because
+     `eo/conversation_memory.py` (not in this batch) reads `SGA_CHAINS["sga_1"]`. Each step keeps `max_tokens: 1024`. The three
+     SGA agents no longer have dedicated accounts, so `sga_1/2/3` get the same chain; spreading them over keys is the balancer's
+     job (PV-14). Unknown agent keys raise `KeyError`.
+   - `inspector`: role `inspector` (fast); `CHAIN` became `_chain()`, each step keeps `max_tokens: 3000` (the long comment above it
+     explains why that budget matters for reasoning models).
+   - `panel`: `MEMBER_B_CHAIN`, `MEMBER_C_CHAIN`, `BRIEF_WRITER_CHAIN` became `_member_b_chain()`, `_member_c_chain()`,
+     `_brief_writer_chain()`; roles `panel_member_b`, `panel_member_c`, `panel_brief_writer` (work).
+   - `responder`: role `responder` (fast); the unused module `CHAIN` is gone. See note 4.
+   - `idea_planner`, `prompt_writer`, `prompt_writer_lean`, `output_organizer`: the static `FALLBACK_CHAIN` / `CHAIN` literals
+     (and `OPENROUTER_MODEL`, `OPENROUTER_KEYS`) are deleted and the `... or FALLBACK_CHAIN` clause dropped, because
+     `build_fallback_chain` never returns an empty chain. Roles: `idea_planner` (work), `prompt_writer`, `prompt_writer_lean`,
+     `output_organizer` (fast).
+   - `fact_summarizer`: `CHAIN` became `_chain()`; role `fact_summarizer` (fast).
+   - The two "also reads the registry" files (`idea_planner`, `output_organizer`) have no code that reads `AGENT_CAPABILITIES`,
+     only the builder call; nothing else to change. No batch file had a `log_usage("huggingface", ...)` call.
+3. **Roles added to `ROLE_TO_SLOT`** (11): `sga`, `inspector`, `responder`, `prompt_writer`, `prompt_writer_lean`,
+   `output_organizer`, `fact_summarizer` -> fast; `idea_planner`, `panel_member_b`, `panel_member_c`, `panel_brief_writer` ->
+   work. These are the guide's recommended slots. The three Panel roles are also **`heavy`** in `ROLE_EFFORT_CLASS` (guide 4.5:
+   "eo/panel.py is heavy, because plan quality decides the whole run"); the catalog's own comment said PV-11 would add this once
+   the Panel had real role keys, which it now has.
+4. **Judgment calls, in order of how much they could matter.**
+   - **Panel members B and C lose their "distinct lineage".** They were chosen to be different providers; both now start on the
+     `work` slot's first model (gpt-oss-120b) because the guide says `work` for the Panel. The catalog already has the answer
+     (`vote-b`: Haiku first, `vote-c`: Gemini first); it is a one-word change per role in `ROLE_TO_SLOT` if you want it, plus the
+     matching test. I did not do it because the guide's batch table says `work` and PV-12 is the committee patch.
+   - **Model change, watch it.** The Inspector classified every task on Qwen (then Gemini); it now starts on gpt-oss-20b at the
+     `light` effort class. SGA was already on gpt-oss-20b. `output_organizer` merges the outputs of a whole run and now starts on
+     the 20b model (the guide's `fast`), where it started on 120b; there is no `long`-slot routing yet (PV-10 note 5), so a very
+     long merge is not sent to a bigger-context model. These are the PV-19 eval candidates.
+   - **`responder` key_override** keeps the old rule "an override only affects the primary step", now as a *preference* (that
+     key's step first, the role's `effort_class`, every other model still after it, no model twice). Old names resolve to the pool
+     they now mean. A name that is not a key at all (the old code passed any string through) is **ignored with a warning**, not a
+     `KeyError`, so tier 0 cannot start failing on a hint. `generic_worker` still raises on an unknown name (PV-10).
+   - **`SGA_CHAINS` stays as a name** (lazy mapping, see note 2) rather than editing `conversation_memory.py`, which belongs to no
+     batch of PV-11.
+   - **The lint helper is the guide's, with one change:** `import ast, pathlib, re` is split over three lines, because the repo's own
+     `ruff check` (E401) fails on the one-line form.
+5. **Test expectations changed (all listed here, none weakened).** `test_agent_idea_planner.py`: the two "falls back to the static
+   chain when the dynamic one is empty" tests are replaced by one test with the real builder (work chain, every model once) and
+   one asserting `FALLBACK_CHAIN` is gone. `test_eo_fact_summarizer.py`: one assertion (`seen["chain"] == CHAIN`) now compares with
+   the catalog chain for the role. `test_agent_responder.py`: `TestKeyOverrideResolution` rewritten: five tests about
+   `EO_INSPECTOR_GROQ_KEY_1`, `SOME_OTHER_KEY` and the OpenRouter third step become eight cases (default fast chain, string, old
+   name resolved, list uses first entry only, the override never removes a fallback, six kinds of non-key ignored, one step per
+   catalog model, no module `CHAIN`). `test_agent_prompt_writer_lean.py`: the five tests that pinned the 6-step chain and the
+   "module chain when dynamic is empty" path become three (real fast chain with every model, no retired account in any step, no
+   module constants). `test_agent_output_organizer.py`: the `fake_fallback_chain` fixture used to force the removed static path;
+   it is now a no-op that keeps its name for the tests that request it.
+6. **New tests (50 net).** `test_no_legacy_keys.py` (10: one per file, plus a test of the lint itself) and `test_pv11a_chains.py`
+   (34: role map, SGA mapping and its `max_tokens`, fresh copies, unknown agent, `conversation_memory` compatibility, the chain
+   `_call_one` and `classify` hand to `generate_text`, Panel wiring, Panel heavy). The Panel wiring tests use a spy on the role
+   name because all three Panel roles share a slot and so have *identical* chains; a first version of them passed even with
+   member C wired to member B's role. Each wiring was broken once on purpose to confirm the matching test fails.
+7. **Suite.** `tests/unit tests/integration tests/static` on the PV-10 tree plus this patch, Python 3.12, reduced environment as in
+   PV-10 (`m2c` installed): **8,823 passed, 0 failed, 107 skipped, 9 xfailed** (PV-10: 8,773). `ruff check .` clean. **Replace the
+   row with your own full run.**
+8. **Not done here.** The guide's "staging run of a task that uses them" needs real keys. The grep that lists every role string
+   passed to a builder (needed by PV-12's strict mode) is for the end of PV-11, not per batch; roles of later batches are still
+   missing from `ROLE_TO_SLOT` and run on `work` with one warning until their batch lands.

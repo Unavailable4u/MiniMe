@@ -40,15 +40,13 @@ from agents import output_organizer
 
 
 @pytest.fixture
-def fake_fallback_chain(monkeypatch):
-    """Forces organize_final_answer()/organize_final_answer_stream()'s
-    `build_fallback_chain(...) or FALLBACK_CHAIN` onto FALLBACK_CHAIN,
-    without touching eo.quota_sentinel/agents.generic_worker at all.
-    Patched on eo.dynamic_chain itself (not on output_organizer) since
-    the real call site does a deferred, function-body import that
-    re-resolves the name from that module at call time."""
-    import eo.dynamic_chain as dynamic_chain_module
-    monkeypatch.setattr(dynamic_chain_module, "build_fallback_chain", lambda *a, **k: [])
+def fake_fallback_chain():
+    """PV-11a: this used to patch eo.dynamic_chain.build_fallback_chain to return []
+    so the module's static FALLBACK_CHAIN would be used. That literal is gone and the
+    real builder only reads the catalog (no quota snapshot, no registry state), so
+    there is nothing to fake. The name stays because many tests request it; they now
+    run against the real `fast`-slot chain (tests/unit/test_pv11a_chains.py asserts it)."""
+    yield
 
 
 # ---------------------------------------------------------------------------

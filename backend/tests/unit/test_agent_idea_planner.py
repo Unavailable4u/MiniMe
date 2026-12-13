@@ -139,7 +139,7 @@ class TestUserContent:
 
 
 # ---------------------------------------------------------------------------
-# 2. chain selection: build_fallback_chain() result vs FALLBACK_CHAIN
+# 2. chain selection: build_fallback_chain() result (PV-11a: no static FALLBACK_CHAIN left)
 # ---------------------------------------------------------------------------
 class TestChainSelection:
     def test_uses_dynamic_chain_when_it_returns_something(self, mock_llm):
@@ -154,25 +154,25 @@ class TestChainSelection:
         used_chain = mock_llm.mock.call_args.args[2]
         assert used_chain == dynamic_chain
 
-    def test_falls_back_to_static_chain_when_dynamic_chain_is_empty(self, mock_llm):
-        _fake_dynamic_chain(None)
+    def test_the_real_builder_gives_the_work_slot_chain_with_every_catalog_model(self, mock_llm):
+        """PV-11a: the static FALLBACK_CHAIN is gone (the builder never returns an
+        empty chain). Nothing is faked here: the chain idea_planner hands to
+        generate_text is the catalog's `work` chain for the role, all models once."""
+        from eo import model_catalog as mc
+        from eo.dynamic_chain import build_fallback_chain
         write(KEYS["original_idea"], "an app")
         mock_llm.set_json_response(
             {"features": ["f1"], "priorities": ["f1"], "target_feature": "f1", "cycle_goal": "g"}
         )
         idea_planner.run()
         used_chain = mock_llm.mock.call_args.args[2]
-        assert used_chain == idea_planner.FALLBACK_CHAIN
+        assert used_chain == build_fallback_chain("idea_planner")
+        assert mc.slot_for_role("idea_planner") == "work"
+        assert used_chain[0]["model"] == "openai/gpt-oss-120b"
+        assert sorted(step["model"] for step in used_chain) == sorted(spec["id"] for spec in mc.MODELS.values())
 
-    def test_falls_back_to_static_chain_when_dynamic_chain_is_empty_list(self, mock_llm):
-        _fake_dynamic_chain([])
-        write(KEYS["original_idea"], "an app")
-        mock_llm.set_json_response(
-            {"features": ["f1"], "priorities": ["f1"], "target_feature": "f1", "cycle_goal": "g"}
-        )
-        idea_planner.run()
-        used_chain = mock_llm.mock.call_args.args[2]
-        assert used_chain == idea_planner.FALLBACK_CHAIN
+    def test_there_is_no_static_fallback_chain_any_more(self):
+        assert not hasattr(idea_planner, "FALLBACK_CHAIN")
 
 
 # ---------------------------------------------------------------------------

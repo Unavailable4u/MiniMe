@@ -60,6 +60,7 @@ three other agents. Moved to CEREBRAS_API_KEY_4 -- not shared as a
 single-call fallback point by any other agent in the roster -- so
 Responder's own outage domain is now genuinely independent of theirs.
 """
+import logging
 import os
 import sys
 
@@ -68,12 +69,36 @@ from eo import conversation_memory  # NEW — Part 23 fix
 from eo.user_profile import default_format_hint  # NEW — Patch B5
 from utils.llm_client import generate_text
 
-# Quota-reality fix, §4 (2026-07-30): GitHub Models retired in full --
-# its fallback step is removed here, not replaced.
-CHAIN = [
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "EO_INSPECTOR_GROQ_KEY_1"},
-    {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "EO_INSPECTOR_GROQ_KEY_1"},
-]
+# PV-11a: the Responder's chain is the `fast` slot's chain for the role
+# "responder" (eo/model_catalog.py ROLE_TO_SLOT), built when it is needed, never
+# at import: eo.dynamic_chain imports the registry, which imports this package.
+# It replaces the shared EO_INSPECTOR_GROQ_KEY_1 steps and the OPENROUTER_API_KEY_4
+# third hop. Still registry-free by design (Part 5.1, tier 0 never touches
+# Upstash): building a chain reads the catalog and the environment only.
+#
+# key_override (a Panel hire, or a caller's choice) is a PREFERENCE (PD-11): the
+# name, old or new, is resolved to a catalog key and its step goes first; every
+# other model still follows, so no override can leave the Responder without a
+# fallback. A name that is not a key at all is ignored with a log line: the old
+# code passed any string through, and tier 0 must not start failing on a hint.
+def _chain(key_override=None) -> list:
+    from eo import model_catalog
+    from eo.dynamic_chain import build_fallback_chain, chain_step_for  # deferred: see the note above
+
+    chain = build_fallback_chain("responder")
+    name = key_override[0] if isinstance(key_override, list) and key_override else key_override
+    if not name or not isinstance(name, str):
+        return chain
+    slot = model_catalog.slot_for_role("responder")
+    try:
+        preferred = dict(chain_step_for(model_catalog.resolve_legacy_key_env(name, slot=slot)))
+    except KeyError:
+        logging.getLogger(__name__).warning("responder: key_override %r is not a known key; ignoring it", name)
+        return chain
+    preferred["effort_class"] = model_catalog.effort_class(slot, "responder")
+    return [preferred] + [step for step in chain
+                          if (step["provider"], step["model"]) != (preferred["provider"], preferred["model"])]
+
 
 SYSTEM_PROMPT = """You are a fast, direct assistant answering a single trivial \
 question or request inside a larger build system. You are not the build \
@@ -150,44 +175,7 @@ def run(task_text: str = None, key_override=None, session_id: str = None, path: 
             "state to fall back on (Part 5.1)."
         )
 
-    if key_override is None:
-        primary_key_env = "EO_INSPECTOR_GROQ_KEY_1"
-    elif isinstance(key_override, list):
-        primary_key_env = key_override[0]
-    else:
-        primary_key_env = key_override
-
-    # Quota-reality fix, §4 (2026-07-30): GitHub Models retired in full --
-    # its fallback step is removed here, not replaced.
-    #
-    # 2026-08-12 fix: that left primary_key_env as the only step, with no
-    # real fallback -- and by default primary_key_env is
-    # EO_INSPECTOR_GROQ_KEY_1, shared with eo/inspector.py's own primary
-    # step. A hardcoded, genuinely different provider is appended below
-    # (own account, own infrastructure) so an outage on the shared Groq
-    # account doesn't take Responder down the way it used to; key_override
-    # (above) only ever affects the primary step, same as before.
-    #
-    # Patch 8.7 fix: was CEREBRAS_API_KEY_1 -- the single most shared
-    # Cerebras account in the roster (see docstring above). Moved to its
-    # own dedicated CEREBRAS_API_KEY_4 so a cooldown on _1 (which still
-    # takes out idea_planner.py/prompt_writer_lean.py/
-    # reviewer_fixer_lean.py at once) doesn't also take Responder with it.
-    #
-    # OR-3c (reliability_overhaul_plan.md): Cerebras retired to a paid
-    # tier (see OR-2's .env.example note) -- was CEREBRAS_API_KEY_4,
-    # "openrouter/free" now (not a pinned model slug -- see
-    # utils/llm_client.py's OPENROUTER_BASE_URL comment). Responder is
-    # registry-free by design (Part 5.1 -- tier 0 never touches Upstash),
-    # so unlike the other OR-3c files this step was never gated behind
-    # build_fallback_chain() at all -- it's a real, regularly-reachable
-    # 3rd hop whenever the shared EO_INSPECTOR_GROQ_KEY_1 primary/2nd
-    # steps both fail, not an occasional-overflow last resort.
-    chain = [
-        {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": primary_key_env},
-        {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": primary_key_env},
-        {"provider": "openrouter", "model": "openrouter/free", "key_env": "OPENROUTER_API_KEY_4"},
-    ]
+    chain = _chain(key_override)   # PV-11a: the fast slot's chain; key_override is a preference
 
     conv_context = conversation_memory.get_full_context(session_id)   # NEW — Part 23 fix
     user_content = task_text

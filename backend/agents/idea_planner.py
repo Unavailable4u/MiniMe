@@ -10,37 +10,11 @@ from utils.llm_client import DROPPABLE_CONTEXT_MARKER, generate_text
 
 load_dotenv()
 
-# FALLBACK_CHAIN: last-resort static chain, used ONLY if
-# eo/dynamic_chain.py's build_fallback_chain() below returns nothing at
-# all (every registered account excluded/cooling down at once -- should
-# be very rare). This used to be the ONLY chain this module ever tried
-# (module-level CHAIN, both Groq steps AND the Cerebras step all pinned
-# to one hardcoded account each -- CEREBRAS_API_KEY_1 in particular was
-# quietly shared with deploy_config_writer.py, dataset_analyst.py,
-# output_organizer.py, responder.py, prompt_writer_lean.py, and
-# reviewer_fixer_lean.py, so one cooldown on that single account took
-# out this agent's Cerebras fallback step along with all of theirs at
-# once -- see backend/eo/agent_dependencies.py-adjacent Patch 8 audit).
-# "idea_planner" is already tagged in eo/registry.py's
-# AGENT_CAPABILITIES (GROQ_API_KEY/_10/_11/_12's natural_roles), so
-# build_fallback_chain() below gets a real, live, quota-ranked,
-# cooldown-aware chain to build from -- no registry changes needed for
-# this agent specifically. Kept here as the literal fallback of last
-# resort, same model/key choices as before (see run()'s real call site
-# for the fix).
-FALLBACK_CHAIN = [
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY"},
-    {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY"},
-    # OR-3c (reliability_overhaul_plan.md): Cerebras retired to a paid
-    # tier (see OR-2's .env.example note) -- was CEREBRAS_API_KEY_1,
-    # "openrouter/free" now (not a pinned model slug -- see
-    # utils/llm_client.py's OPENROUTER_BASE_URL comment). "idea_planner"
-    # IS tagged in AGENT_CAPABILITIES (GROQ keys), so build_fallback_chain()
-    # normally succeeds and this really is the rare last-resort step this
-    # docstring describes -- low-traffic, but still real Cerebras spend
-    # whenever every registered account is cooling down at once.
-    {"provider": "openrouter", "model": "openrouter/free", "key_env": "OPENROUTER_API_KEY_1"},
-]
+# PV-11a: this module no longer carries a static last-resort chain. The chain is
+# built when it is needed by eo.dynamic_chain.build_fallback_chain("idea_planner")
+# (the `work` slot's models, then every other catalog model), and that call
+# never returns an empty chain, so there is nothing left for a literal to back
+# up. The old chain named Groq, OpenRouter and Mistral keys that no longer exist.
 
 SYSTEM_PROMPT = """You are the product planner for an autonomous build loop.
 Given the original idea, any prior report, and the current feature_status,
@@ -103,7 +77,7 @@ def run(session_id: str = None, domain: str = None):
     # that pinned every step (including the one Cerebras step) to one
     # hardcoded account with nothing to fall back to.
     from eo.dynamic_chain import build_fallback_chain
-    chain = build_fallback_chain("idea_planner") or FALLBACK_CHAIN
+    chain = build_fallback_chain("idea_planner")  # PV-11a: never empty, no static fallback
 
     raw_text = generate_text(SYSTEM_PROMPT, user_content, chain, agent_name="Idea Planner",
                               session_id=session_id, domain=domain)

@@ -194,9 +194,23 @@ LONG_PROMPT_EST_TOKENS = 75_000
 # tokens, and cache reads and writes count toward it (guide 4.3).
 ANTHROPIC_PROMPT_BILLING_THRESHOLD = 100_000
 
-# Role name -> slot. Empty on purpose: PV-11 fills it as it moves each agent
-# off its hardcoded chain. Roles missing here run on DEFAULT_SLOT.
-ROLE_TO_SLOT: dict = {}
+# Role name -> slot. PV-11 fills it as it moves each agent off its hardcoded
+# chain (one batch per commit, guide PV-11). Roles missing here run on
+# DEFAULT_SLOT with one warning.
+ROLE_TO_SLOT: dict = {
+    # PV-11a, intake and routing
+    "sga": "fast",
+    "inspector": "fast",
+    "responder": "fast",
+    "prompt_writer": "fast",
+    "prompt_writer_lean": "fast",
+    "output_organizer": "fast",
+    "fact_summarizer": "fast",
+    "idea_planner": "work",
+    "panel_member_b": "work",
+    "panel_member_c": "work",
+    "panel_brief_writer": "work",
+}
 
 # ---------------------------------------------------------------------------
 # Reasoning effort (guide 4.5). Data and pure functions. PV-08 wired it into
@@ -227,11 +241,15 @@ SLOT_EFFORT_CLASS = {
     "vote-b": "heavy",
     "vote-c": "heavy",
 }
-# Overrides by role name. Empty on purpose: the guide recommends marking the
-# Panel `heavy`, but the Panel names its calls with free-form agent_name
-# strings ("EO Panel (<label>)"), not role keys, so PV-08/PV-11 add the entry
-# once the real role key is known.
-ROLE_EFFORT_CLASS: dict = {}
+# Overrides by role name. The guide marks eo/panel.py `heavy` ("plan quality
+# decides the whole run"). The Panel's calls are still labelled with free-form
+# agent_name strings ("EO Panel (<label>)"), but since PV-11a each one is built
+# from a real role key, which is what this table is keyed by.
+ROLE_EFFORT_CLASS: dict = {
+    "panel_member_b": "heavy",
+    "panel_member_c": "heavy",
+    "panel_brief_writer": "heavy",
+}
 
 # Abstract level -> the provider's own parameter value (guide 4.5).
 # Groq's gpt-oss accepts only low/medium/high (there is no "none"); Gemini

@@ -23,6 +23,8 @@ builds and passes to it, not on real LLM behavior.
 import pytest
 
 from agents import responder
+from eo.dynamic_chain import build_fallback_chain
+from eo.model_catalog import MODELS
 
 # ---------------------------------------------------------------------------
 # 1. task_text is mandatory
@@ -47,43 +49,71 @@ class TestTaskTextRequired:
 # ---------------------------------------------------------------------------
 
 class TestKeyOverrideResolution:
-    def test_default_uses_eo_inspector_groq_key_1(self, mock_llm):
+    """PV-11a: the Responder's chain is the catalog's `fast` chain for the role
+    "responder" (all four models, gpt-oss-20b first). key_override is a
+    PREFERENCE: that key's step goes first and every other model still follows."""
+
+    @staticmethod
+    def _models(chain):
+        return [step["model"] for step in chain]
+
+    def test_default_is_the_fast_slot_chain(self, mock_llm):
         mock_llm.set_response("an answer")
         responder.run(task_text="what is 2+2?")
         chain = mock_llm.mock.call_args.kwargs["chain"]
-        assert chain[0]["key_env"] == "EO_INSPECTOR_GROQ_KEY_1"
-        assert chain[1]["key_env"] == "EO_INSPECTOR_GROQ_KEY_1"
+        assert chain == build_fallback_chain("responder")
+        assert chain[0]["model"] == "openai/gpt-oss-20b"
+        assert chain[0]["key_env"] == "PROD_GROQ_20B_KEY_1"
 
-    def test_string_override_becomes_primary_key(self, mock_llm):
+    def test_string_override_becomes_the_preferred_first_step(self, mock_llm):
         mock_llm.set_response("an answer")
-        responder.run(task_text="what is 2+2?", key_override="SOME_OTHER_KEY")
+        responder.run(task_text="what is 2+2?", key_override="PROD_ANTHROPIC_KEY_1")
         chain = mock_llm.mock.call_args.kwargs["chain"]
-        assert chain[0]["key_env"] == "SOME_OTHER_KEY"
-        assert chain[1]["key_env"] == "SOME_OTHER_KEY"
+        assert (chain[0]["model"], chain[0]["key_env"]) == ("claude-haiku-5-5", "PROD_ANTHROPIC_KEY_1")
+        assert chain[0]["effort_class"] == "light"        # the role's class, not the pool's default
+
+    def test_an_old_key_name_is_resolved_to_the_key_it_now_means(self, mock_llm):
+        mock_llm.set_response("an answer")
+        responder.run(task_text="what is 2+2?", key_override="GEMINI_API_KEY_14")
+        chain = mock_llm.mock.call_args.kwargs["chain"]
+        assert (chain[0]["model"], chain[0]["key_env"]) == ("gemini-3.1-flash-lite", "PROD_GEMINI_KEY_1")
 
     def test_list_override_uses_only_first_entry(self, mock_llm):
         mock_llm.set_response("an answer")
-        responder.run(task_text="what is 2+2?", key_override=["KEY_A", "KEY_B", "KEY_C"])
+        responder.run(task_text="what is 2+2?",
+                      key_override=["PROD_GEMINI_KEY_1", "PROD_ANTHROPIC_KEY_1", "PROD_GROQ_120B_KEY_1"])
         chain = mock_llm.mock.call_args.kwargs["chain"]
-        assert chain[0]["key_env"] == "KEY_A"
-        assert chain[1]["key_env"] == "KEY_A"
-        # KEY_B/KEY_C are dropped entirely, not appended anywhere in the chain
-        assert all(step["key_env"] != "KEY_B" for step in chain)
-        assert all(step["key_env"] != "KEY_C" for step in chain)
+        assert chain[0]["key_env"] == "PROD_GEMINI_KEY_1"
+        # the others are not promoted: the rest of the chain is the slot's own order
+        assert self._models(chain[1:]) == [m for m in self._models(build_fallback_chain("responder"))
+                                           if m != "gemini-3.1-flash-lite"]
 
-    def test_fallback_step_is_unaffected_by_key_override(self, mock_llm):
+    def test_the_override_never_removes_a_fallback(self, mock_llm):
+        """Was: the fallback step is unaffected by key_override. Every catalog model is
+        still in the chain exactly once, whichever one the override prefers."""
         mock_llm.set_response("an answer")
-        responder.run(task_text="what is 2+2?", key_override="SOME_OTHER_KEY")
+        responder.run(task_text="what is 2+2?", key_override="PROD_GROQ_120B_KEY_1")
         chain = mock_llm.mock.call_args.kwargs["chain"]
-        fallback = chain[-1]
-        assert fallback["provider"] == "openrouter"
-        assert fallback["key_env"] == "OPENROUTER_API_KEY_4"
+        assert sorted(self._models(chain)) == sorted(spec["id"] for spec in MODELS.values())
+        assert len(self._models(chain)) == len(set(self._models(chain)))
 
-    def test_chain_has_exactly_three_steps(self, mock_llm):
+    @pytest.mark.parametrize("odd", ["SOME_OTHER_KEY", "", [], ["NOPE"], 7, "PERPLEXITY_API_KEY"])
+    def test_a_name_that_is_not_a_key_is_ignored_not_fatal(self, mock_llm, odd):
+        """The old code passed any string through; tier 0 must not start raising."""
+        mock_llm.set_response("an answer")
+        responder.run(task_text="what is 2+2?", key_override=odd)
+        chain = mock_llm.mock.call_args.kwargs["chain"]
+        assert chain == build_fallback_chain("responder")
+
+    def test_chain_has_one_step_per_catalog_model(self, mock_llm):
+        """Was: exactly three steps. Now the whole tail rule: four models."""
         mock_llm.set_response("an answer")
         responder.run(task_text="what is 2+2?")
         chain = mock_llm.mock.call_args.kwargs["chain"]
-        assert len(chain) == 3
+        assert len(chain) == len(MODELS) == 4
+
+    def test_there_is_no_module_level_chain_constant(self):
+        assert not hasattr(responder, "CHAIN")
 
 
 # ---------------------------------------------------------------------------

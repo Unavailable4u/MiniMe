@@ -63,42 +63,11 @@ from eo.result_render import render_agent_result
 from eo.tracing import TRACING_ENABLED, get_tracer
 from utils.llm_client import generate_text, stream_completion
 
-# FALLBACK_CHAIN: last-resort static chain, used ONLY if
-# eo/dynamic_chain.py's build_fallback_chain() comes back empty (every
-# registered account excluded/cooling down at once -- should be very
-# rare). Same reasoning-role chain shape as agents/deploy_config_writer.py
-# / agents/prompt_writer.py -- a planning/reasoning call, not a tight,
-# latency-sensitive one, so a 3-step chain (vs. those two modules' 2)
-# is worth the extra resilience: this call sits at the very end of an
-# already-completed multi-agent run, so a account exhausted deep enough
-# to need a third hop is far more likely after every other role in the
-# run already made its own calls first.
-FALLBACK_CHAIN = [
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY"},
-    {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY"},
-    # OR-3c (reliability_overhaul_plan.md): Cerebras retired to a paid
-    # tier (see OR-2's .env.example note) -- was CEREBRAS_API_KEY_1,
-    # "openrouter/free" now (not a pinned model slug -- see
-    # utils/llm_client.py's OPENROUTER_BASE_URL comment). Note this one
-    # is NOT a rarely-hit last resort like the other OR-3c files: no key
-    # in eo/registry.py's AGENT_CAPABILITIES is tagged with the
-    # "output_organizer" role, so build_fallback_chain("output_organizer")
-    # below always returns empty and FALLBACK_CHAIN is the ONLY chain
-    # this file ever actually uses -- this step carried real, regular
-    # Cerebras traffic, not occasional overflow. Also: this file's own
-    # stream_completion() call site is covered by the streaming guard
-    # (reliability_overhaul_plan.md Priority 3), confirmed done, so this
-    # migration doesn't reintroduce the empty-output/reasoning bug in the
-    # streaming path either.
-    {"provider": "openrouter", "model": "openrouter/free", "key_env": "OPENROUTER_API_KEY_1"},
-    # Env-audit fix: the account is named MISTRAL_API_KEY (bare, "account 1"
-    # per .env.example's own comment), not MISTRAL_API_KEY_1 -- that name
-    # was never provisioned, so this third fallback step always resolved
-    # to None and silently failed. Harmless today only because this
-    # module isn't wired into api/task_runner.py yet (see docstring); the
-    # bug was caught here before that wiring landed.
-    {"provider": "mistral", "model": "mistral-large-latest", "key_env": "MISTRAL_API_KEY"},#gitleaks:allow
-]
+# PV-11a: this module no longer carries a static last-resort chain. The chain is
+# built when it is needed by eo.dynamic_chain.build_fallback_chain("output_organizer")
+# (the `fast` slot's models, then every other catalog model), and that call
+# never returns an empty chain, so there is nothing left for a literal to back
+# up. The old chain named Groq, OpenRouter and Mistral keys that no longer exist.
 
 SYSTEM_PROMPT = """You are the final-answer organizer for an autonomous multi-agent
 pipeline. Several independent agent roles just finished working on one user
@@ -262,7 +231,7 @@ def organize_final_answer(role_outputs: dict, user_request: str, final_role: str
     # spread across providers -- replaces FALLBACK_CHAIN's single shared
     # Cerebras key with no fallback.
     from eo.dynamic_chain import build_fallback_chain
-    chain = build_fallback_chain("output_organizer") or FALLBACK_CHAIN
+    chain = build_fallback_chain("output_organizer")  # PV-11a: never empty, no static fallback
 
     with _open_organizer_span(session_id, user_content) as _span:
         raw_response = generate_text(
@@ -334,7 +303,7 @@ async def organize_final_answer_stream(role_outputs: dict, user_request: str, fi
     # Patch 8.5: deferred import, same reasoning as
     # organize_final_answer()'s call site above.
     from eo.dynamic_chain import build_fallback_chain
-    chain = build_fallback_chain("output_organizer") or FALLBACK_CHAIN
+    chain = build_fallback_chain("output_organizer")  # PV-11a: never empty, no static fallback
 
     with _open_organizer_span(session_id, user_content) as _span:
         _chunks = [] if _span is not None else None

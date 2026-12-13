@@ -471,9 +471,9 @@ def check_content_safety(text: str, label: str = "") -> tuple[bool, str]:
 
     Migrated off openai/gpt-oss-safeguard-20b (Groq) to a local Laya
     `noul` call (Laya migration audit, 2026-09-27) -- see
-    eo/laya_gate.py. No GROQ_API_KEY / network round trip needed any
+    eo/laya_gate.py. No provider key / network round trip needed any
     more; Laya unavailable (package missing, checkpoint failed to load)
-    fails open to "safe", the same posture a missing GROQ_API_KEY used
+    fails open to "safe", the same posture a missing provider key used
     to get here.
     """
     if not text or not text.strip():
@@ -489,7 +489,7 @@ def check_content_safety(text: str, label: str = "") -> tuple[bool, str]:
                 # This chunk couldn't be scored (laya_gate already
                 # logged why) -- keep going; if EVERY chunk fails the
                 # text is treated as safe, same fail-open posture as the
-                # old missing-GROQ_API_KEY / classifier-error paths.
+                # old missing-provider-key / classifier-error paths.
                 continue
             p_unsafe = result["answers"]["unsafe"]["noul"]
             worst = p_unsafe if worst is None else max(worst, p_unsafe)

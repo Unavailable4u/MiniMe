@@ -215,24 +215,20 @@ def _requests_plan_tab_roles(task_text: str) -> list:
     return roles
 
 
-CHAIN = [
-    # Quota-reality fix, §3: qwen/qwen3-32b -> qwen/qwen3.6-27b (the old
-    # model isn't in Groq's current live free-tier model table, confirmed
-    # 2026-07-30 -- see agents/test_writer.py's matching fix for the same
-    # swap). This chain runs on EVERY incoming task, so this was the
-    # highest-traffic of the 3 call sites using the retired model.
-    {"provider": "groq", "model": "qwen/qwen3.8-27b", "key_env": "EO_INSPECTOR_GROQ_KEY_1", "max_tokens": 3000},
-    {"provider": "groq", "model": "qwen/qwen3.8-27b", "key_env": "EO_INSPECTOR_GROQ_KEY_2", "max_tokens": 3000},
-    # Gemini/Mistral/HF rollout, Patch 6 (§4b/§6): dedicated fallback-only
-    # accounts, not shared with any other agent's chain -- see module
-    # docstring for why this doesn't reopen the isolation gap the original
-    # Gemini exclusion was protecting against.
-    {"provider": "gemini", "model": "gemini-3.6-flash", "key_env": "GEMINI_API_KEY_10", "max_tokens": 3000},
-    {"provider": "gemini", "model": "gemini-3.6-flash", "key_env": "GEMINI_API_KEY_11", "max_tokens": 3000},
-    # Quota-reality fix, §4 (2026-07-30): GitHub Models retired in full --
-    # its last-resort step is removed here, not replaced. This role keeps
-    # the Groq x2 -> Gemini x2 redundancy above (still every task, tier 0).
-]
+# PV-11a: the Inspector's chain is the `fast` slot's chain for the role
+# "inspector" (eo/model_catalog.py ROLE_TO_SLOT), built when it is needed, never
+# at import: eo.dynamic_chain imports the registry, which imports this package.
+# It replaces two dedicated Groq accounts and two Gemini accounts (the
+# EO_INSPECTOR_GROQ_KEY_n and GEMINI_API_KEY_n steps); the per-step token budget
+# below is unchanged, and the key balancer (PV-14) now chooses the key.
+INSPECTOR_MAX_TOKENS = 3000
+
+
+def _chain() -> list:
+    from eo.dynamic_chain import build_fallback_chain  # deferred: see the note above
+    return [{**step, "max_tokens": INSPECTOR_MAX_TOKENS} for step in build_fallback_chain("inspector")]
+
+
 # Root-cause audit fix, Fix 4 (2026-08-27): every step above got an
 # explicit max_tokens (always preferred over any model-based default --
 # see llm_client._max_tokens_for()'s docstring) instead of falling
@@ -446,7 +442,7 @@ def _validate(parsed: dict) -> dict:
 def classify(task_text: str, context: str = None, session_id: str = None) -> dict:
     """
     Classifies `task_text`. Returns the Part 3 output schema dict.
-    Raises RuntimeError if every step in CHAIN is exhausted (matches
+    Raises RuntimeError if every step in _chain() is exhausted (matches
     utils.llm_client.generate_text's existing contract), or ValueError if
     a response came back but failed schema validation (a prompt/parsing
     problem — deliberately NOT retried onto the next provider, per
@@ -585,7 +581,7 @@ def classify(task_text: str, context: str = None, session_id: str = None) -> dic
         raw = generate_text(
             system_prompt=SYSTEM_PROMPT,
             user_content=user_content,
-            chain=CHAIN,
+            chain=_chain(),
             agent_name="Inspector",
             # Fix C's continuation handoff is built for prose/code -- a
             # reasoning model truncated mid-<think> just finishes its

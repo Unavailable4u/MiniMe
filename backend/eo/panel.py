@@ -53,69 +53,31 @@ from eo.structure import PATH_TO_TIER, TIER_TO_PATH, build_reference_structure_a
 from relay.emitter import emit_event
 from utils.llm_client import generate_text
 
-MEMBER_B_CHAIN = [
-    # OR-3f: Cerebras -> OpenRouter. Was EO_PANEL_CEREBRAS_KEY -- see
-    # eo/registry.py's matching rename. Honest tradeoff worth flagging,
-    # not hidden by this comment: Member B's whole job is to be a
-    # genuinely distinct model lineage from Member A/C's own providers.
-    # "openrouter/free" is a shared auto-router across whatever's on
-    # OpenRouter's free roster right now, same as every other OR-3
-    # agent's chain in this codebase -- it's no longer guaranteed to be a
-    # SPECIFIC different model family the way a dedicated Cerebras account
-    # was. The account itself is still isolated (its own key, its own
-    # quota), so it still won't queue behind other agents' bursts; it's
-    # the "distinct lineage" guarantee specifically that's now
-    # probabilistic rather than certain. Revisit if Member B's vote
-    # quality is ever suspected to have dropped.
-    {"provider": "openrouter", "model": "openrouter/free", "key_env": "EO_PANEL_OPENROUTER_KEY"},
-    # Env-audit follow-up: EO_PANEL_CLOUDFLARE_ACCOUNT_ID/API_TOKEN were
-    # provisioned back when the blueprint's original Member B plan was
-    # Cloudflare Workers AI (@cf/meta/llama-3.1-8b-instruct — see this
-    # module's own docstring for why Cerebras was substituted in as the
-    # primary instead). The Cloudflare account was never decommissioned
-    # and the credentials are real, so rather than let them sit idle
-    # they're wired in here as Member B's fallback -- this also closes a
-    # real single-point-of-failure gap the chain had (one step, one
-    # account, no fallback at all for an escalation-only vote that's
-    # supposed to represent a genuinely distinct model lineage).
-    {"provider": "cloudflare", "model": "@cf/meta/llama-3.1-8b-instruct",
-     "account_id_env": "EO_PANEL_CLOUDFLARE_ACCOUNT_ID", "token_env": "EO_PANEL_CLOUDFLARE_API_TOKEN"},
-    # GEMINI_API_KEY_7 was reserved in the .env.example Part 2 migration
-    # comments for exactly this slot ("-> EO_PANEL_CEREBRAS_KEY
-    # (panel_member_b): distinct model lineage, Gemini Pro") but never
-    # actually got wired into any chain -- confirmed zero other
-    # references in the codebase. Added here as the second fallback, per
-    # that original intent, EXCEPT for the model: utils/llm_client.py's
-    # own QUOTA_CONFIG deliberately omits gemini-3.1-pro/gemini-2.5-pro
-    # ("0/0 on the free tier (paid-only) ... will fail every time, not
-    # just on exhaustion") -- so "Gemini Pro" as originally planned would
-    # have been a guaranteed-broken fallback step. gemini-3.6-flash is
-    # the free-tier model every other Gemini chain in this codebase
-    # actually uses.
-    {"provider": "gemini", "model": "gemini-3.6-flash", "key_env": "GEMINI_API_KEY_7"},
-]
-# Quota-reality fix, §4: GitHub Models retired in full (2026-07-30) --
-# this chain was two GitHub steps on the SAME key (EO_PANEL_GITHUB_PAT),
-# so it was already single-point-of-failure even before retirement made
-# it a hard outage. MISTRAL_API_KEY_7 / GEMINI_API_KEY_9 were confirmed
-# (0 occurrences anywhere else in the repo) as the reserve keys
-# multi-provider-scaling-guide.md §3 held back for exactly this "distinct
-# model lineage" panel voice -- no new key needed. gemini-3.1-flash-lite's
-# real RPD is 500, comfortably enough for a once-per-task classification
-# vote.
-MEMBER_C_CHAIN = [
-    {"provider": "mistral", "model": "mistral-medium-latest", "key_env": "MISTRAL_API_KEY_7"},
-    # MISTRAL_API_KEY_6 was reserved by the same .env.example Part 2
-    # comment block as MISTRAL_API_KEY_7 above ("-> panel sibling:
-    # researcher / fact_checker (distinct lineage, alongside Gemini)")
-    # but MISTRAL_API_KEY_7 was the only one of the pair actually wired
-    # in -- confirmed zero other references to _6 anywhere in the repo.
-    # Added here as a same-provider fallback before dropping to the
-    # cross-provider Gemini step below, closing the gap flagged in the
-    # env audit.
-    {"provider": "mistral", "model": "mistral-medium-latest", "key_env": "MISTRAL_API_KEY_6"},
-    {"provider": "gemini", "model": "gemini-3.1-flash-lite", "key_env": "GEMINI_API_KEY_9"},
-]
+# PV-11a: the Panel's members no longer own accounts (EO_PANEL_OPENROUTER_KEY,
+# EO_PANEL_CLOUDFLARE_*, the reserved Gemini and Mistral keys). Each member's
+# chain is the `work` slot's chain for its own role (eo/model_catalog.py
+# ROLE_TO_SLOT), built when a vote is needed, never at import: eo.dynamic_chain
+# imports the registry, which imports this package. The key balancer (PV-14)
+# chooses the key.
+#
+# Honest trade-off, not hidden: Member B and Member C were chosen to be
+# distinct model lineages (a different provider each). Both now start on the
+# same model (the `work` slot's first), so that guarantee is gone until the
+# members are given their own slots; the catalog's `vote-b` / `vote-c` slots
+# (guide 4.1) are the one-line way to bring it back (see PATCHES.md, Notes PV-11a).
+def _member_chain(role: str) -> list:
+    from eo.dynamic_chain import build_fallback_chain  # deferred: see the note above
+    return build_fallback_chain(role)
+
+
+def _member_b_chain() -> list:
+    return _member_chain("panel_member_b")
+
+
+def _member_c_chain() -> list:
+    return _member_chain("panel_member_c")
+
+
 # Migration Part 26 §4c: PATH_TO_TIER / TIER_TO_PATH now come from
 # eo/structure.py (one shared definition) instead of being redefined here.
 # eo.inspector.classify()/_validate() emit "path" (Part 12), but every vote
@@ -378,8 +340,8 @@ def run_panel(task_text: str, draft: dict) -> dict:
     votes = {}
     with ThreadPoolExecutor(max_workers=2) as executor:
         futures = {
-            executor.submit(run_settings.carry(usage_context.bind(_get_member_vote)), "B", task_text, MEMBER_B_CHAIN): "B",
-            executor.submit(run_settings.carry(usage_context.bind(_get_member_vote)), "C", task_text, MEMBER_C_CHAIN): "C",
+            executor.submit(run_settings.carry(usage_context.bind(_get_member_vote)), "B", task_text, _member_b_chain()): "B",
+            executor.submit(run_settings.carry(usage_context.bind(_get_member_vote)), "C", task_text, _member_c_chain()): "C",
         }
         for future in as_completed(futures):
             label = futures[future]
@@ -394,37 +356,13 @@ def run_panel(task_text: str, draft: dict) -> dict:
 QUOTA_CUTOFF = 0.8   # matches the blueprint's 80% figure — the same threshold
                      # quota_sentinel.py already uses to fire quota_alert
 
-# Reuses the EXISTING EO_PANEL_OPENROUTER_KEY account (Part 2's Panel
-# Member B) — no new account provisioning needed for this beyond OR-3f's
-# migration of that account. Writing a new brief is an occasional single
-# call, not parallel worker traffic.
-BRIEF_WRITER_CHAIN = [
-    # OR-3f: Cerebras -> OpenRouter, same account/rationale as
-    # MEMBER_B_CHAIN above.
-    {"provider": "openrouter", "model": "openrouter/free", "key_env": "EO_PANEL_OPENROUTER_KEY"},
-    # Fallback fix: this chain used to be a single step on the SAME
-    # EO_PANEL_OPENROUTER_KEY account MEMBER_B_CHAIN above hammers on every
-    # escalation. When Member B's own traffic rate-limits that account,
-    # _set_cooldown() puts openrouter:EO_PANEL_OPENROUTER_KEY into cooldown --
-    # and because this chain had no other step, generate_text() below hit
-    # _is_cooling_down() straight away, `continue`d past the only entry,
-    # and fell out of the loop having never actually attempted a call. That
-    # left last_exc unset (it's only assigned inside the `except
-    # _TRANSIENT_ERRORS` branch, which never ran) and produced the
-    # confusing "All providers in fallback chain exhausted or unavailable.
-    # Last error: None" crash -- a single shared-account outage taking down
-    # role-brief writing for every in-flight task.
-    #
-    # Rather than provision new credentials for what the original comment
-    # already correctly notes is "an occasional single call, not parallel
-    # worker traffic", this reuses MEMBER_B_CHAIN's own already-wired
-    # fallback slots immediately above -- distinct provider, distinct
-    # accounts, so a Member-B-triggered cooldown on the Cerebras key no
-    # longer strands this chain too.
-    {"provider": "cloudflare", "model": "@cf/meta/llama-3.1-8b-instruct",
-     "account_id_env": "EO_PANEL_CLOUDFLARE_ACCOUNT_ID", "token_env": "EO_PANEL_CLOUDFLARE_API_TOKEN"},
-    {"provider": "gemini", "model": "gemini-3.6-flash", "key_env": "GEMINI_API_KEY_7"},
-]
+# PV-11a: writing a new role brief is an occasional single call. Its chain is
+# the `work` slot's chain for the role "panel_brief_writer" (the whole tail, so
+# a one-account outage can no longer leave it without a step, the failure the
+# old comment here described).
+def _brief_writer_chain() -> list:
+    return _member_chain("panel_brief_writer")
+
 
 BRIEF_WRITER_SYSTEM_PROMPT = """You write reusable role briefs for a multi-agent task-execution system. \
 Given a role name and the task that currently needs it, write a concise brief (2-4 sentences) describing \
@@ -449,7 +387,7 @@ def _get_or_write_role_prompt(role_name: str, task_text: str, session_id: str = 
         brief = generate_text(
             system_prompt=BRIEF_WRITER_SYSTEM_PROMPT,
             user_content=f"Role: {role_name}\nTask that currently needs it: {task_text}",
-            chain=BRIEF_WRITER_CHAIN,
+            chain=_brief_writer_chain(),
             agent_name="Panel (brief writer)",
             session_id=session_id,   # Part 8 §9 — without this, this call's usage
             tier=tier,                # never got logged or shown live, silently.

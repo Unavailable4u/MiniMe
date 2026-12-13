@@ -21,6 +21,8 @@ import json
 import pytest
 
 from agents import prompt_writer_lean
+from eo.dynamic_chain import build_fallback_chain
+from eo.model_catalog import MODELS, slot_for_role
 from memory.bus import KEYS, read, write
 
 # ---------------------------------------------------------------------------
@@ -73,38 +75,36 @@ class TestTaskTextSourcing:
 # 3. CHAIN composition
 # ---------------------------------------------------------------------------
 
+# 3. chain composition (PV-11a: from the catalog)
+# ---------------------------------------------------------------------------
+
 class TestChainComposition:
-    def test_chain_has_six_steps(self):
-        assert len(prompt_writer_lean.CHAIN) == 6
+    """PV-11a: the 6-step module CHAIN (two Groq, three OpenRouter, one Gemini step on
+    retired keys) is gone. run() asks the catalog for the role's chain, once per call."""
 
-    def test_first_two_steps_are_groq_on_the_shared_key(self):
-        assert prompt_writer_lean.CHAIN[0]["provider"] == "groq"
-        assert prompt_writer_lean.CHAIN[0]["key_env"] == "GROQ_API_KEY"
-        assert prompt_writer_lean.CHAIN[1]["provider"] == "groq"
-        assert prompt_writer_lean.CHAIN[1]["key_env"] == "GROQ_API_KEY"
-
-    def test_middle_three_steps_are_openrouter_on_independent_accounts(self):
-        openrouter_steps = prompt_writer_lean.CHAIN[2:5]
-        assert all(step["provider"] == "openrouter" for step in openrouter_steps)
-        key_envs = [step["key_env"] for step in openrouter_steps]
-        assert key_envs == ["OPENROUTER_API_KEY_1", "OPENROUTER_API_KEY_2", "OPENROUTER_API_KEY_3"]
-        # genuinely independent accounts, not the same key repeated
-        assert len(set(key_envs)) == 3
-
-    def test_last_step_is_gemini_as_the_final_provider_fallback(self):
-        last = prompt_writer_lean.CHAIN[-1]
-        assert last["provider"] == "gemini"
-        assert last["key_env"] == "GEMINI_API_KEY_1"
-
-    def test_run_passes_the_module_chain_when_dynamic_chain_is_empty(self, fake_bus, mock_llm, monkeypatch):
-        # run() asks eo.dynamic_chain.build_fallback_chain() first and
-        # only falls back to the static module CHAIN when that returns [].
-        monkeypatch.setattr("eo.dynamic_chain.build_fallback_chain", lambda role, *a, **k: [])
+    def test_the_real_chain_is_the_fast_slot_chain_with_every_catalog_model(self, fake_bus, mock_llm):
         mock_llm.set_json_response({"name": "m", "description": "d", "language": "python",
                                      "inputs": "i", "outputs": "o", "edge_cases": [], "constraints": []})
         prompt_writer_lean.run(task_text="do a thing")
         chain = mock_llm.mock.call_args.kwargs["chain"]
-        assert chain == prompt_writer_lean.CHAIN
+        assert chain == build_fallback_chain("prompt_writer_lean")
+        assert slot_for_role("prompt_writer_lean") == "fast"
+        assert chain[0]["model"] == "openai/gpt-oss-20b"
+        assert sorted(step["model"] for step in chain) == sorted(spec["id"] for spec in MODELS.values())
+        # more than one provider, so one provider outage cannot empty the chain
+        assert len({step["provider"] for step in chain}) >= 2
+
+    def test_no_step_names_a_retired_account(self, fake_bus, mock_llm):
+        mock_llm.set_json_response({"name": "m", "description": "d", "language": "python",
+                                     "inputs": "i", "outputs": "o", "edge_cases": [], "constraints": []})
+        prompt_writer_lean.run(task_text="do a thing")
+        chain = mock_llm.mock.call_args.kwargs["chain"]
+        assert all(step["key_env"].startswith("PROD_") for step in chain)
+        assert {step["provider"] for step in chain} <= {"groq", "gemini", "anthropic"}
+
+    def test_there_are_no_module_level_chain_constants(self):
+        for name in ("CHAIN", "OPENROUTER_MODEL", "OPENROUTER_KEYS"):
+            assert not hasattr(prompt_writer_lean, name), name
 
     def test_run_prefers_the_dynamic_chain_for_its_own_role(self, fake_bus, mock_llm, monkeypatch):
         dynamic = [{"provider": "groq", "model": "m", "key_env": "GROQ_API_KEY"}]
