@@ -117,7 +117,7 @@ ndg-httpsclient==0.5.1
 # supports 3.11, and is the smallest change that unblocks CI without
 # touching the Python version pin (which may have its own reasons to
 # stay on 3.11 -- not investigated here, out of scope for this fix).
-numpy==2.4.6
+numpy==2.5.4
 onnxruntime==1.27.0
 openai==2.44.0
 openpyxl==3.1.5
