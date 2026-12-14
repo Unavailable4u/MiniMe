@@ -284,6 +284,22 @@ class Outcome:
         return json.loads(self.out)
 
 
+# The waits below are SAFETY NETS, not behaviour under test.  A healthy run never waits for them (the fake server
+# answers within milliseconds), so a large value costs nothing; it only decides how long a genuinely hung server is
+# tolerated.  They used to be 3 s (opening handshake) and 5 s (connect, request, reconnect), and that was too tight for a
+# loaded CI runner: the fake server runs in a thread of this same process, and when that thread is starved for a few
+# seconds the client gives up on the opening handshake (the server then logs "opening handshake failed ... no close frame
+# received or sent"), the retry budget runs out, and the run ends with ``unreachable`` / exit 1 instead of the outcome the
+# test is about.  That was seen once in CI on Python 3.14 (test_an_exception_or_a_malformed_answer_from_the_policy_is_a_denial,
+# one of seven parameters; the rest of the suite and Python 3.11 passed).  A test that WANTS a timeout to fire passes a
+# short value of its own (test_headless_exit_codes.py does: connect_timeout_s=0.5, reconnect_give_up_s=0.4), and
+# call_headless(..., connect_timeout_s=..., link_options=...) overrides these as before.
+HANDSHAKE_TIMEOUT_S = 20.0
+REQUEST_TIMEOUT_S = 20.0
+CONNECT_TIMEOUT_S = 30.0
+RECONNECT_GIVE_UP_S = 30.0
+
+
 def fast_link_options(cred) -> dict:
     """Options for the real DeviceLink so that tests are quick and deterministic."""
     from m2c.link import BackoffPolicy
@@ -291,8 +307,8 @@ def fast_link_options(cred) -> dict:
     return dict(
         credential_loader=lambda: cred,
         keepalive_interval_s=None,
-        handshake_timeout_s=3.0,
-        request_timeout_s=5.0,
+        handshake_timeout_s=HANDSHAKE_TIMEOUT_S,
+        request_timeout_s=REQUEST_TIMEOUT_S,
         close_timeout_s=1.0,
         backoff=BackoffPolicy(base_s=0.01, factor=1.0, cap_s=0.01, stable_after_s=0.0),
     )
@@ -309,10 +325,10 @@ def call_headless(srv: ThreadedServer | None, task: str = "do the thing", *, mod
         stdin=stdin,
         credential_loader=lambda: cred,
         link_options=fast_link_options(cred),
-        connect_timeout_s=5.0,
+        connect_timeout_s=CONNECT_TIMEOUT_S,
         settle_s=0.0,
         cancel_wait_s=2.0,
-        reconnect_give_up_s=5.0,
+        reconnect_give_up_s=RECONNECT_GIVE_UP_S,
         project_path=str(Path.cwd()),
     )
     defaults.update(kwargs)

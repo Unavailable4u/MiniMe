@@ -67,8 +67,9 @@ EXPECTED = {
     # part_price_finder: TASK via hardware_speccer's run_gated pool (scope is
     # carried by eo/concurrency_gate.py), but ALSO called directly by
     # api/routes/workspace_data.py's price-refresh route, which has no owner in
-    # scope -> that path meters as 'system'. KNOWN GAP.
-    "agents/part_price_finder.py": (4, SYSTEM),
+    # scope -> that path meters as 'system'. KNOWN GAP. (PV-11d: 4 -> 2; the two
+    # retry calls of the OpenRouter safety-verdict workaround are gone.)
+    "agents/part_price_finder.py": (2, SYSTEM),
     # --- eo/ helpers called from the task path ----------------------------
     "eo/conversation_memory.py": (1, TASK),
     "eo/fact_summarizer.py": (1, TASK),

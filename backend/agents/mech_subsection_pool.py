@@ -199,13 +199,12 @@ def _generate_relative_placement(part_placement: dict, mount_placement: dict,
         payload["previous_attempt_failed_because"] = violation_issue
     user_content = json.dumps(payload)
 
-    # OR-3e: Cerebras -> OpenRouter -- key_env is resolved by
-    # eo/worker_pool.py's _select_workers_for_role() against
-    # eo/registry.py's AGENT_CAPABILITIES, which now hands out
-    # OPENROUTER_API_KEY_N/OPENROUTER_RESERVE_N accounts for this role tag
-    # (mech_subsection) instead of CEREBRAS_*. "openrouter/free" is
-    # OpenRouter's own auto-router, not a pinned model slug.
-    chain = [{"provider": "openrouter", "model": "openrouter/free", "key_env": key_env}]
+    # PV-11d: key_env comes from eo/worker_pool.py's _select_workers_for_role()
+    # (or a Panel key_override) and is a PREFERENCE (PD-11): the chain is the
+    # catalog's chain for the role "mech_subsection", with the model that key serves first.
+    # Deferred import: eo.dynamic_chain imports eo.registry, which imports this module.
+    from eo.dynamic_chain import build_fallback_chain_preferring
+    chain = build_fallback_chain_preferring(ROLE_TAG, key_env)
 
     try:
         raw = generate_text(

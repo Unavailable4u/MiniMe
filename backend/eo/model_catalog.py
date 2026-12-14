@@ -234,6 +234,18 @@ ROLE_TO_SLOT: dict = {
     "security_reviewer": "code",
     "performance_reviewer": "code",
     "dependency_mapper": "code",
+    # PV-11d, hardware. hardware_speccer is on work, not fast: its parts list
+    # and wiring are large strict-JSON answers (it is the sibling of the
+    # diagrammers, which are on work). The estimators and the price extractor
+    # each give one short answer.
+    "part_price_finder": "fast",
+    "hardware_speccer": "work",
+    "mech_mass": "fast",
+    "mech_motion": "fast",
+    "mech_thermal": "fast",
+    "mech_primitive": "fast",
+    "mech_section": "fast",
+    "mech_subsection": "fast",
 }
 
 # ---------------------------------------------------------------------------

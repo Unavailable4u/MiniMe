@@ -203,17 +203,9 @@ def lookup_motion(generic_name: str) -> dict | None:
 # wiring, not this patch) after that lookup has already missed, never
 # unconditionally alongside it.
 
-# Last-resort static chain, used ONLY if eo/dynamic_chain.py's
-# build_fallback_chain() comes back empty (every registered account
-# excluded/cooling down at once -- should be very rare). Same
-# belt-and-suspenders shape and same first-model pin as
-# eo/device_archetype.py's own FALLBACK_CHAIN (see that module's own
-# comment for the full reasoning) -- one entry is enough here for the
-# same reason it's enough there: this is a single short per-part
-# classification, not a multi-thousand-token spec generation.
-FALLBACK_CHAIN = [
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY", "timeout": 30},
-]
+# PV-11d: the call below takes the catalog's chain for the role "mech_motion"
+# (eo/model_catalog.py ROLE_TO_SLOT: the fast slot, because this is one short
+# per-part answer), built when it is needed, never at import.
 
 # Sentinel the prompt asks for when the model determines the part has
 # no motion at all -- checked for explicitly below rather than treated
@@ -353,7 +345,7 @@ def estimate_motion(part: dict) -> dict | None:
     from eo.dynamic_chain import build_fallback_chain
     from utils.llm_client import generate_text
 
-    chain = build_fallback_chain("mech_motion") or FALLBACK_CHAIN
+    chain = build_fallback_chain("mech_motion")
 
     try:
         raw = generate_text(

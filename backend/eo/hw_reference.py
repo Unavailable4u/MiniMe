@@ -31,7 +31,7 @@ from datetime import UTC, datetime
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from memory.bus import vector_index
-from utils.llm_client import embed_text, log_usage
+from utils.llm_client import embed_text
 
 ID_PREFIX = "hw_ref"
 
@@ -86,8 +86,10 @@ def write_hw_reference(mech_ref: dict) -> str | None:
       ref_id             optional -- caller-supplied id; a fresh one is
                          generated when absent, same convention
                          write_node() uses for node_id.
-      session_id/tier    optional, forwarded to log_usage() only, same
-                         as write_node().
+      session_id/tier    optional, accepted for symmetry with write_node()
+                         and unused since PV-11d: an embedding is no longer
+                         logged as provider usage (the local backend of
+                         utils/embedding.py, PV-04, has no cost or quota).
 
     Returns the new ref_id on success, None if embedding/upsert failed
     -- caller should treat a None return exactly like a failed
@@ -109,13 +111,6 @@ def write_hw_reference(mech_ref: dict) -> str | None:
     except Exception as exc:
         print(f"  [HW Reference] embed failed, reference not stored: {exc}")
         return None
-
-    # Same placement rationale as write_node(): log right after the
-    # embed call succeeds, so a downstream Vector failure doesn't hide
-    # the fact the billable HF call already happened.
-    log_usage("huggingface", "HUGGINGFACE_API_KEY", None,
-              session_id=mech_ref.get("session_id"), tier=mech_ref.get("tier"),
-              agent_name="HW Reference")
 
     metadata = {
         "workspace_id": workspace_id,

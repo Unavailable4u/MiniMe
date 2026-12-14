@@ -133,16 +133,9 @@ def lookup_mass(generic_name: str) -> dict | None:
 # patch) after that lookup has already missed, never unconditionally
 # alongside it.
 
-# Last-resort static chain, used ONLY if eo/dynamic_chain.py's
-# build_fallback_chain() comes back empty (every registered account
-# excluded/cooling down at once -- should be very rare). Same
-# belt-and-suspenders shape and same first-model pin as
-# eo/mech_motion.py's own FALLBACK_CHAIN -- one entry is enough here
-# for the same reason it's enough there: this is a single short
-# per-part estimate, not a multi-thousand-token spec generation.
-FALLBACK_CHAIN = [
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY", "timeout": 30},
-]
+# PV-11d: the call below takes the catalog's chain for the role "mech_mass"
+# (eo/model_catalog.py ROLE_TO_SLOT: the fast slot, because this is one short
+# per-part answer), built when it is needed, never at import.
 
 # Deliberately terse and JSON-only, same "respond only valid JSON, no
 # preamble" convention every other programmatically-parsed LLM call in
@@ -243,7 +236,7 @@ def estimate_mass(part: dict) -> dict:
     from eo.dynamic_chain import build_fallback_chain
     from utils.llm_client import generate_text
 
-    chain = build_fallback_chain("mech_mass") or FALLBACK_CHAIN
+    chain = build_fallback_chain("mech_mass")
 
     try:
         raw = generate_text(

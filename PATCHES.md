@@ -27,7 +27,7 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | PV-11a | Replace hardcoded chains, batch a | 2026-12-13 | _(this commit)_ | _(your run; 8,823 expected)_ |
 | PV-11b | Replace hardcoded chains, batch b | 2026-12-13 | _(this commit)_ | _(your run; 8,863 expected)_ |
 | PV-11c | Replace hardcoded chains, batch c | 2026-12-14 | _(this commit)_ | _(your run; 8,890 expected)_ |
-| PV-11d | Replace hardcoded chains, batch d | | | |
+| PV-11d | Replace hardcoded chains, batch d | 2026-12-14 | _(this commit)_ | _(your run; 8,945 expected)_ |
 | PV-11e | Replace hardcoded chains, batch e | | | |
 | PV-12 | Committees, reviewers and the role-coverage test | | | |
 | PV-13 | Code agent endpoints, leases and effort | | | |
@@ -386,6 +386,9 @@ Every deletion is listed here by file, with the date and the commit.
 | `backend/agents/security_scanner.py` | `CLOUDFLARE_MODEL`, `_token_env_for()`, `_slot_for()`, `_resolve_override_slots()` (Cloudflare account/token pairs) | 2026-12-14 | _(this commit)_ | `grep -rnwE "_slot_for|_resolve_override_slots" backend` finds nothing; `security_scanner._token_env_for` has no caller | 8,890 passed, 0 failed (PV-11c note 7) |
 | `backend/agents/` (nine files) | Static `CHAIN` / `FALLBACK_CHAIN` literals, `MODEL_KEYS`, `OPENROUTER_*`, `CLOUDFLARE_*`, `GROQ_MODEL`, and the `or <static chain>` clauses | 2026-12-14 | _(this commit)_ | each name was read only by its own module and that module's tests | 8,890 passed, 0 failed (PV-11c note 7) |
 | `backend/tests/` | Tests of the deleted chains and of the scanner's two deleted helpers | 2026-12-14 | _(this commit)_ | the code they tested is gone | 8,890 passed, 0 failed (PV-11c note 7) |
+| `backend/agents/part_price_finder.py` | `FALLBACK_CHAIN`, `_is_openrouter_safety_verdict()`, its pattern, and the two retry calls that dropped the `openrouter/free` step | 2026-12-14 | _(this commit)_ | `grep -rnE "_is_openrouter_safety_verdict\|_OPENROUTER_SAFETY_VERDICT_PATTERN" backend --include=*.py` finds only the test that pins their absence | 8,945 passed, 0 failed (PV-11d note 6) |
+| `backend/agents/hardware_speccer.py`, `backend/eo/mech_mass.py`, `mech_motion.py`, `mech_thermal.py` | The module-level `FALLBACK_CHAIN` literals (a Groq pair each) and the `or FALLBACK_CHAIN` clauses | 2026-12-14 | _(this commit)_ | `grep -rnE "(part_price_finder\|hardware_speccer\|mech_mass\|mech_motion\|mech_thermal)\.FALLBACK_CHAIN" backend --include=*.py` finds only the test that pins their absence; each was read only by its own module | same run |
+| `backend/eo/hw_reference.py` | The `log_usage("huggingface", ...)` call after the embedding, and its import | 2026-12-14 | _(this commit)_ | the only reader of that line was the function it sat in; no test patched it | same run |
 
 ## Notes PV-03 (2026-12-11)
 
@@ -977,3 +980,63 @@ Built and checked on top of the PV-11b commit. Files: `agents/code_writer_lean.p
    **Replace the row with your own full run.**
 8. **Not done here.** The guide's staging run of a task that uses these files needs real keys. Python 3.11 (the other CI
    version) was not run.
+
+## Notes PV-11d (2026-12-14): replace hardcoded chains, batch d (hardware)
+
+Built and checked on top of the PV-11c commit. Files: `agents/part_price_finder.py`, `eo/hw_reference.py`,
+`agents/component_spec_lookup.py` (lint only), `agents/hardware_speccer.py`, `eo/mech_mass.py`, `eo/mech_motion.py`,
+`eo/mech_thermal.py`, `agents/mech_primitive_pool.py`, `agents/mech_section_pool.py`, `agents/mech_subsection_pool.py`;
+also `eo/model_catalog.py` (`ROLE_TO_SLOT`) and, outside the guide, `m2c/tests/headless/headless_rig.py` (note 8).
+
+1. **Measured first.** The lint found 29 retired names in code in the ten files: part_price_finder 3, hw_reference 1,
+   hardware_speccer 2, mech_mass 1, mech_motion 1, mech_thermal 1, component_spec_lookup 20 (all `DIGIKEY`), the three pools
+   0. All are at 0 now (the 20 `DIGIKEY` are allowed, see 3) and the ten files are in `CLEAN_FILES`. Every `agent_name=`
+   format is unchanged.
+2. **Roles added to `ROLE_TO_SLOT`** (8): `part_price_finder`, `mech_mass`, `mech_motion`, `mech_thermal`,
+   `mech_primitive`, `mech_section`, `mech_subsection` on `fast`, and `hardware_speccer` on `work`.
+3. **The DigiKey exception.** `component_spec_lookup.py` keeps its DigiKey and Mouser code (PD-9: parts catalogs, not LLM
+   providers). `_legacy_key_lint.ALLOWED_IN_FILE` allows `DIGIKEY` in that one file; any other retired name in it, and
+   `DIGIKEY` in every other file, is still a hit (a test pins both). It makes no LLM call, so it needs no role. PV-17's
+   key-name scan needs the same exception.
+4. **What each file does now.** `part_price_finder` takes the caller's `chain_override`, or `build_fallback_chain(
+   "part_price_finder")` built at call time. `hardware_speccer` takes `build_fallback_chain("hardware_speccer")`, and each
+   price worker takes `build_fallback_chain_preferring("part_price_finder", key)` (before: its own step in front of the
+   whole chain, which repeated that model). The three estimators take their role's chain. The three mech pools used to
+   build a one-step `openrouter/free` chain (the lint did not see it, the key name was a variable); each now takes its
+   role's chain with the worker's key as a preference.
+5. **Judgment calls, in order of how much they could matter.**
+   - **`hardware_speccer` is on `work`, not the table's `fast`.** Its docstring says it is the sibling of the diagrammers
+     (PV-11e puts those on `work`), and its parts list and wiring are the largest strict-JSON answers of the batch. The
+     other seven roles are on `fast`. A one-line change in `ROLE_TO_SLOT` if you disagree.
+   - **Model change, watch it.** Price extraction and the estimators start on `gpt-oss-20b` (the `fast` slot) where they
+     started on `gpt-oss-120b`; the three pools start there instead of on `openrouter/free`. PV-19 eval candidates.
+   - **`hw_reference` has no role.** The table lists "hw_reference: work", but the file makes no LLM call: it embeds
+     (`embed_text`) and writes. There is no chain to build, so only the `log_usage` call went. Its `session_id` and `tier`
+     arguments stay for symmetry with `write_node()` and are unused.
+   - **The OpenRouter safety-verdict retry is deleted.** It re-asked the chain without the `openrouter/free` step. No
+     chain has that step any more, so the retry would only have repeated the same call. Behavior now: such a reply is
+     one call and an empty result (a test pins it). `find_price()` has two LLM call sites, down from four.
+6. **Test expectations changed (all listed here).** `test_usage_ledger_call_sites.py`: `part_price_finder.py` is 2 call
+   sites, not 4 (the category stays `SYSTEM`; the known gap in the doc is unchanged). No other existing test changed.
+7. **New tests.** `test_pv11d_chains.py` (44: role map, the tail rule, the static chains gone, the chain each call site
+   asks for, and that a retired key name is only a hint) and a DigiKey case in `test_no_legacy_keys.py`, plus the ten
+   `CLEAN_FILES` cases. Run against the code before this commit, 28 of the 44 fail.
+8. **Also fixed here: a flaky m2c test (CI run 49171245900, `m2c-test (3.14)`).**
+   `test_headless_tools.py::test_an_exception_or_a_malformed_answer_from_the_policy_is_a_denial[<lambda>3]` got
+   `unreachable` (exit 1) where it expects the denial (exit 3); the other six parameters, the other 6,558 tests and Python
+   3.11 passed. It is not related to PV-11c (m2c does not import `backend/`). The fake server runs in a thread of the test
+   process; the rig gave the client 3 s for the opening handshake and 5 s to connect, so a server thread that is starved
+   for longer on a loaded runner makes the client drop the handshake (the server logs "opening handshake failed ... no
+   close frame received or sent") and the run ends as `unreachable`. Stalling the server thread on purpose reproduced that
+   exact result and log. It did NOT reproduce from CPU load alone (1 CPU, 25 runs), so that the CI runner stalled is the
+   explanation that fits the evidence, not something observed. Fix: the rig's safety-net waits are now 20 s (handshake and
+   request) and 30 s (connect and reconnect), as named constants with the reason beside them. A healthy run never waits
+   for them, tests that want a timeout pass a short one of their own, and the same stall now returns exit 3. Only the
+   rig changed; no m2c source did. The `promptfoo` job in the same run also failed and was not looked at.
+9. **Suite.** `tests/unit tests/integration tests/static`, Python 3.12, reduced environment as in PV-10 (`m2c` installed):
+   **8,945 passed, 0 failed, 107 skipped, 9 xfailed** (PV-11c: 8,890; the difference is the 55 new tests). `ruff check .`
+   in `backend` is clean (ruff 0.17.7; CI pins 0.17.1). `m2c`, whole suite in two runs, Python 3.14.11: **6,426 passed, 0 failed,
+   134 skipped** (reasons seen in the second run: `bwrap`, `rg` and `jsonschema` not installed here, and two tests that
+   skip when run as root; the first run's 3 skips were not itemised). **Replace the row with your own full run.**
+10. **Not done here.** The guide's staging run of a task that uses these files needs real keys. Python 3.11 (the other CI
+    version) was not run for either project.

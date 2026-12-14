@@ -49,6 +49,17 @@ CLEAN_FILES = [
     "agents/security_scanner.py",
     "agents/performance_reviewer.py",
     "agents/dependency_mapper.py",
+    # PV-11d, hardware
+    "agents/part_price_finder.py",
+    "eo/hw_reference.py",
+    "agents/hardware_speccer.py",
+    "eo/mech_mass.py",
+    "eo/mech_motion.py",
+    "eo/mech_thermal.py",
+    "agents/mech_primitive_pool.py",
+    "agents/mech_section_pool.py",
+    "agents/mech_subsection_pool.py",
+    "agents/component_spec_lookup.py",  # DIGIKEY only: _legacy_key_lint.ALLOWED_IN_FILE
 ]
 
 
@@ -76,3 +87,23 @@ def test_the_lint_itself_finds_what_it_should(tmp_path):
     assert sorted(text for _line, text in code_hits(sample)) == sorted([
         "OPENROUTER_API_KEY_1", "GROQ_RESERVE_1", "GROQ_API_KEY", "ANTHROPIC_API_KEY",
     ])
+
+
+def test_digikey_is_allowed_in_component_spec_lookup_and_nowhere_else(tmp_path):
+    """PV-11d: the one exception of the lint. DIGIKEY passes in that file, but a retired
+    provider name in the same file, and DIGIKEY in any other file, are still hits."""
+    source = (
+        'URL = "DIGIKEY_TOKEN_URL"\n'
+        'HEADER = "X-DIGIKEY-Client-Id"\n'
+        "DIGIKEY_CLIENT_ID = None\n"
+        'BAD = "GROQ_API_KEY"\n'
+    )
+    allowed_dir = tmp_path / "agents"
+    allowed_dir.mkdir()
+    spec_lookup = allowed_dir / "component_spec_lookup.py"
+    spec_lookup.write_text(source, encoding="utf-8")
+    other = allowed_dir / "other_agent.py"
+    other.write_text(source, encoding="utf-8")
+
+    assert [text for _line, text in code_hits(spec_lookup)] == ["GROQ_API_KEY"]
+    assert len(code_hits(other)) == 4

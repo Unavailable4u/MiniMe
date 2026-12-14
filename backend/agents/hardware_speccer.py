@@ -143,18 +143,10 @@ load_dotenv()
 # instead of vanishing silently.
 log = logging.getLogger(__name__)
 
-# FALLBACK_CHAIN: last-resort static chain for the spec-generation call
-# below, used ONLY if eo/dynamic_chain.py's build_fallback_chain() comes
-# back empty (every registered account excluded/cooling down at once --
-# should be very rare). This used to be the ONLY chain this module ever
-# tried (one entry, GROQ_API_KEY, shared with part_price_finder's own
-# calls and unmonitored/untagged in the registry) -- see
-# run_hardware_speccer() below, which now builds a live, quota-ranked,
-# multi-provider chain instead.
-FALLBACK_CHAIN = [
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY", "timeout": 30},
-    {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY", "timeout": 30},
-]
+# PV-11d: the spec-generation calls take the catalog's chain for the role
+# "hardware_speccer" (eo/model_catalog.py ROLE_TO_SLOT: the work slot, because
+# the parts list and the wiring are large strict-JSON answers). It is built
+# in run_hardware_speccer() when it is needed, never at import.
 
 
 SYSTEM_PROMPT_PARTS = """You are a hardware bill-of-materials planner. \
@@ -755,10 +747,10 @@ def _populate_prices(parts: list, session_id: str = None, archetype: dict = None
     accounts tagged "part_price_finder" (eo/worker_pool.py's shared
     role_tag-parameterized selector -- see eo/registry.py's
     AGENT_CAPABILITIES), and hand each worker thread its OWN
-    find_price(chain_override=...) chain (built via
-    eo/dynamic_chain.py's build_fallback_chain_excluding(), so a worker's
-    fallback steps also skip whatever its sibling workers are already
-    using) instead of every part racing for one shared key.
+    find_price(chain_override=...) chain (PV-11d: the role's chain with the
+    worker's key as a preference, via eo/dynamic_chain.py's
+    build_fallback_chain_preferring(), so the workers start on different
+    models of the slot) instead of every part racing for one shared key.
 
     Reliability-overhaul fix (Phase 4, Patch C): dispatch no longer goes
     through a raw ThreadPoolExecutor sized to a fixed worker count.
@@ -797,7 +789,7 @@ def _populate_prices(parts: list, session_id: str = None, archetype: dict = None
 
     from agents.part_price_finder import _now_iso, find_price
     from eo.concurrency_gate import GatedTask, run_gated
-    from eo.dynamic_chain import build_fallback_chain_excluding, chain_step_for
+    from eo.dynamic_chain import build_fallback_chain_preferring, chain_step_for
     from eo.mech_material import estimate_print_cost_bdt, resolve_material
     from eo.worker_pool import _select_workers
 
@@ -842,12 +834,10 @@ def _populate_prices(parts: list, session_id: str = None, archetype: dict = None
         name = part.get("name", "")
         chain = None
         if key_env:
-            # This worker's own chain: start on its assigned account,
-            # then fall back to OTHER accounts/providers this specific
-            # worker's siblings aren't already using.
-            from eo.dynamic_chain import chain_step_for
-            chain = [chain_step_for(key_env)] + build_fallback_chain_excluding(
-                ROLE_TAG, exclude_keys={key_env})
+            # This worker's own chain: the role's chain with its assigned
+            # key as a preference (PD-11) -- the model that key serves goes
+            # first, the rest of the slot and the tail follow.
+            chain = build_fallback_chain_preferring(ROLE_TAG, key_env)
         try:
             result = find_price(name, chain_override=chain,
                                  agent_name=f"{ROLE_TAG}_{worker_id}")
@@ -882,7 +872,7 @@ def _populate_prices(parts: list, session_id: str = None, archetype: dict = None
     if not key_envs:
         # Fallback: no tagged accounts resolved -- still parallelize the
         # I/O (web_search fan-out inside find_price() already helps), but
-        # every worker shares find_price()'s own static FALLBACK_CHAIN
+        # every worker shares the role's own chain from the catalog
         # (chain_override=None) since there's nothing to spread them
         # across account-wise. Nothing to gate a reservation against
         # either, so each task's step is None and run_gated() admits
@@ -1149,7 +1139,7 @@ def _populate_dimensions(parts: list, session_id: str = None) -> list:
     wait on N sequential network round-trips" motivation as
     _populate_prices() above -- but deliberately NOT that function's
     worker-pool-account rotation (eo/worker_pool.py's _select_workers()/
-    build_fallback_chain_excluding()). That machinery exists to spread
+    build_fallback_chain_preferring()). That machinery exists to spread
     load across several *interchangeable* LLM-provider accounts;
     component_spec_lookup.get_real_spec() isn't an LLM call at all --
     it's a plain HTTP lookup against exactly one fixed DigiKey
@@ -2263,11 +2253,10 @@ def run_hardware_speccer(session_id: str = None, tier: int = None,
     # Bug fix (2026-08-12): deferred import -- see eo/dynamic_chain.py's
     # module docstring for why this can't be a module-level import
     # (eo.registry imports this module at load time; eo.dynamic_chain
-    # imports eo.registry at ITS module level). Quota-ranked,
-    # cooldown-aware, spread across providers -- replaces the old
-    # single-entry CHAIN that had nothing to fall back to.
+    # imports eo.registry at ITS module level). PV-11d: the catalog's
+    # chain for the role (the slot's models, then the tail).
     from eo.dynamic_chain import build_fallback_chain
-    chain = build_fallback_chain("hardware_speccer") or FALLBACK_CHAIN
+    chain = build_fallback_chain("hardware_speccer")
 
     # Phase A, Patch A.4 (Mech View standalone implementation guide):
     # read the archetype Patch A.3 already stashed on the bus (in

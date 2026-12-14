@@ -8,17 +8,13 @@ ONE LLM extraction call per part to turn snippets into structured
 eo/price_cache.py) since BD_VENDOR_DOMAINS searches are the same query
 shape every time and prices don't move minute to minute.
 
-NOTE on the CHAIN below vs. the original guide draft: generate_text()
-has no built-in default fallback chain — it walks exactly the list you
-pass it, and an empty list means the loop body never runs, so it raises
-RuntimeError immediately ("Last error: None") every single call. Every
-other agent in this codebase defines its own module-level CHAIN
-(see utils/llm_client.py's own docstring example); this one does the
-same rather than relying on a "default" that doesn't exist.
+PV-11d: the extraction call takes the catalog's chain for the role
+"part_price_finder" (eo/model_catalog.py ROLE_TO_SLOT), built when it is
+needed, never at import. generate_text() has no default chain of its own, so
+find_price() always passes one: the caller's chain_override, or this role's.
 """
 import logging
 import os
-import re
 import sys
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -49,26 +45,12 @@ BD_VENDOR_DOMAINS = [
 # these two sites instead. See _find_international_fallback() below.
 INTL_VENDOR_DOMAINS = ["aliexpress.com", "ebay.com"]
 
-# FALLBACK_CHAIN: last-resort static chain, used only if find_price() is
-# called with no chain_override AND eo/dynamic_chain.py's
-# build_fallback_chain() comes back empty (every registered account
-# excluded/cooling down -- should be very rare). This used to be the
-# ONLY chain find_price() ever tried, which meant every part in
-# hardware_speccer.py's sequential price-lookup loop fought over these
-# exact same 2 accounts one at a time -- see find_price()'s own
-# chain_override parameter below, which is what actually fixes that.
-FALLBACK_CHAIN = [
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY"},
-    {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY"},
-    # OR-3d: Cerebras -> OpenRouter, same slot (was CEREBRAS_API_KEY_9,
-    # see OR-2's .env.example note) -- "openrouter/free" is OpenRouter's
-    # own auto-router, not a pinned model slug (see utils/llm_client.py's
-    # OR-1 notes), so there's no equivalent of "gpt-oss-120b" to pin here.
-    {"provider": "openrouter", "model": "openrouter/free", "key_env": "OPENROUTER_API_KEY_9"},
-    # Quota-reality fix, §4 (2026-07-30): GitHub Models retired in full --
-    # its fallback step is removed here, not replaced. The Groq -> OpenRouter
-    # redundancy above is unchanged.
-]
+# The chain of the extraction call is the catalog's chain for the role
+# "part_price_finder", built by _extraction_chain() when find_price() needs it.
+# A caller that runs many find_price() calls in parallel (agents/
+# hardware_speccer.py's _populate_prices()) passes each worker its OWN chain as
+# chain_override, so the workers spread over the slot's providers.
+ROLE = "part_price_finder"
 
 EXTRACTION_PROMPT = """You are given raw search snippets about a hardware
 part from Bangladeshi electronics retailers. Extract ONLY what's directly
@@ -101,20 +83,14 @@ def _sanitize_listings(listings: list) -> list:
     return listings
 
 
-# NEW — Patch 8: OpenRouter's openrouter/free route intermittently
-# lands on a safety/moderation classifier instead of the requested
-# model and returns a bare verdict string ("User Safety: safe" /
-# "User Safety: unsafe") instead of JSON. This is NOT a "no listings
-# found" outcome -- treat it as a transient routing miss and retry on
-# the NEXT chain step (a different account/model), rather than
-# accepting it as a real answer and silently caching an empty result.
-_OPENROUTER_SAFETY_VERDICT_PATTERN = re.compile(
-    r"^\s*user safety\s*:\s*(safe|unsafe)\s*$", re.IGNORECASE,
-)
-
-
-def _is_openrouter_safety_verdict(raw: str) -> bool:
-    return bool(raw) and bool(_OPENROUTER_SAFETY_VERDICT_PATTERN.match(raw))
+def _extraction_chain(chain_override: list = None) -> list:
+    """The chain of one extraction call: the caller's own, or the catalog's
+    chain for ROLE. Deferred import: eo.dynamic_chain imports eo.registry,
+    which imports agents/hardware_speccer.py, which imports this module."""
+    if chain_override:
+        return chain_override
+    from eo.dynamic_chain import build_fallback_chain
+    return build_fallback_chain(ROLE)
 
 
 def find_price(part_name: str, force_refresh: bool = False, chain_override: list = None,
@@ -125,11 +101,10 @@ def find_price(part_name: str, force_refresh: bool = False, chain_override: list
     many find_price() calls in parallel (e.g.
     agents/hardware_speccer.py's _populate_prices(), now a
     ThreadPoolExecutor pool, one worker per account), each worker thread
-    passes its OWN chain here so every parallel call uses a different
-    account instead of all of them racing for the module-level
-    FALLBACK_CHAIN's single Groq key. None (default) keeps every existing
-    caller's behavior exactly as before -- FALLBACK_CHAIN is used, same
-    as the old always-CHAIN behavior.
+    passes its OWN chain here (its key as a preference, see
+    build_fallback_chain_preferring) so the parallel calls spread over the
+    slot's providers instead of all of them starting on the same model.
+    None (default) uses the catalog's chain for ROLE.
 
     agent_name: NEW, purely a usage-logging label so per-worker calls
     show up distinctly (e.g. "part_price_finder_2") instead of all N
@@ -170,41 +145,19 @@ def find_price(part_name: str, force_refresh: bool = False, chain_override: list
     raw = generate_text(
         system_prompt=EXTRACTION_PROMPT,
         user_content=f"Part: {part_name}\n\nSnippets:\n{snippet_text}",
-        chain=chain_override or FALLBACK_CHAIN,
+        chain=_extraction_chain(chain_override),
         agent_name=agent_name,
         # Bug fix (pricing-audit root cause 1): this is a single-shot JSON
         # classifier, same shape as eo/inspector.py's own call. Without
-        # this, a reasoning model (e.g. FALLBACK_CHAIN's qwen/qwen3.6-27b)
-        # that gets truncated mid-<think> and told to "continue
-        # seamlessly" just finishes its train of thought and never emits
-        # the JSON -- see generate_text()'s own allow_continuation
-        # docstring. A truncation here should discard the partial output
-        # and retry fresh on the next chain step, not splice onto an
-        # empty <think> block.
+        # this, a reasoning model that gets truncated mid-<think> and told
+        # to "continue seamlessly" just finishes its train of thought and
+        # never emits the JSON -- see generate_text()'s own
+        # allow_continuation docstring. A truncation here should discard
+        # the partial output and retry fresh on the next chain step, not
+        # splice onto an empty <think> block.
         allow_continuation=False,
     )
     parsed = _safe_json(raw)
-    if _is_openrouter_safety_verdict(raw):
-        log.warning(
-            "find_price: openrouter/free returned a safety-classifier "
-            "verdict instead of real output — part=%r branch=bd raw=%r, "
-            "retrying with the safety-classifier route excluded",
-            part_name, raw,
-        )
-        # Rebuild the chain excluding whatever step just produced this --
-        # same "one retry, don't loop forever" posture as generate_text()'s
-        # own RATE_LIMIT_WINDOW handling. chain_override lets a caller pin
-        # an explicit chain; here we just drop the openrouter/free step
-        # specifically, since that's the one route known to do this.
-        retry_chain = [s for s in (chain_override or FALLBACK_CHAIN)
-                       if s.get("model") != "openrouter/free"]
-        if retry_chain:
-            raw = generate_text(
-                system_prompt=EXTRACTION_PROMPT,
-                user_content=f"Part: {part_name}\n\nSnippets:\n{snippet_text}",
-                chain=retry_chain, agent_name=agent_name, allow_continuation=False,
-            )
-            parsed = _safe_json(raw)
     if parsed is None:
         log.warning(
             "find_price: unparseable JSON from LLM extraction — part=%r branch=bd "
@@ -253,29 +206,13 @@ def _find_international_fallback(part_name: str, chain_override: list, agent_nam
     raw = generate_text(
         system_prompt=EXTRACTION_PROMPT,
         user_content=f"Part: {part_name}\n\nSnippets:\n{snippet_text}",
-        chain=chain_override or FALLBACK_CHAIN,
+        chain=_extraction_chain(chain_override),
         agent_name=agent_name,
         # Same fix as find_price()'s BD-path call above -- see the
         # comment there.
         allow_continuation=False,
     )
     parsed = _safe_json(raw)
-    if _is_openrouter_safety_verdict(raw):
-        log.warning(
-            "find_price: openrouter/free returned a safety-classifier "
-            "verdict instead of real output — part=%r branch=intl raw=%r, "
-            "retrying with the safety-classifier route excluded",
-            part_name, raw,
-        )
-        retry_chain = [s for s in (chain_override or FALLBACK_CHAIN)
-                       if s.get("model") != "openrouter/free"]
-        if retry_chain:
-            raw = generate_text(
-                system_prompt=EXTRACTION_PROMPT,
-                user_content=f"Part: {part_name}\n\nSnippets:\n{snippet_text}",
-                chain=retry_chain, agent_name=agent_name, allow_continuation=False,
-            )
-            parsed = _safe_json(raw)
     if parsed is None:
         log.warning(
             "find_price: unparseable JSON from LLM extraction — part=%r branch=intl "

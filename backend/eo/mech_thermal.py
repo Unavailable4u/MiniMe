@@ -223,17 +223,9 @@ def lookup_vibration(generic_name: str) -> bool | None:
 # two fields back — see the function's own docstring below on exactly
 # when a caller should reach for it.
 
-# Last-resort static chain, used ONLY if eo/dynamic_chain.py's
-# build_fallback_chain() comes back empty (every registered account
-# excluded/cooling down at once — should be very rare). Same
-# belt-and-suspenders shape and same first-model pin as
-# eo/mech_motion.py's own FALLBACK_CHAIN / eo/mech_mass.py's own
-# FALLBACK_CHAIN — one entry is enough here for the same reason it's
-# enough there: this is a single short per-part classification, not a
-# multi-thousand-token spec generation.
-FALLBACK_CHAIN = [
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY", "timeout": 30},
-]
+# PV-11d: the call below takes the catalog's chain for the role "mech_thermal"
+# (eo/model_catalog.py ROLE_TO_SLOT: the fast slot, because this is one short
+# per-part answer), built when it is needed, never at import.
 
 _VALID_THERMAL_CLASSES = {"none", "warm", "hot"}
 
@@ -356,7 +348,7 @@ def estimate_thermal_and_vibration(part: dict) -> dict:
     from eo.dynamic_chain import build_fallback_chain
     from utils.llm_client import generate_text
 
-    chain = build_fallback_chain("mech_thermal") or FALLBACK_CHAIN
+    chain = build_fallback_chain("mech_thermal")
 
     try:
         raw = generate_text(
