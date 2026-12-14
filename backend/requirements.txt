@@ -40,7 +40,7 @@ faster-whisper==1.2.1
 filelock==4.3.0
 flatbuffers==25.12.19
 frozenlist==1.8.0
-fsspec==2026.6.0
+fsspec==2026.9.0
 google-auth==2.55.1
 # Output validation (D3 Part 1) — guards LLM-produced structured output
 # (code_writers.py module maps, task_runner.py final answer, eo/result_render.py
