@@ -125,7 +125,7 @@ opentelemetry-api==1.45.2
 packaging==26.2
 pdfminer.six==20251230
 pdfplumber==0.11.9
-pillow==11.3.0
+pillow==13.0.0
 pluggy==1.6.0
 # PII redaction (D3 Part 1) — scrubs ingested source text (pdf_ingestor.py,
 # voice_ingestor.py) before it reaches source_ingestor.write_ingested_source(),
