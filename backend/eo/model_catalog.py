@@ -429,32 +429,39 @@ def reasoning_headroom(level) -> int:
 # Keys (the only readers of key variables once PV-11 is done; guide rule 9)
 # ---------------------------------------------------------------------------
 
-def use_dev_keys() -> bool:
+def use_dev_keys(environ=None) -> bool:
     """True only when MINIME_USE_DEV_KEYS is exactly "1". CI, evals and local
-    dev set it; production never does."""
-    return os.environ.get(USE_DEV_KEYS_ENV, "").strip() == "1"
+    dev set it; production never does. `environ` (PV-13) is the mapping to
+    read, for code that is handed one; the default is os.environ."""
+    env = os.environ if environ is None else environ
+    return str(env.get(USE_DEV_KEYS_ENV, "")).strip() == "1"
 
 
-def api_key(key_env: str):
-    """The value of a key variable, or None when it is unset or blank."""
-    value = os.environ.get(key_env)
+def api_key(key_env: str, environ=None):
+    """The value of a key variable, or None when it is unset or blank.
+    `environ` (PV-13): the mapping to read; the default is os.environ."""
+    env = os.environ if environ is None else environ
+    value = env.get(key_env)
     if value is None:
         return None
-    value = value.strip()
+    value = str(value).strip()
     return value or None
 
 
-def pool_keys(pool: str) -> list:
+def pool_keys(pool: str, environ=None) -> list:
     """NAMES (never values) of the configured keys of a pool, sorted by their
     number. Production: every variable `<key_prefix><digits>` with a non-blank
     value. With MINIME_USE_DEV_KEYS=1: only the pool's dev key, if it is set.
+    `environ` (PV-13): the mapping to read, for code that is handed one (the
+    code agent's `hello.build_chain(environ)`); the default is os.environ.
     KeyError on an unknown pool."""
+    env = os.environ if environ is None else environ
     spec = POOLS[pool]
-    if use_dev_keys():
-        return [spec["dev_key_env"]] if api_key(spec["dev_key_env"]) else []
+    if use_dev_keys(env):
+        return [spec["dev_key_env"]] if api_key(spec["dev_key_env"], env) else []
     pattern = re.compile("^" + re.escape(spec["key_prefix"]) + "([0-9]+)$")
     found = []
-    for name, value in os.environ.items():
+    for name, value in env.items():
         match = pattern.match(name)
         if match and value.strip():
             found.append((int(match.group(1)), name))

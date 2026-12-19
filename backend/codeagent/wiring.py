@@ -43,10 +43,12 @@ setting, because the web app lives in the same process and must still boot; it l
                                  `internal`, fixed text). No content is ever held without it.
     DEVICE_JWT_SECRET            >= 32 chars and different from SUPABASE_JWT_SECRET. Missing: device pairing, device
                                  tokens and the grant route answer 503 (eo.devices.NotConfigured). Never defaulted.
-    GROQ_API_KEY[_N] | MISTRAL_API_KEY[_N] | OPENROUTER_API_KEY[_N]   at least one (the first provider set wins, as in
-                                 hello.build_chain). Missing: the chain is empty and every turn answers
-                                 `provider_unavailable`, pauses the run (paused_error) and sends no content.
-    M2C_HELLO_MODEL              optional: names the model of that chain. Unset: the provider's default.
+    PROD_ANTHROPIC_KEY_<n> | PROD_GROQ_120B_KEY_<n> | PROD_GEMINI_KEY_<n>   at least one (PV-13). Each key family that
+                                 has a key is a step of the chain, in the model catalog's `code` slot order
+                                 (hello.build_chain). With MINIME_USE_DEV_KEYS=1 the DEV_* key of each provider
+                                 instead. Missing: the chain is empty and every turn answers `provider_unavailable`,
+                                 pauses the run (paused_error) and sends no content.
+    M2C_HELLO_MODEL              optional: replaces the model of the FIRST step of that chain. Unset: the catalog's.
     M2C_RUN_CREDIT_CEILING       optional: the per-run ceiling in credits. Unset: 25% of the pool, floor 1 (S10).
     M2C_CONTEXT_WINDOW_TOKENS    optional: the model window the assembler budgets against. Unset or not a sane whole
                                  number: 100 000 (S08). It is not a secret, so a default is fine.
@@ -66,7 +68,7 @@ from datetime import datetime, timezone
 from starlette.concurrency import run_in_threadpool
 
 from codeagent import broker as broker_module
-from codeagent import buffer, context, hello, loop as loop_module, metering, run_handlers
+from codeagent import buffer, context, hello, loop as loop_module, metering, providers, run_handlers
 from codeagent import emitter as emitter_module
 from eo import credits as credits_module
 from eo import devices, usage_ledger
@@ -82,7 +84,7 @@ NOTICE_REPLY_RESTARTED = loop_module.NOTICE_REPLY_RESTARTED
 MSG_REPLY_RESTARTED = loop_module.MSG_REPLY_RESTARTED
 
 # What configuration_problems() says, by setting. Fixed texts: no value ever goes into one.
-_PROVIDER_SETTING = "GROQ_API_KEY / MISTRAL_API_KEY / OPENROUTER_API_KEY"
+_PROVIDER_SETTING = providers.missing_keys_message()     # PROD_ANTHROPIC_KEY_1 / PROD_GROQ_120B_KEY_1 / PROD_GEMINI_KEY_1
 REASON_MISSING_OR_WEAK = "is not set, or is shorter than 32 characters"
 REASON_SAME_AS_SUPABASE = "must differ from the Supabase JWT secret"
 REASON_NO_PROVIDER = "no model provider key is set, so no model can answer"

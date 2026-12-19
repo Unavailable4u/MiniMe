@@ -10,12 +10,14 @@ Each test is one scenario from the work package. Fake secrets are built at run t
 """
 import asyncio
 import gc
+import os
 import threading
 
 import pytest
 
 from codeagent import buffer, hello, ws as ws_module
 from eo import credits as credits_module
+from eo import model_catalog
 from m2c.link import LinkDeviceRevokedError, recover_last_seq
 from m2c.store import get_session, list_sessions
 from tests.integration import hello_testkit as k
@@ -396,10 +398,12 @@ def test_a_model_failure_pauses_the_run_and_the_prompt_recovers(stack):
 
 def test_no_provider_key_is_provider_unavailable(stack, monkeypatch):
     monkeypatch.setattr(hello, "_ADAPTER", None)
-    for _, _, base in hello._PROVIDERS:
-        monkeypatch.delenv(base, raising=False)
-        for n in range(1, hello._MAX_KEY_SUFFIX + 1):
-            monkeypatch.delenv(f"{base}_{n}", raising=False)
+    monkeypatch.delenv(model_catalog.USE_DEV_KEYS_ENV, raising=False)
+    for spec in model_catalog.POOLS.values():                 # PV-13: the keys are the catalog's, not hello's
+        monkeypatch.delenv(spec["dev_key_env"], raising=False)
+        for name in list(os.environ):
+            if name.startswith(spec["key_prefix"]):
+                monkeypatch.delenv(name, raising=False)
 
     async def scenario():
         async with Session(stack) as s:

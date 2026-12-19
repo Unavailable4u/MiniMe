@@ -65,6 +65,11 @@ CLEAN_FILES = [
     "eo/skill_library.py",
     "agents/architecture_diagrammer.py",
     "agents/schema_diagrammer.py",
+    # PV-13, the code agent
+    "codeagent/providers.py",
+    "codeagent/hello.py",
+    "codeagent/wiring.py",
+    "codeagent/loop.py",
 ]
 
 

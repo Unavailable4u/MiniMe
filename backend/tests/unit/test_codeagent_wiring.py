@@ -17,6 +17,7 @@ import types
 import pytest
 
 from codeagent import broker as broker_module
+from codeagent import providers as providers_module
 from codeagent import context, emitter as emitter_module, hello, loop as loop_module, metering, run_handlers, wiring
 from codeagent.emitter import RunEmitter
 from codeagent.loop import AgentLoop
@@ -31,6 +32,20 @@ def fake_secret(char="s"):
     return char * SECRET_LEN                                        # built at run time: nothing here looks like a key
 
 
+def clear_provider_keys(monkeypatch):
+    """PV-13: the chain comes from the model catalog, so every key variable the catalog reads is removed, whatever the
+    shell or .env holds (the numbered production keys of each pool, each pool's DEV_* key, the dev-keys switch)."""
+    import os
+
+    from eo import model_catalog as catalog
+    monkeypatch.delenv(catalog.USE_DEV_KEYS_ENV, raising=False)
+    for spec in catalog.POOLS.values():
+        monkeypatch.delenv(spec["dev_key_env"], raising=False)
+        for name in list(os.environ):
+            if name.startswith(spec["key_prefix"]):
+                monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def handlers(monkeypatch):
     em = RunEmitter()
@@ -40,8 +55,7 @@ def handlers(monkeypatch):
     monkeypatch.setattr(loop_module, "_LOOP", None)
     monkeypatch.setattr(wiring, "_BUILT", None)
     monkeypatch.delenv("M2C_LOOP", raising=False)
-    for name in ("GROQ_API_KEY", "MISTRAL_API_KEY", "OPENROUTER_API_KEY"):
-        monkeypatch.delenv(name, raising=False)
+    clear_provider_keys(monkeypatch)
     return h
 
 
@@ -52,11 +66,11 @@ def count(hooks, fn):
 # ---- build_loop --------------------------------------------------------------------------------
 
 def test_build_makes_an_agent_loop_over_the_real_parts(handlers, monkeypatch):
-    monkeypatch.setenv("GROQ_API_KEY", fake_secret("k"))
+    monkeypatch.setenv("PROD_GROQ_120B_KEY_1", fake_secret("k"))
     monkeypatch.setenv("M2C_CONTEXT_WINDOW_TOKENS", "64000")
     built = wiring.build_loop()
     assert isinstance(built, AgentLoop)
-    assert [(c.provider, c.key_env) for c in built.chain] == [("groq", "GROQ_API_KEY")]      # default_chain()
+    assert [(c.provider, c.key_env) for c in built.chain] == [("groq", "PROD_GROQ_120B_KEY_1")]      # default_chain()
     assert built._broker is broker_module.get_broker()                                       # the real broker
     assert isinstance(built._assembler, context.BudgetedContextAssembler)                    # S08, not the default
     assert built._assembler.window_tokens == 64000                                           # and it reads the env
@@ -226,16 +240,19 @@ def test_conn_offers_tools_is_false_for_a_connection_that_has_no_capabilities_at
 # ---- configuration_problems --------------------------------------------------------------------
 
 def test_configuration_reports_every_missing_setting_by_name(monkeypatch):
-    for name in ("RUN_BUFFER_SECRET", "DEVICE_JWT_SECRET", "GROQ_API_KEY", "MISTRAL_API_KEY", "OPENROUTER_API_KEY"):
+    for name in ("RUN_BUFFER_SECRET", "DEVICE_JWT_SECRET"):
         monkeypatch.delenv(name, raising=False)
+    clear_provider_keys(monkeypatch)
     names = [name for name, _ in wiring.configuration_problems()]
-    assert names == ["RUN_BUFFER_SECRET", "DEVICE_JWT_SECRET", "GROQ_API_KEY / MISTRAL_API_KEY / OPENROUTER_API_KEY"]
+    assert names == ["RUN_BUFFER_SECRET", "DEVICE_JWT_SECRET", providers_module.missing_keys_message()]
+    assert providers_module.missing_keys_message() == "PROD_ANTHROPIC_KEY_1 / PROD_GROQ_120B_KEY_1 / PROD_GEMINI_KEY_1"
 
 
 def test_configuration_is_quiet_when_everything_is_set(monkeypatch):
+    clear_provider_keys(monkeypatch)
     monkeypatch.setenv("RUN_BUFFER_SECRET", fake_secret("b"))
     monkeypatch.setenv("DEVICE_JWT_SECRET", fake_secret("d"))
-    monkeypatch.setenv("GROQ_API_KEY_2", fake_secret("k"))            # a numbered key counts, like hello's chain
+    monkeypatch.setenv("PROD_GROQ_120B_KEY_2", fake_secret("k"))      # a numbered key counts, like hello's chain
     assert wiring.configuration_problems() == []
 
 
@@ -243,7 +260,8 @@ def test_configuration_names_a_weak_secret_without_ever_showing_it(monkeypatch):
     weak = "CANARY-weak"
     monkeypatch.setenv("RUN_BUFFER_SECRET", weak)
     monkeypatch.setenv("DEVICE_JWT_SECRET", weak)
-    monkeypatch.setenv("GROQ_API_KEY", fake_secret("k"))
+    clear_provider_keys(monkeypatch)
+    monkeypatch.setenv("PROD_GROQ_120B_KEY_1", fake_secret("k"))
     problems = wiring.configuration_problems()
     assert [name for name, _ in problems] == ["RUN_BUFFER_SECRET", "DEVICE_JWT_SECRET"]
     assert weak not in repr(problems) and "CANARY" not in repr(problems)
@@ -254,6 +272,7 @@ def test_configuration_refuses_a_device_secret_equal_to_the_supabase_one(monkeyp
     monkeypatch.setenv("RUN_BUFFER_SECRET", fake_secret("b"))
     monkeypatch.setenv("DEVICE_JWT_SECRET", same)
     monkeypatch.setenv("SUPABASE_JWT_SECRET", same)
-    monkeypatch.setenv("GROQ_API_KEY", fake_secret("k"))
+    clear_provider_keys(monkeypatch)
+    monkeypatch.setenv("PROD_GROQ_120B_KEY_1", fake_secret("k"))
     problems = wiring.configuration_problems()
     assert [name for name, _ in problems] == ["DEVICE_JWT_SECRET"] and same not in repr(problems)
