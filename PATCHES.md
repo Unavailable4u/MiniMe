@@ -1188,7 +1188,11 @@ is yours to run. Source files (all under `backend/`): `codeagent/providers.py` (
    `MINIME_USE_DEV_KEYS`) through a new `clear_provider_keys`; the build test sets `PROD_GROQ_120B_KEY_1`; the "reports every
    missing setting" test expects `providers.missing_keys_message()`. `tests/integration/test_hello_run_e2e.py::
    test_no_provider_key_is_provider_unavailable` clears the catalog's keys instead of reading `hello._PROVIDERS`.
-   `test_no_legacy_keys.py` lists `providers.py`, `hello.py`, `wiring.py` and `loop.py` in `CLEAN_FILES`. Nothing was weakened.
+   `test_no_legacy_keys.py` lists `providers.py`, `hello.py`, `wiring.py` and `loop.py` in `CLEAN_FILES`. Two placeholder tests that were written
+   to fail when PV-13 landed are re-pinned, not deleted: `test_codeagent_anthropic_native.py::test_registered_lazily_and_only_providers_py_names_it`
+   (`providers.py` is the only codeagent file naming the adapter) and `test_key_balancer.py::
+   test_only_the_code_agents_leasing_helper_imports_the_balancer_yet` (`openai_compat.py` is the only importer; PV-14 replaces the list).
+   Nothing was weakened.
 6. **New tests.** `tests/unit/test_pv13_code_agent.py` (62 cases): the chain (slot order, one provider, dev keys, an injected
    mapping, the override), adapter kind and `build_adapter`, effort per provider and per run mode, `_with_effort`, one lease per
    request released once with each outcome (ok with actual tokens, 429 with Retry-After and no sleeping, 401/402/403, 5xx, early

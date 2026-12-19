@@ -841,9 +841,10 @@ def _default_wait_line():
     raise AssertionError("no _default_wait")
 
 
-def test_nothing_imports_the_balancer_until_pv13_and_pv14():
-    """PV-07 adds the module 'not wired yet'. PV-13 and PV-14 import it; the
-    first of them deletes this test."""
+def test_only_the_code_agents_leasing_helper_imports_the_balancer_yet():
+    """PV-07 added the module 'not wired yet'. PV-13 wired it into the code agent: the one importer is
+    codeagent/adapters/openai_compat.py (`stream_leased`, which anthropic_native.py reuses). PV-14 wires the rest of
+    the call path and replaces this list with its own."""
     importers = []
     for path in sorted(BACKEND.rglob("*.py")):
         rel = path.relative_to(BACKEND)
@@ -857,4 +858,4 @@ def test_nothing_imports_the_balancer_until_pv13_and_pv14():
             continue
         if {"utils.key_balancer", "key_balancer"} & names:
             importers.append(rel.as_posix())
-    assert importers == []
+    assert importers == ["codeagent/adapters/openai_compat.py"]
