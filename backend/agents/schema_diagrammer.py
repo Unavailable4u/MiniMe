@@ -27,20 +27,6 @@ from utils.llm_client import generate_text
 
 load_dotenv()
 
-# FALLBACK_CHAIN: last-resort static chain, used ONLY if
-# eo/dynamic_chain.py's build_fallback_chain() below returns nothing at
-# all (every registered account excluded/cooling down at once -- should
-# be very rare). This used to be the ONLY chain this module ever tried
-# (module-level CHAIN, one entry, GROQ_API_KEY -- "same reasoning as
-# architecture_diagrammer.py's CHAIN", i.e. the exact same known bug,
-# just never actually fixed here) -- see run_schema_diagrammer()'s real
-# call below, which now builds a live, quota-ranked, multi-provider
-# chain instead.
-FALLBACK_CHAIN = [
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY", "timeout": 30},
-    {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY", "timeout": 30},
-]
-
 SCHEMA_DIAGRAM_KEY = "schema_diagram"
 
 # Mermaid erDiagram crow's-foot relationship tokens, keyed by the plain
@@ -148,11 +134,11 @@ def run_schema_diagrammer(session_id: str = None, tier: int = None,
 
     # Bug fix (2026-08-12): deferred import -- see eo/dynamic_chain.py's
     # module docstring for why this can't be a module-level import.
-    # Quota-ranked, cooldown-aware, spread across providers -- replaces
-    # the old single-entry CHAIN that had nothing to fall back to when
-    # its one key rate-limited.
+    # The role's chain comes from the model catalog (PV-11e): the `work`
+    # slot's models, then the whole tail, so one rate-limited model never
+    # leaves it with nothing.
     from eo.dynamic_chain import build_fallback_chain
-    chain = build_fallback_chain("schema_diagrammer") or FALLBACK_CHAIN
+    chain = build_fallback_chain("schema_diagrammer")
 
     raw = generate_text(SYSTEM_PROMPT, user_prompt, chain, agent_name="Schema Diagrammer",
                          session_id=session_id, tier=tier, domain=domain)

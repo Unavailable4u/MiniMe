@@ -349,29 +349,6 @@ def _ensure_seed_embedded() -> None:
                   f"({exc.__class__.__name__}: {exc}).")
 
 
-# Same "single-pass generation, no worker pool, just try each provider
-# in order until one answers" shape agents/dataset_analyst.py's own
-# CHAIN comment gives -- this condensation call is a one-shot summarize
-# job, not something that needs the full multi-provider/quota-aware
-# fallback machinery agents/generic_worker.py builds per-role. Kept as
-# a short hardcoded chain here rather than importing generic_worker's
-# _build_fallback_chain()/_chain_step_for() -- those are keyed off
-# AGENT_CAPABILITIES role tags this module has no role identity to
-# supply, and importing agents.generic_worker from here would also
-# invert the dependency direction generic_worker.py's own module
-# docstring already establishes (it imports FROM eo.skill_library, not
-# the other way around).
-CONDENSE_CHAIN = [
-    # llama-3.3-70b-versatile decommissioned by Groq; migrated to the two
-    # models Groq's decommission notice suggested in its place.
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY"},
-    {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY"},
-    # OR-3f: Cerebras -> OpenRouter, same slot (was CEREBRAS_API_KEY_1).
-    # "openrouter/free" is OpenRouter's own auto-router, not a pinned
-    # model slug (see utils/llm_client.py's OR-1 notes).
-    {"provider": "openrouter", "model": "openrouter/free", "key_env": "OPENROUTER_API_KEY_1"},
-]
-
 CONDENSE_SYSTEM_PROMPT = (
     "You are writing a short, reusable \"how to\" skill doc for another AI "
     "agent that will read it before attempting a task of this same kind in "
@@ -463,10 +440,16 @@ def ensure_skill_for_task(task_text: str) -> str:
             for s in sources[:MAX_RESEARCH_SOURCES]
         )[:6000]
 
+        # PV-11e: the condensation call takes the `skill_library` role's chain
+        # from the catalog (this module used to hold its own Groq/OpenRouter
+        # list). Deferred import: eo.dynamic_chain imports eo.registry, which
+        # imports agents/ modules that import this one at load time.
+        from eo.dynamic_chain import build_fallback_chain
+
         raw = generate_text(
             system_prompt=CONDENSE_SYSTEM_PROMPT,
             user_content=f"Task type: {task_descriptor}\n\nResearch sources:\n{source_text}",
-            chain=CONDENSE_CHAIN,
+            chain=build_fallback_chain("skill_library"),
             agent_name="skill_library:condense",
         )
         doc_text = raw.strip()

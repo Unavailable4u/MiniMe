@@ -60,6 +60,11 @@ CLEAN_FILES = [
     "agents/mech_section_pool.py",
     "agents/mech_subsection_pool.py",
     "agents/component_spec_lookup.py",  # DIGIKEY only: _legacy_key_lint.ALLOWED_IN_FILE
+    # PV-11e, memory, graph, skills and diagrams
+    "eo/knowledge_graph.py",
+    "eo/skill_library.py",
+    "agents/architecture_diagrammer.py",
+    "agents/schema_diagrammer.py",
 ]
 
 

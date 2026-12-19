@@ -13,9 +13,9 @@ public function documents for itself when the underlying Vector/HF
 call fails.
 
 Isolation: knowledge_graph.py does `from memory.bus import
-vector_index` and `from utils.llm_client import log_usage, embed_text`
-(bound names in its own namespace), so tests patch `vector_index`,
-`embed_text`, and `log_usage` on the knowledge_graph module object
+vector_index` and `from utils.llm_client import embed_text`
+(bound names in its own namespace), so tests patch `vector_index` and
+`embed_text` on the knowledge_graph module object
 itself, same gotcha as every other cache/store module in this batch.
 `vector_index()` returns something shaped like an upstash_vector.Index
 -- FakeIndex/FakeMatch below are minimal stand-ins for just the surface
@@ -95,7 +95,6 @@ def fake_index(monkeypatch):
     index = FakeIndex()
     monkeypatch.setattr(knowledge_graph, "vector_index", lambda: index)
     monkeypatch.setattr(knowledge_graph, "embed_text", lambda text: [0.1, 0.2, 0.3])
-    monkeypatch.setattr(knowledge_graph, "log_usage", lambda *a, **k: None)
     return index
 
 

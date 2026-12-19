@@ -50,19 +50,6 @@ from utils.llm_client import generate_text
 
 load_dotenv()
 
-# FALLBACK_CHAIN: last-resort static chain, used ONLY if
-# eo/dynamic_chain.py's build_fallback_chain() below returns nothing at
-# all (every registered account excluded/cooling down at once -- should
-# be very rare). This used to be the ONLY chain this module ever tried
-# (module-level CHAIN, one entry, GROQ_API_KEY), which is exactly why a
-# single rate-limited key produced a hard crash with nothing to fall
-# back to (see run_architecture_diagrammer()'s real call below, which now
-# builds a live, quota-ranked, multi-provider chain instead).
-FALLBACK_CHAIN = [
-    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY", "timeout": 30},
-    {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY", "timeout": 30},
-]
-
 ARCHITECTURE_DIAGRAM_KEY = "architecture_diagram"
 
 SYSTEM_PROMPT = """You are a software architecture diagrammer for a PRD-to-\
@@ -207,11 +194,11 @@ def run_architecture_diagrammer(session_id: str = None, tier: int = None,
     # module docstring for why this can't be a module-level import
     # (eo.registry imports this module at load time; eo.dynamic_chain
     # imports eo.registry at ITS module level, so importing it here up
-    # top would close a circular loop). Quota-ranked, cooldown-aware,
-    # spread across providers -- replaces the old single-entry CHAIN
-    # that had nothing to fall back to when its one key rate-limited.
+    # top would close a circular loop). The role's chain comes from the
+    # model catalog (PV-11e): the `work` slot's models, then the whole
+    # tail, so one rate-limited model never leaves it with nothing.
     from eo.dynamic_chain import build_fallback_chain
-    chain = build_fallback_chain("architecture_diagrammer") or FALLBACK_CHAIN
+    chain = build_fallback_chain("architecture_diagrammer")
 
     raw = generate_text(SYSTEM_PROMPT, user_prompt, chain, agent_name="Architecture Diagrammer",
                          session_id=session_id, tier=tier, domain=domain)

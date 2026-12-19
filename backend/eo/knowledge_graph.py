@@ -35,7 +35,7 @@ from datetime import UTC, datetime
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from memory.bus import vector_index
-from utils.llm_client import embed_text, log_usage
+from utils.llm_client import embed_text
 
 ID_PREFIX = "node"
 
@@ -64,7 +64,7 @@ def write_node(
     tags: list | None = None,
     node_id: str | None = None,
     session_id: str = None,
-    tier: int = None,
+    tier: int = None,  # accepted and unused since PV-11e (kept so callers need no change)
 ) -> str | None:
     """Embeds `content` (pass a summary instead of the full text for long
     sources, e.g. PDFs -- the blueprint's own guidance) and upserts it as
@@ -90,12 +90,6 @@ def write_node(
         print(f"  [Knowledge Graph] embed failed, node not stored: {exc}")
         return None
 
-    # Same placement rationale as memory_search.py: log right after the
-    # embed call succeeds, so a downstream Vector failure doesn't hide
-    # the fact that the billable HF call already happened.
-    log_usage("huggingface", "HUGGINGFACE_API_KEY", None,
-              session_id=session_id, tier=tier, agent_name="Knowledge Graph")
-
     metadata = {
         "workspace_id": workspace_id,
         "section": section,
@@ -110,8 +104,8 @@ def write_node(
         # docstring keeps this bounded.
         "content": content,
     }
-    # session_id was already an accepted param (used above only for
-    # log_usage's per-session usage tracking) but was never actually
+    # session_id used to be passed only to the embedding's usage log (removed
+    # in PV-11e: the embedding records no usage) and was never actually
     # persisted onto the node itself. Data Layer §0/§10 needs this on
     # source nodes so per-chat backlink filtering ("this chat only" vs
     # "whole project") has something to key off at read time. Optional
@@ -188,7 +182,7 @@ def search_nodes(
     node_type: str | None = None,
     tags: list | None = None,
     session_id: str = None,
-    tier: int = None,
+    tier: int = None,  # accepted and unused since PV-11e (kept so callers need no change)
 ) -> list[dict]:
     """Global search (§0.1) and the tag-filterable search §0.4 promises
     "for free" once tags ride along as node metadata. Always scoped to a
@@ -200,9 +194,6 @@ def search_nodes(
     except Exception as exc:
         print(f"  [Knowledge Graph] search embed failed: {exc}")
         return []
-
-    log_usage("huggingface", "HUGGINGFACE_API_KEY", None,
-              session_id=session_id, tier=tier, agent_name="Knowledge Graph")
 
     filter_clauses = [f"workspace_id = '{workspace_id}'"]
     if section:

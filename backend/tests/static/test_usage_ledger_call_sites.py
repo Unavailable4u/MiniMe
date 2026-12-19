@@ -102,7 +102,12 @@ def _scan() -> Counter:
         rel = path.relative_to(BACKEND).as_posix()
         if rel.startswith(("tests/", "scripts/")):
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        if {".venv", "venv", "site-packages", "node_modules"} & set(path.relative_to(BACKEND).parts):
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except UnicodeDecodeError:
+            continue  # not one of ours (a vendored file in another encoding)
         aliases = set(TARGETS)
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("llm_client"):

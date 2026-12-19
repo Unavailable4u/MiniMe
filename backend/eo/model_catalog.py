@@ -246,6 +246,13 @@ ROLE_TO_SLOT: dict = {
     "mech_primitive": "fast",
     "mech_section": "fast",
     "mech_subsection": "fast",
+    # PV-11e, memory, graph, skills and diagrams. The two diagrammers once
+    # crashed on a one-entry chain; they get the work slot and the full tail.
+    # knowledge_graph has no entry: it makes no model call (it embeds and
+    # writes), so there is no chain to build.
+    "architecture_diagrammer": "work",
+    "schema_diagrammer": "work",
+    "skill_library": "work",
 }
 
 # ---------------------------------------------------------------------------
