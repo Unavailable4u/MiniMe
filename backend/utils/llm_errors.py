@@ -97,6 +97,20 @@ _ZERO_QUOTA_MARKERS = (
     "limit: 0,",
 )
 
+# PV-14: a depleted prepaid balance is a BILLING failure, not a malformed
+# request. Anthropic answers it with HTTP 400 ("Your credit balance is too low
+# to access the Anthropic API. Please go to Plans & Billing to upgrade or
+# purchase credits."), others with 402. Deliberately absent: the generic "check
+# your plan and billing details" -- Gemini's ordinary 429 says that too.
+_BILLING_MARKERS = (
+    "credit balance is too low",
+    "insufficient credit",
+    "purchase credits",
+    "billing_error",
+    "payment required",
+)
+_BILLING_STATUS_CODES = {402}
+
 _MALFORMED_REQUEST_STATUS_CODES = {400}
 _PERMANENT_AUTH_STATUS_CODES = {401, 403}
 _TRANSIENT_NETWORK_STATUS_CODES = {408, 500, 502, 503, 504}
@@ -239,3 +253,23 @@ def is_zero_quota(exc, response=None) -> bool:
         body = str(exc)
     body = body.lower()
     return any(marker in body for marker in _ZERO_QUOTA_MARKERS)
+
+
+def is_billing_error(exc, response=None) -> bool:
+    """PV-14: True when the failure is a depleted balance or an unpaid account
+    (HTTP 402, or a body that says so; see _BILLING_MARKERS). The retry engine
+    checks this BEFORE classify_error(), because Anthropic reports it as an HTTP
+    400 that classify_error() would read as a malformed request. It is handled
+    like PERMANENT_AUTH: the key leaves rotation, retrying it is pointless.
+    Always False for a 5xx (a server error is never the account's fault).
+    Never raises."""
+    try:
+        status = _status_code_from_exc(exc, response=response)
+        if status is not None and status >= 500:
+            return False
+        if status in _BILLING_STATUS_CODES:
+            return True
+        body = _body_text(exc, response=response)
+    except Exception:
+        return False
+    return any(marker in body for marker in _BILLING_MARKERS)

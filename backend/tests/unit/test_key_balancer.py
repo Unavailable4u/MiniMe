@@ -640,8 +640,14 @@ def _busy_balancer(clock, waiter):
 def test_request_shutdown_during_a_wait_raises_shutdown_requested(pv14_waiter, monkeypatch):
     llm_client, _, waiter = pv14_waiter
     clock = FakeClock()
-    monkeypatch.setattr(llm_client.time, "sleep",
-                        lambda s: (clock.__setattr__("t", clock.t + s), llm_client.request_shutdown()))
+    # _interruptible_sleep() waits on the shutdown event itself (no plain sleep
+    # in llm_client.py): advance the fake clock, then ask for the shutdown; the
+    # real Event.wait() returns True once the event is set, so does this one.
+    def fake_wait(seconds):
+        clock.t += seconds
+        llm_client.request_shutdown()
+        return True
+    monkeypatch.setattr(llm_client._SHUTDOWN_REQUESTED, "wait", fake_wait)
     bal = _busy_balancer(clock, waiter)
     start = clock.t
     with pytest.raises(llm_client.ShutdownRequested):
@@ -652,9 +658,11 @@ def test_request_shutdown_during_a_wait_raises_shutdown_requested(pv14_waiter, m
 def test_a_stopped_run_during_a_wait_raises_run_stopped(pv14_waiter, monkeypatch):
     llm_client, run_guard, waiter = pv14_waiter
     clock = FakeClock()
-    monkeypatch.setattr(llm_client.time, "sleep",
-                        lambda s: (clock.__setattr__("t", clock.t + s),
-                                   run_guard.request_cancel("sess-stop", "user pressed stop")))
+    def fake_wait(seconds):
+        clock.t += seconds
+        run_guard.request_cancel("sess-stop", "user pressed stop")
+        return False                                     # the event itself stays unset
+    monkeypatch.setattr(llm_client._SHUTDOWN_REQUESTED, "wait", fake_wait)
     bal = _busy_balancer(clock, waiter)
     with pytest.raises(llm_client.RunStopped):
         bal.acquire("groq-120b", 1, session_id="sess-stop", max_wait_s=20)
@@ -807,6 +815,60 @@ def test_window_sums_always_equal_the_entries_they_hold():
 
 
 # ---------------------------------------------------------------------------
+# pool_budgets and mark_unhealthy (added by PV-14)
+# ---------------------------------------------------------------------------
+
+def test_pool_budgets_are_the_effective_per_key_numbers():
+    bal, _ = make(rpm=30, tpm=8000)
+    assert bal.pool_budgets("groq-120b") == {"rpm": 30, "tpm": 8000}
+
+
+def test_pool_budgets_follow_the_target_fraction_and_process_share():
+    bal, _ = make(settings=kb.Settings(target_fraction=0.5, process_share=0.5), rpm=40, tpm=8000)
+    assert bal.pool_budgets("groq-120b") == {"rpm": 10, "tpm": 2000}
+
+
+def test_pool_budgets_is_a_copy_and_an_unknown_pool_is_a_key_error():
+    bal, _ = make(tpm=100)
+    bal.pool_budgets("groq-120b")["tpm"] = 1
+    assert bal.pool_budgets("groq-120b") == {"tpm": 100}
+    with pytest.raises(KeyError):
+        bal.pool_budgets("no-such-pool")
+
+
+def test_mark_unhealthy_skips_the_key_until_the_time_is_up():
+    bal, clock = make(keys=("K1", "K2"))
+    bal.mark_unhealthy("K1")
+    assert bal.is_blocked("K1") and not bal.is_blocked("K2")
+    assert names([bal.acquire("groq-120b", 1, max_wait_s=0) for _ in range(3)]) == ["K2", "K2", "K2"]
+    clock.t += kb.UNHEALTHY_S + 1
+    assert not bal.is_blocked("K1")
+    assert key(bal, "K1")["unhealthy"] is False
+
+
+def test_mark_unhealthy_takes_an_explicit_duration_and_never_shortens():
+    bal, clock = make(keys=("K1", "K2"))
+    bal.mark_unhealthy("K1", 10)
+    assert key(bal, "K1")["unhealthy_for_s"] == 10.0
+    bal.mark_unhealthy("K1", 2)
+    assert key(bal, "K1")["unhealthy_for_s"] == 10.0
+
+
+def test_mark_unhealthy_on_an_unknown_key_is_a_no_op():
+    bal, _ = make(keys=("K1",))
+    bal.mark_unhealthy("NOT_A_KEY")
+    assert not bal.is_blocked("NOT_A_KEY") and not bal.is_blocked("K1")
+
+
+def test_the_module_level_wrappers_use_the_process_balancer():
+    bal, _ = make(keys=("K1", "K2"), tpm=500)
+    kb.reset_balancer(bal)
+    assert kb.pool_budgets("groq-120b") == {"tpm": 500}
+    kb.mark_unhealthy("K2")
+    assert kb.is_blocked("K2")
+
+
+# ---------------------------------------------------------------------------
 # Static guarantees
 # ---------------------------------------------------------------------------
 
@@ -841,9 +903,10 @@ def _default_wait_line():
     raise AssertionError("no _default_wait")
 
 
-def test_nothing_imports_the_balancer_until_pv13_and_pv14():
-    """PV-07 adds the module 'not wired yet'. PV-13 and PV-14 import it; the
-    first of them deletes this test."""
+def test_only_the_code_agent_and_the_llm_client_import_the_balancer():
+    """PV-13 wired the balancer into the code agent (codeagent/adapters/openai_compat.py, `stream_leased`, which
+    anthropic_native.py reuses). PV-14 wired the rest of the call path: utils/llm_client.py is the second and last
+    importer."""
     importers = []
     for path in sorted(BACKEND.rglob("*.py")):
         rel = path.relative_to(BACKEND)
@@ -857,4 +920,4 @@ def test_nothing_imports_the_balancer_until_pv13_and_pv14():
             continue
         if {"utils.key_balancer", "key_balancer"} & names:
             importers.append(rel.as_posix())
-    assert importers == []
+    assert importers == ["codeagent/adapters/openai_compat.py", "utils/llm_client.py"]

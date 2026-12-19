@@ -31,7 +31,7 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | PV-11e | Replace hardcoded chains, batch e | 2026-12-19 | _(this commit)_ | _(your run; 8,966 expected)_ |
 | PV-12 | Committees, reviewers and the role-coverage test | 2026-12-20 | _(this commit)_ | _(your run; 9,006 expected)_ |
 | PV-13 | Code agent endpoints, leases and effort | 2026-12-20 | _(this commit)_ | _(your run; 9,076 expected)_ |
-| PV-14 | Gut the retry engine; wire in the balancer and the effort | | | |
+| PV-14 | Gut the retry engine; wire in the balancer and the effort | 2026-12-20 | _(this commit)_ | _(your run; nothing was run by the author)_ |
 | PV-15 | Retire the pool machinery | | | |
 | PV-16 | API routes, Token Usage tab, frontend | | | |
 | PV-17 | Residue gate and test cleanup | | | |
@@ -1188,7 +1188,11 @@ is yours to run. Source files (all under `backend/`): `codeagent/providers.py` (
    `MINIME_USE_DEV_KEYS`) through a new `clear_provider_keys`; the build test sets `PROD_GROQ_120B_KEY_1`; the "reports every
    missing setting" test expects `providers.missing_keys_message()`. `tests/integration/test_hello_run_e2e.py::
    test_no_provider_key_is_provider_unavailable` clears the catalog's keys instead of reading `hello._PROVIDERS`.
-   `test_no_legacy_keys.py` lists `providers.py`, `hello.py`, `wiring.py` and `loop.py` in `CLEAN_FILES`. Nothing was weakened.
+   `test_no_legacy_keys.py` lists `providers.py`, `hello.py`, `wiring.py` and `loop.py` in `CLEAN_FILES`. Two placeholder tests that were written
+   to fail when PV-13 landed are re-pinned, not deleted: `test_codeagent_anthropic_native.py::test_registered_lazily_and_only_providers_py_names_it`
+   (`providers.py` is the only codeagent file naming the adapter) and `test_key_balancer.py::
+   test_only_the_code_agents_leasing_helper_imports_the_balancer_yet` (`openai_compat.py` is the only importer; PV-14 replaces the list).
+   Nothing was weakened.
 6. **New tests.** `tests/unit/test_pv13_code_agent.py` (62 cases): the chain (slot order, one provider, dev keys, an injected
    mapping, the override), adapter kind and `build_adapter`, effort per provider and per run mode, `_with_effort`, one lease per
    request released once with each outcome (ok with actual tokens, 429 with Retry-After and no sleeping, 401/402/403, 5xx, early
@@ -1216,3 +1220,67 @@ is yours to run. Source files (all under `backend/`): `codeagent/providers.py` (
    `hello.py` and `anthropic_native.py` was done by hand; `_busy_error(ep, busy)` has an unused `busy` argument); then the full
    suite. Watch for an import cycle (`loop` imports `providers`; `openai_compat` imports `utils.key_balancer`). The 22 known
    environment failures are listed in the PV-13 handoff and are not new.
+
+## Notes PV-14 (2026-12-20): the retry engine on the key balancer
+
+**Nothing in this patch was run by its author** (the rules of the task: the user runs every test and gate). Expect failures to fix;
+the commands are at the end.
+
+1. **Engine.** `utils/llm_client.py` leases a key from the step's pool for every call (`key_balancer.acquire`), releases it before
+   any finish-reason handling, wait or retry, and books usage under the leased key's NAME. `_handle_transient_error` (new signature
+   with `pool` and `state`, 4-tuple), `_run_chain_step` (`pool=`, `timeout=`), `_walk_chain_once` (5-tuple, no `step_buckets`),
+   `generate_text` (one walk, no exhaustion wait) and the stream twin (lease held for the whole stream, released in a `finally`,
+   retry decision after the release) follow guide 4.2: auth or billing -> another key of the pool (`_KEY_HOPS_PER_STEP`), else the
+   next step; too large -> shrink in place; 429 -> zero quota next step, another free key at once, a Retry-After within
+   `retry_after_max_s` waited out by the next `acquire`, a longer one the next step; 5xx / connection / timeout -> 1 s, 2 s, then the
+   next step; malformed -> raised.
+2. **Deleted from `llm_client.py`** (zero outside callers checked): `_call_cloudflare_step`, `_step_with_key_hint`, the cooldown
+   constants (`_RATE_LIMIT_COOLDOWN_*`, `_ZERO_QUOTA_COOLDOWN_SECONDS`, `_MAX_RATE_LIMIT_RETRIES`), `_MAX_TOKENS_SAFETY_MARGIN`, the
+   header-headroom block (`_parse_reset_seconds`, `_extract_headroom_from_headers`, `_HEADROOM_*`, `_LEDGER_WAIT_CAP_SECONDS`,
+   `_MAX_LEDGER_WAIT_*`), `_ledger_gate`, `_chain_exhaustion_wait`, `_remaining_chain_headroom`, `_record_ledger_bookkeeping`.
+3. **Kept on purpose.** `_set_ledger_cooldown` is a no-op and `_is_cooling_down` is a balancer-backed check (`is_blocked`), because
+   `codeagent/adapters/openai_compat.py` still imports both. `_set_cooldown` now only marks a key unhealthy (auth or billing).
+   `QUOTA_CONFIG` rows stay as data for PV-15. `CLASSIFY_INTENT_KEY_ENV` stays as the fallback constant.
+4. **Deviations from the guide.**
+   - `max_tokens` is fitted under the pool's budgets (`_fit_max_tokens_to_pool`) and no longer capped at a per-model tpm in
+     `_max_tokens_for`.
+   - Added `pool_budgets` and `mark_unhealthy` (and module wrappers) to `utils/key_balancer.py`.
+   - `step_buckets` is dropped from the walkers.
+   - Connection errors are added to `_TRANSIENT_SDK_ERRORS`.
+   - The empty-reasoning 4x retry now also covers Groq and Gemini, and every one of the three is capped at the catalog's
+     `max_output_tokens`.
+   - `classify_tool_intent` takes the first key of the `groq-120b` pool, else `CLASSIFY_INTENT_KEY_ENV`.
+   - `is_billing_error(exc, response=None)` is new in `utils/llm_errors.py` (402, or the markers "credit balance is too low",
+     "insufficient credit", "purchase credits", "billing_error", "payment required"; false for 5xx; the generic "check your plan and
+     billing details" is NOT a marker). An Anthropic depleted balance arrives as HTTP 400, which `classify_error` reads as malformed,
+     so billing is checked first.
+   - `openai_compat.py`: `PROVIDER_FACTORIES` is groq and gemini; `Endpoint.note_failure` calls `_set_cooldown` only for
+     `PERMANENT_AUTH`. A leftover `provider == "mistral"` call-id rule is harmless and left alone.
+5. **Tests.**
+   - New: `tests/integration/test_retry_policy_regression.py` (about 20 cases; replaces the deleted
+     `test_openrouter_regression.py`) and `tests/unit/pool_testkit.py` (fake clock, pool keys named `PROD_*_KEY_1`, backoff
+     recorder, jitter off).
+   - `test_key_balancer.py`: seven new tests; the importer test is renamed and updated, not deleted; the two wait tests patch
+     `llm_client._SHUTDOWN_REQUESTED.wait`. `test_llm_errors.py`: `is_billing_error`.
+   - Harnesses moved to pool keys and a fake-clock balancer, with the `rate_ledger` and `time.sleep` patches removed:
+     `test_effort.py`, `test_llm_client_anthropic.py` (keys renamed `PROD_ANTHROPIC_KEY_1` / `_2`; the cooldown-bus assertions became
+     balancer assertions; new cases for the 429 hop, short and long Retry-After, the 401 hop, the 400 depleted balance and the 5xx
+     backoff), `tests/integration/test_usage_logging.py`, `test_usage_ledger_hook.py`, `test_eo_inspector.py` (Groq and Gemini pools
+     only, so no real Anthropic client is built).
+   - `test_codeagent_adapter.py`: `PROVIDER_FACTORIES` assert, the mistral smoke test became a gemini one, the cooldown tests use
+     real pool key names through a `pool_balancer` fixture, and the 429 case now asserts the key is NOT cooled (only auth and billing
+     take a key out of rotation there).
+   - `test_dynamic_chain_catalog.py`: the `_step_with_key_hint` test became a `_pool_for_step` test.
+     `test_agent_dependency_mapper.py`: a cloudflare step became a groq one. `test_effort.py`: the headroom test checks the catalog
+     maximum instead of the removed tpm clamp.
+   - Not changed, because they patch `generate_text` or already build their own balancer: `test_parallel_execution.py`,
+     `test_agent_output_organizer.py`, `test_agent_architecture_diagrammer.py`, `test_pv13_code_agent.py`.
+6. **Left for PV-15.** Comments naming deleted functions in `eo/sga.py`, `eo/concurrency_gate.py` (which still imports `rate_ledger`
+   and `llm_client._max_tokens_for`), `utils/rate_ledger.py` and `utils/capability_tools.py`. `backend/scripts/test_all_keys.py` keeps
+   its own Mistral and OpenRouter base URLs (a separate script).
+7. **Checks to run** (all yours), from `backend/`: the gate grep for `rate_ledger.`, `time.sleep` and the deleted names in
+   `utils/llm_client.py` (no match expected); `pytest tests/unit/test_key_balancer.py tests/unit/test_llm_errors.py
+   tests/integration/test_retry_policy_regression.py -q`; then `pytest tests/unit/test_llm_client_anthropic.py
+   tests/unit/test_effort.py tests/unit/test_codeagent_adapter.py tests/unit/test_dynamic_chain_catalog.py tests/integration -q`;
+   then `pytest tests/unit tests/integration tests/static -rs`. Assertions worth a look if one fails: the exact backoff lists
+   (`[1.0, 2.0, 1.0, 2.0]` in `test_effort.py`), the waited seconds on a Retry-After, and the 400 depleted-balance case.

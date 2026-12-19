@@ -643,6 +643,33 @@ class KeyBalancer:
                         return True
         return False
 
+    def pool_budgets(self, pool) -> dict:
+        """The pool's effective per-key budgets, e.g. {"rpm": 28, "tpm": 5600}.
+        A caller sizes max_tokens against these so a call never asks for more
+        than one key can ever grant (that would raise PoolBusy "too_large")."""
+        p = self._pool(pool)
+        with p.lock:
+            self._refresh(p, self._clock())
+            return dict(p.spec.budgets)
+
+    def mark_unhealthy(self, key_env, seconds=None) -> None:
+        """Take `key_env` out of rotation, in every pool that holds it, for
+        `seconds` (default UNHEALTHY_S). Used when a caller learns of an auth
+        or billing failure outside a lease."""
+        span = UNHEALTHY_S if seconds is None else min(_MAX_SETTING_S, _seconds(seconds))
+        for name in model_catalog.POOLS:
+            p = self._pool(name)
+            with p.lock:
+                now = self._clock()
+                self._refresh(p, now)
+                state = p.states.get(key_env)
+                if state is None:
+                    continue
+                state.unhealthy_until = max(state.unhealthy_until, now + span)
+                state.failed_at = now
+                _logger.warning("key_balancer: %s/%s unhealthy for %ds (marked)",
+                                p.name, key_env, int(span))
+
     def snapshot(self) -> dict:
         """Per pool and key: in-flight, concurrency limit, requests and tokens
         in the last 60 s, requests in the last 24 h, seconds left blocked or
@@ -728,6 +755,14 @@ def release(lease, *, actual_tokens=None, outcome="ok", retry_after_s=None) -> N
 
 def is_blocked(key_env) -> bool:
     return get_balancer().is_blocked(key_env)
+
+
+def pool_budgets(pool) -> dict:
+    return get_balancer().pool_budgets(pool)
+
+
+def mark_unhealthy(key_env, seconds=None) -> None:
+    get_balancer().mark_unhealthy(key_env, seconds)
 
 
 def snapshot() -> dict:

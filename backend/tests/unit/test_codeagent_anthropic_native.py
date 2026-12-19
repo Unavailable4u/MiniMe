@@ -293,13 +293,15 @@ def test_missing_usage_is_unreported_not_an_error():
 
 # ---- registration -------------------------------------------------------------------------------------------
 
-def test_registered_lazily_and_nothing_selects_it():
+def test_registered_lazily_and_only_providers_py_names_it():
     assert adapters.adapter_class("anthropic_native") is an.AnthropicNativeAdapter
     assert adapters.adapter_class("openai_compat") is oc.OpenAICompatAdapter
     import pathlib
     root = pathlib.Path(__file__).resolve().parents[2] / "codeagent"
     users = [p.name for p in root.glob("*.py") if "anthropic_native" in p.read_text(encoding="utf-8")]
-    assert users == [], users                                                   # wiring.py etc. untouched until PV-13
+    # PV-13: codeagent/providers.py is the one place that names the adapter (adapter_kind); loop.py, hello.py and
+    # wiring.py reach it through that, so a second file naming it is a second place to keep in step.
+    assert users == ["providers.py"], users
 
 
 def test_from_chain_rejects_other_providers():

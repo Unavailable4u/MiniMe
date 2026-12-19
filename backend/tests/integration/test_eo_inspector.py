@@ -35,7 +35,11 @@ migrations that landed since the original file was written:
 """
 import os
 
+import pytest
+
 from eo import inspector
+from tests.unit.pool_testkit import use_pool_keys
+from utils import key_balancer as kb
 
 # ---------------------------------------------------------------------------
 # 1. Schema validation — no network.
@@ -209,9 +213,19 @@ class _FakeWorkingClient:
                     return _FakeRawResponse(_FakeResponse(_FakeWorkingClient.GOOD_JSON))
 
 
-def test_fallback_chain_engages_when_both_groq_accounts_fail(monkeypatch):
-    """CHAIN is Groq KEY_1 -> Groq KEY_2 -> Gemini KEY_10 -> Gemini KEY_11
-    now (GitHub Models retired) -- both Groq steps must be exhausted
+@pytest.fixture
+def pool_keys(monkeypatch):
+    """PV-14: the Inspector's chain is the catalog's, and every step leases its key from its pool. The Groq and
+    Gemini pools have a key in the environment (placeholder value; the provider clients below are fakes) and the
+    balancer runs on a fake clock, so a rate-limit wait costs no real time. The Anthropic pool has no key on
+    purpose: a step on it is skipped, so no real client is ever built."""
+    use_pool_keys(monkeypatch, pools=("groq-120b", "groq-20b", "gemini"))
+    yield
+    kb.reset_balancer()
+
+
+def test_fallback_chain_engages_when_the_groq_steps_fail(monkeypatch, pool_keys):
+    """The Inspector's chain is the catalog's (Groq first); every Groq step must be given up on
     before the Gemini fallback engages."""
     from utils import llm_client
 
@@ -223,17 +237,13 @@ def test_fallback_chain_engages_when_both_groq_accounts_fail(monkeypatch):
 
     monkeypatch.setattr(llm_client, "_get_groq", fake_get_groq)
     monkeypatch.setattr(llm_client, "_get_gemini", fake_get_gemini)
-    monkeypatch.setenv("EO_INSPECTOR_GROQ_KEY_1", "fake")
-    monkeypatch.setenv("EO_INSPECTOR_GROQ_KEY_2", "fake")
-    monkeypatch.setenv("GEMINI_API_KEY_10", "fake")
-    monkeypatch.setenv("GEMINI_API_KEY_11", "fake")
 
     result = inspector.classify("write a small script that reverses a string")
     assert result["path"] == "direct"
     assert result["confidence"] == 0.82
 
 
-def test_raises_when_every_provider_in_chain_fails(monkeypatch):
+def test_raises_when_every_provider_in_chain_fails(monkeypatch, pool_keys):
     from utils import llm_client
 
     def fake_get_groq(key_env, timeout=None):
@@ -244,8 +254,6 @@ def test_raises_when_every_provider_in_chain_fails(monkeypatch):
 
     monkeypatch.setattr(llm_client, "_get_groq", fake_get_groq)
     monkeypatch.setattr(llm_client, "_get_gemini", fake_get_gemini)
-    monkeypatch.setenv("EO_INSPECTOR_GROQ_KEY_1", "fake")
-    monkeypatch.setenv("EO_INSPECTOR_GROQ_KEY_2", "fake")
 
     try:
         inspector.classify("anything")

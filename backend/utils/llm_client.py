@@ -1,122 +1,93 @@
 """
 utils/llm_client.py — replaces utils/gemini_client.py entirely.
 
-OpenRouter is not used anywhere in this system (per the v5 Master
-Blueprint correction). GitHub Models was used here too until its full
-retirement on 2026-07-30 (quota-reality fix, §4) -- every chain that
-stepped through it has since been moved onto a different provider or had
-that step removed outright; nothing in this module routes to it anymore.
-This module provides one generic generate_text() function that any agent
-can call with its own ordered fallback chain, drawn from: Groq,
-Mistral, Gemini, HuggingFace, Cloudflare Workers AI, and (PV-02) Anthropic.
+This module provides one generic generate_text() function (and its streaming
+twin, stream_completion()) that any agent can call with its own ordered
+fallback chain. Since PV-14 of the provider consolidation there are three
+providers: Groq, Gemini and Anthropic. Mistral, HuggingFace, OpenRouter and
+Cloudflare Workers AI are retired; a chain step that still names one of them
+is skipped with a warning, and a provider this module has never heard of
+raises ValueError.
 
-Each agent defines its own chain as a list of steps. Most providers
-(groq, openrouter, mistral, gemini, huggingface) are OpenAI-SDK-shaped
-and use "key_env":
+A chain step is a dict:
 
-    CHAIN = [
-        {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY"},
-        {"provider": "groq", "model": "qwen/qwen3.6-27b", "key_env": "GROQ_API_KEY"},
-        {"provider": "openrouter", "model": "openrouter/free", "key_env": "OPENROUTER_API_KEY_9"},
-    ]
+    {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "PROD_GROQ_120B_KEY_1"}
+
+`key_env` is only a HINT (the key the caller would like). The key balancer
+(utils/key_balancer.py, PV-07) picks the key at call time from the step's
+pool (see _pool_for_step()), keeps each key under its provider limits, and
+makes the call wait, hop to another key or move to the next step instead of
+sleeping through a rate limit. A step may also carry "pool", "effort_class",
+"max_tokens", "timeout" and "json_mode".
 
 Anthropic (PV-02, provider "anthropic") is the one native-SDK provider: the
 `anthropic` package, not the OpenAI shape. A step is the usual
-{"provider": "anthropic", "model": "claude-haiku-5-5", "key_env": ...} plus
-an optional "effort" ("low" / "medium" / "high", default "medium"), and
-"max_tokens", "timeout" and "json_mode" like any other step. Its own
-functions (_call_anthropic_step / _stream_anthropic_step) never send
-temperature, top_p, top_k, an assistant prefill or a `thinking` parameter,
-which Haiku 5.5 rejects or does not need; only "text" content blocks are
-read; max_tokens carries extra room for hidden thinking (see
-_anthropic_max_tokens_for). The client is built with max_retries=0 so this
-module stays the only place that retries. No chain selects it before PV-09.
+{"provider": "anthropic", "model": "claude-haiku-5-5", ...} plus an optional
+"effort" ("low" / "medium" / "high", default "medium"). Its own functions
+(_call_anthropic_step / _stream_anthropic_step) never send temperature,
+top_p, top_k, an assistant prefill or a `thinking` parameter, which Haiku 5.5
+rejects or does not need; only "text" content blocks are read; max_tokens
+carries extra room for hidden thinking (see _anthropic_max_tokens_for). The
+client is built with max_retries=0 so this module stays the only place that
+retries.
 
-Cloudflare Workers AI is a plain REST call needing two credentials, so
-its step shape is different -- "account_id_env" and "token_env" instead
-of a single "key_env":
+Retry policy (guide 4.2; the code is _run_chain_step() and
+_handle_transient_error()). Every wait is bounded and goes through
+_interruptible_sleep(), so a shutdown, a stop or a pause ends it at once.
 
-    CHAIN = [
-        {"provider": "cloudflare", "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-         "account_id_env": "CLOUDFLARE_ACCOUNT_ID_4", "token_env": "CLOUDFLARE_API_KEY_4"},
-    ]
+  * Each attempt takes a lease on one key of the pool and releases it exactly
+    once, before any wait or retry.
+  * 429: another free key of the pool is used at once, with no wait. With no
+    other key, a Retry-After of at most LLM_RETRY_AFTER_MAX_S (8 s) is waited
+    out and the call retried on the same key; a longer one (or a zero quota)
+    moves to the next step.
+  * 5xx, timeout, connection error: retry after about 1 s, then about 2 s
+    (plus up to 25% jitter), then the next step. At most 3 attempts per step.
+  * 401/403 or a billing failure: the key is out of rotation for 5 minutes (the
+    release does that), then the next key or the next step.
+  * No key of the pool is free within the acquire wait (4 s, 20 s on the last
+    step) -> the next step, recorded as a "reroute" ledger event. A pool with no
+    configured key -> the step is skipped.
+  * Unchanged: continuation on a "length" cut-off, prompt shrink on a 413,
+    structured-list shrink, the empty-reasoning retry, shutdown/pause/cancel.
+  * Every step failed -> ChainExhaustedError.
 
-generate_text() walks the chain in order, moving to the next step only on
-a rate-limit / server / transient error. A prompt or parsing error does NOT
+generate_text() walks the chain in order, moving to the next step only on a
+rate-limit / server / transient error. A prompt or parsing error does NOT
 fall through to the next provider — that would just mean the next provider
 fails the same way, and it masks real bugs.
 
-CLOUDFLARE CAVEAT (read before relying on this for usage tracking): as of
-this writing, Cloudflare Workers AI's REST response does not reliably
-include a token-usage field the way the three OpenAI-compatible providers
-do. _call_cloudflare_step() below checks for a "usage" object in the
-response and uses it if present, but on many models/accounts it will be
-absent -- in that case _log_usage() (Part 6.7) silently logs nothing for
-that call, same as it already does for any call with no usage object.
-This means a Cloudflare-only chain may show zero token count in the
-dashboard even though real calls succeeded. Verify against your actual
-account/model before assuming Cloudflare rows in the dashboard are
-complete -- request counts may be the more reliable Cloudflare signal
-for now, not token counts.
-
-Notebooks Chat-First refinement, Phase 2 step 2.1 findings -- which
-provider(s) support OpenAI-style tool calling ("tools"/"tool_choice" in
-the request, "tool_calls" in the response), checked against the actual
-models each chain is pinned to today, not just the provider in the
-abstract:
-
-  - Groq: yes, full tools/tool_choice/tool_calls, including parallel
-    tool calls. openai/gpt-oss-120b and qwen/qwen3.6-27b (the models
-    most chains use now that llama-3.3-70b-versatile is decommissioned)
-    support it.
-  - Mistral: yes. mistral-medium-latest (the model most chains use) is
-    on Mistral's own confirmed tool-calling model list.
-  - Gemini: yes, natively documented on the OpenAI-compat endpoint
-    _get_gemini() already points at. gemini-3.6-flash/
-    gemini-3.1-flash-lite (the chain models) are current-gen.
-  - HuggingFace router: yes, but support is per-model/per-backend, not
-    router-wide -- openai/gpt-oss-120b:fastest (the model
-    generic_worker.py actually uses) is HF's own documented example
-    model for tool calling, so it's a safe bet; don't assume it holds
-    for every other router model without checking.
-  - Cloudflare Workers AI: yes -- llama-3.3-70b-instruct-fp8-fast (the
-    chain model) is tagged "Function calling" in Cloudflare's own model
-    docs, with a "tools" field in the same
-    {type: "function", function: {name, description, parameters}}
-    shape the other five use.
-
-Two gaps this leaves for Phase 2 step 2.2 (converting the capability
-manifest into a tools array) and beyond, not yet addressed by anything
-in this module:
-  1. _call_step() (groq/mistral/gemini/huggingface) doesn't
-     pass "tools" into client.chat.completions.create(...) today, and
-     only ever reads choice.message.content -- it has no path back for
-     choice.message.tool_calls.
-  2. _call_cloudflare_step() is a bigger gap: it's a raw REST call, so
-     it needs an actual "tools" key built into its `payload` dict (not
-     just threaded through, like the SDK-shaped path above), and a
-     return path for a tool-call response -- right now it only ever
-     reads result.get("response", "") as plain text and has no
-     tool_calls handling at all.
+Tool calling (Notebooks Chat-First refinement, Phase 2 step 2.1 findings):
+Groq (openai/gpt-oss-120b) and Gemini's OpenAI-compatible endpoint both
+support OpenAI-style tool calling ("tools"/"tool_choice" in the request,
+"tool_calls" in the response). One gap remains, not addressed by this module:
+_call_step() doesn't pass "tools" into client.chat.completions.create(...)
+and only ever reads choice.message.content -- it has no path back for
+choice.message.tool_calls. classify_tool_intent() below talks to Groq
+directly for that reason.
 """
 
 import asyncio
+import dataclasses
 import json
 import logging
 import os
+import random
 import re
 import sys
 import threading
 import time
-from datetime import UTC, date, datetime
+from datetime import date
 
-import requests
 from anthropic import Anthropic
+from anthropic import APIConnectionError as AnthropicAPIConnectionError
 from anthropic import APIStatusError as AnthropicAPIStatusError
 from anthropic import RateLimitError as AnthropicRateLimitError
+from groq import APIConnectionError as GroqAPIConnectionError
 from groq import APIStatusError as GroqAPIStatusError
 from groq import Groq
 from groq import RateLimitError as GroqRateLimitError
+from openai import APIConnectionError as OpenAIAPIConnectionError
 from openai import APIStatusError as OpenAIAPIStatusError
 from openai import OpenAI
 from openai import RateLimitError as OpenAIRateLimitError
@@ -132,13 +103,10 @@ from memory.bus import read as bus_read
 from memory.bus import write as bus_write
 from relay.emitter import emit_event
 
-# Phase 3 (reliability_overhaul_plan.md §PHASE 3) -- rate_ledger.py's
-# QUOTA_CONFIG lookup (_tpm_limit_for) imports *this* module lazily,
-# inside a function, specifically to avoid a circular import once this
-# module imports rate_ledger at load time (see rate_ledger.py's own
-# comment on _tpm_limit_for). Safe to import at module level here as
-# long as that stays one-directional.
-from utils import rate_ledger
+# PV-14: the key balancer (utils/key_balancer.py) is the only rate-limit
+# manager of the call path. It imports nothing but eo.model_catalog and the
+# standard library, so this import cannot form a cycle.
+from utils import key_balancer
 
 # Part 26 §4 re-export: embed_text() used to be defined directly in this
 # module, but eo/routing_memory.py wanted it without the heavy groq/
@@ -152,12 +120,12 @@ from utils import rate_ledger
 from utils.embedding import embed_text, embed_text_with_fallback  # noqa: F401
 
 # Phase 3d (§PHASE 3, "If NOT OK" / exception-path dispatch) -- the error
-# taxonomy Phase 1 built. Replaces the old single _TRANSIENT_ERRORS +
-# _is_request_too_large_error() dispatch in generate_text()'s except
-# blocks below with the five-bucket recovery table classify_error()'s
-# own docstring documents; see llm_errors.py's module docstring for the
-# full table this dispatch must respect.
-from utils.llm_errors import ErrorBucket, classify_error
+# taxonomy Phase 1 built: the five-bucket recovery table classify_error()'s
+# own docstring documents (see llm_errors.py's module docstring). PV-14 adds
+# is_billing_error(), checked before classify_error() because a depleted
+# Anthropic balance comes back as an HTTP 400 that would otherwise be read as
+# a malformed request.
+from utils.llm_errors import ErrorBucket, classify_error, is_billing_error, is_zero_quota
 
 # D1 audit fix -- see eo/executor.py's matching _trace_logger; same
 # TRACE_EXPORT_FAILED marker convention so tracing-side failures from
@@ -193,12 +161,7 @@ QUOTA_CONFIG = {
         # using it as SGA's PRIMARY model (promoted for its ~2x Groq
         # throughput over gpt-oss-120b/qwen3.6-27b) -- same failure mode
         # already fixed once below for gpt-oss-safeguard-20b: with no
-        # entry here, _gating_mode_for()/_tpm_limit_for() have nothing
-        # to gate on, the ledger fails open, and the app stops
-        # self-throttling until Groq's own API starts 413ing it instead
-        # -- which would then force every SGA call back onto the
-        # (slower) gpt-oss-120b fallback anyway, quietly undoing the
-        # whole point of this promotion.
+        # entry here, quota reporting has nothing to show for it.
         #
         # UNVERIFIED PLACEHOLDER, not a confirmed figure -- unlike the
         # entries above (each individually checked against this
@@ -213,12 +176,9 @@ QUOTA_CONFIG = {
         # trusting it as a real ceiling.
         "openai/gpt-oss-20b":      {"rpm": 30, "rpd": 1000,  "tpm": 8000,  "tpd": 200000},
         # Root-cause audit fix (2026-08-27): this model was completely
-        # absent from QUOTA_CONFIG, so _gating_mode_for()/_tpm_limit_for()
-        # had nothing to gate on and every call through output_guard.py's
-        # content-safety check failed open at the ledger, only to then
-        # 413 at Groq's actual (identical) tpm ceiling. Same figures as
-        # the account's Free Plan Limits page, 2026-07-30 confirmation
-        # that covered the other groq entries above.
+        # absent from QUOTA_CONFIG. Same figures as the account's Free Plan
+        # Limits page, 2026-07-30 confirmation that covered the other groq
+        # entries above.
         "openai/gpt-oss-safeguard-20b": {"rpm": 30, "rpd": 1000, "tpm": 8000, "tpd": 200000},
         # "qwen/qwen3-32b" deliberately absent -- not in the current live
         # model list at all (see the reality guide §3). Don't add a number
@@ -250,58 +210,19 @@ QUOTA_CONFIG = {
     "cloudflare": {
         # confirmed via dash.cloudflare.com > AI > Workers AI > Usage,
         # 2026-07-30: "Daily usage (resets at 00:00 UTC) - Neurons used
-        # today: 0/10k". Ceiling only -- unit is neurons, not
-        # requests/tokens like every other entry above, so
-        # get_quota_snapshot() has a dedicated neurons-aware branch for
-        # this provider rather than reusing the requests-based math.
-        #
-        # Patch I.2 follow-up (real gating, not just reporting):
-        # "neurons_rpd" alone was never enough to actually GATE a
-        # cloudflare call -- rate_ledger._gating_mode_for() only branched
-        # on "tpm" (tokens mode) or "rpm"/"rpd" (requests mode), so both
-        # entries below used to fail open regardless of what
-        # "neurons_rpd" said; it was read solely by
-        # quota_sentinel.get_quota_snapshot()'s dashboard branch. That's
-        # fixed now: rate_ledger.py has a real "neurons" gating mode, and
-        # both entries below now also carry their verified per-token
-        # neuron rates (neurons_per_m_input_tokens/
-        # neurons_per_m_output_tokens), confirmed live against
-        # developers.cloudflare.com/workers-ai/platform/pricing/
-        # ("LLM model pricing" table), 2026-08-26 -- the ONLY per-call
-        # cost signal Workers AI actually publishes; there's no
-        # x-ratelimit-* header on its REST responses (see
-        # _call_cloudflare_step()'s own docstring), so this is what
-        # rate_ledger._estimate_neurons() multiplies a pre-flight token
-        # estimate by to get a real neuron estimate to gate on.
+        # today: 0/10k". The unit is neurons, not requests/tokens. PV-14: the
+        # Cloudflare call path is gone; these rows are kept as DATA only
+        # (eo/quota_sentinel.py still reads them until PV-15), with the
+        # per-token neuron rates confirmed against Cloudflare's published
+        # Workers AI pricing table on 2026-08-26.
         "@cf/meta/llama-3.3-70b-instruct-fp8-fast": {
             "neurons_rpd": 10000,
             "neurons_per_m_input_tokens": 26668,
             "neurons_per_m_output_tokens": 204805,
         },
-        # Patch I.2: reviewer.py's cloudflare step actually calls
-        # "@cf/meta/llama-3.1-8b-instruct" (see reviewer.py's own
-        # CLOUDFLARE_MODEL comment), a different model that had no entry
-        # here -- previously flagged, not fixed. Same 10k/day BUDGET
-        # figure as the entry above: Workers AI's neuron ceiling is
-        # account-wide, not per-model (confirmed
-        # developers.cloudflare.com/workers-ai/platform/pricing/: "Our
-        # free allocation allows anyone to use a total of 10,000 Neurons
-        # per day"), and dash.cloudflare.com > AI > Workers AI > Usage
-        # confirms every account on the free tier gets the same "Neurons
-        # used today: 0/10k" ceiling regardless of which model it calls
-        # -- this isn't a second, independently-sourced BUDGET number,
-        # it's the same free-tier ceiling applied to reviewer.py's
-        # account (CLOUDFLARE_ACCOUNT_ID_2). The PER-TOKEN rates below
-        # ARE independently sourced, though -- this is a different model
-        # with its own real cost, cheaper per output token than
-        # fp8-fast's 70b figure above (see the pricing table: this is
-        # the un-quantized 8b model, not the fp8-quantized 70b one; don't
-        # assume the smaller model name means a smaller per-token rate,
-        # check the table). If reviewer.py's account is ever moved to a
-        # paid Workers AI plan with a different BUDGET ceiling, update
-        # "neurons_rpd" here specifically -- it no longer has to move in
-        # lockstep with the fp8-fast entry above once that happens; the
-        # per-token rates are independent of plan tier either way.
+        # The 10k/day neuron ceiling is account-wide, not per model; the
+        # per-token rates below are this model's own (un-quantized 8b, so
+        # do not infer them from the fp8 70b row above).
         "@cf/meta/llama-3.1-8b-instruct": {
             "neurons_rpd": 10000,
             "neurons_per_m_input_tokens": 25608,
@@ -311,119 +232,48 @@ QUOTA_CONFIG = {
     # "github" -- retiring/retired, see the reality guide §4. Left out of
     # this rewrite deliberately rather than given a fresh per-model
     # number now.
-    # Patch I.2: "huggingface" (chat, via the router) is still not a
-    # request-count product -- it's a monthly CREDIT pool ($0.10/month
-    # free tier), so an "rpd"/"rpm"/"tpm" style number here would be a
-    # unit fabrication no matter what went in it (see the reality guide
-    # §5). Previously this was simply absent from QUOTA_CONFIG, which is
-    # indistinguishable at a glance from "nobody's gotten around to
-    # sourcing this provider's real limits yet." Made explicit instead:
-    # the string sentinel below (as opposed to every other provider's
-    # dict-of-models value) means "deliberately ungated, verified no
-    # metered ceiling exists" -- rate_ledger._config_for() and
-    # eo.quota_sentinel.get_quota_snapshot() both special-case this
-    # sentinel so a future audit of this table can tell "intentionally
-    # unmetered" apart from "missing data" at every call site that reads
-    # QUOTA_CONFIG, not just here in a comment.
+    # "huggingface" (chat, via the router) was never a request-count product:
+    # it is a monthly CREDIT pool, so a rpm/rpd/tpm figure would be a unit
+    # fabrication. The string sentinel (instead of a dict of models) means
+    # "deliberately unmetered", which eo/quota_sentinel.py special-cases.
+    # Retired by PV-14; the row stays as data until PV-15.
     "huggingface": "unmetered_credit_pool",
     "openrouter": {
-        # OR-1b (reliability_overhaul_plan.md). No "tpm"/"tpd" here,
-        # deliberately -- OR-1's live header check (test_openrouter.py)
-        # confirmed OpenRouter never sends x-ratelimit-* headers on any
-        # model, and its own docs describe the free tier as a REQUEST
-        # count ceiling (not token-based) in the first place, so a "tpm"
-        # entry would be fabricating a number nothing actually enforces.
-        # rate_ledger._gating_mode_for() reads the absence of "tpm" here
-        # as the signal to gate this provider on request count instead
-        # (OR-1d) -- don't add a "tpm" figure later without re-checking
-        # that function's docstring, it would silently switch this
-        # provider back to token-based gating.
-        #
-        # rpm=20, rpd=50 confirmed against OpenRouter's published free-tier
-        # limits as of 2026-08-23 (per-key, applies at $0 account balance):
-        # 20 requests/minute, 50 requests/day. Buying >=$10 of credit once
-        # raises the DAILY figure to 1000 (the per-minute 20 rpm cap is
-        # fixed regardless of credit) -- if/when this account's balance
-        # changes, update "rpd" here to match, or the ledger will start
-        # blocking calls the account could actually still make.
-        #
-        # "openrouter/free" is OpenRouter's own auto-router across
-        # whatever free models are currently live (see llm_client.py's
-        # OPENROUTER_BASE_URL comment for why CHAINs should route through
-        # this rather than a pinned "<vendor>/<model>:free" slug -- two
-        # different pinned slugs 404'd within one debugging session).
-        # Limits are enforced per underlying model in principle, but this
-        # codebase has no way to know in advance which model the router
-        # will pick for a given call, so key_id-level rpm/rpd here is the
-        # best available approximation, not a per-model guarantee.
+        # OR-1b. No "tpm"/"tpd" here, deliberately: OpenRouter's free tier is
+        # a REQUEST count ceiling and it sends no x-ratelimit-* headers, so a
+        # token figure would be fabricated. rpm=20, rpd=50 are OpenRouter's
+        # published per-key free-tier limits as of 2026-08-23 (the daily
+        # figure rises to 1000 after a one-time credit purchase). Retired by
+        # PV-14; the row stays as data until PV-15.
         "openrouter/free": {"rpm": 20, "rpd": 50},
     },
 }
 
-# Quota-reality fix, §4 (2026-07-30): GitHub Models retired in full --
-# GITHUB_MODELS_BASE_URL and _get_github() below are removed as part of
-# this same pass, now that no CHAIN anywhere in the repo still steps
-# through "github".
+# Quota-reality fix, §4 (2026-07-30): GitHub Models retired in full.
+# PV-14 retires Mistral, HuggingFace (router), OpenRouter and Cloudflare
+# Workers AI the same way: their base URLs, client getters and call paths are
+# gone from this module, and QUOTA_CONFIG above keeps their old rows only
+# because eo/quota_sentinel.py and the rate-ledger module still read it
+# (PV-15 removes both). The three providers left are Groq, Gemini and
+# Anthropic.
 
-# Mistral La Plateforme is also OpenAI-SDK-compatible (same trick as
-# GitHub Models above) -- added so documentation_agent.py / final_qa.py
-# can route through generate_text() instead of hand-rolling their own
-# OpenAI client, which is the only way their calls get usage-logged.
-MISTRAL_BASE_URL = "https://api.mistral.ai/v1"
-
-# Gemini's OpenAI-compatibility layer -- same trick again. Confirmed
-# current against Google's own OpenAI-compatibility docs at wiring time;
-# Google has iterated on this path before, so re-verify against
+# Gemini's OpenAI-compatibility layer: a normal OpenAI client pointed at
+# GEMINI_BASE_URL, so no new SDK dependency and no new branch in _call_step()
+# (it is already provider-agnostic OpenAI-shaped). Confirmed current against
+# Google's own OpenAI-compatibility docs at wiring time; Google has iterated
+# on this path before, so re-verify against
 # https://ai.google.dev/gemini-api/docs/openai if calls start 404ing.
 # Trailing slash matters -- Google's own examples include it.
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 
-# Hugging Face's Inference Providers router -- also OpenAI-SDK-compatible,
-# but unlike Gemini/Mistral/GitHub its `model` string isn't just a bare
-# model id: HF fans one id out across multiple backend providers
-# (Cerebras, Together, Fireworks, etc.), so you address a specific one
-# with "<repo_id>:<provider>" (e.g. "openai/gpt-oss-120b:cerebras"), or
-# let HF pick for you with the "<repo_id>:fastest"/":cheapest"/":auto"
-# suffix. A bare repo id with no suffix works but is under-specified --
-# always use a suffix in this codebase's CHAINs so the choice is explicit
-# and reproducible, not whatever HF's default happened to be that day.
-# GET https://router.huggingface.co/v1/models (Bearer $HUGGINGFACE_API_KEY)
-# lists what's actually live right now -- re-check there if a model:provider
-# pair below starts 404ing, HF's provider roster shifts over time.
-HF_ROUTER_BASE_URL = "https://router.huggingface.co/v1"
-
-# OpenRouter -- also OpenAI-SDK-compatible (same base_url trick as
-# Mistral/Gemini/HF above), added per reliability_overhaul_plan.md OR-1a.
-#
-# OR-1's manual header check (test_openrouter.py) confirmed OpenRouter never
-# sends x-ratelimit-* headers on chat completions, on any model tried --
-# unlike groq/mistral/gemini, so record_headroom() will just get an
-# empty `headers` back for this provider every time. That's expected, not a
-# bug; the request-count-based gating this implies is a separate rate_ledger
-# extension (OR-1c note in the plan) and is NOT part of this patch.
-#
-# Also per OR-1's live testing: OpenRouter's free-model roster rotates fast
-# enough that hardcoding any specific "<vendor>/<model>:free" slug is not
-# safe -- two different slugs 404'd within the same debugging session.
-# CHAINs in this codebase should route through "openrouter/free" (OpenRouter's
-# own auto-router across whatever free models are currently live) rather than
-# a pinned slug. See _call_step()'s _is_openrouter_reasoning_guard branch
-# below for the failure mode that showed up under that router (a reasoning
-# model silently burning the whole max_tokens budget on hidden reasoning,
-# returning empty text with finish_reason == "length").
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-
 # Bug fix (2026-09-13, SGA Groq-latency audit): _call_step()'s reasoning
-# suppression used to be gated to `provider == "openrouter"` only (see
-# the _is_openrouter_reasoning_guard branch below). Every Groq-hosted
+# suppression used to apply to OpenRouter only. Every Groq-hosted
 # model this codebase calls directly -- openai/gpt-oss-120b/20b and
 # qwen/qwen3.6-27b -- is ALSO a reasoning model that thinks by default
-# on Groq (confirmed against console.groq.com/docs/reasoning), and that
-# branch never fired for provider == "groq", so every direct-Groq call
-# was silently paying for hidden chain-of-thought tokens even on a
-# trivial "Hi." Those reasoning tokens count fully against the model's
-# tpm budget (see QUOTA_CONFIG above), so this was also the likely
-# hidden driver of ledger-gate waits on calls that looked "fresh."
+# on Groq (confirmed against console.groq.com/docs/reasoning), so every
+# direct-Groq call was silently paying for hidden chain-of-thought tokens even
+# on a trivial "Hi." Those reasoning tokens count fully against the model's
+# tpm budget.
 #
 # Groq's reasoning_effort values are model-specific, not a single
 # on/off switch:
@@ -434,9 +284,11 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 #     "none" for this family. "low" is the closest thing to "off" Groq
 #     allows; default (unset) is "medium".
 # Models not in this map (llama-3.x -- now Enterprise-only per Groq's
-# 2026-08-16 free/developer-tier deprecation, mistral, gemini) don't
+# 2026-08-16 free/developer-tier deprecation, gemini) don't
 # support the parameter at all and must be left untouched; sending it
 # to a model that doesn't recognize it is a 400, not a no-op.
+
+
 _GROQ_REASONING_EFFORT_BY_MODEL = {
     "qwen/qwen3.6-27b": "none",
     "qwen/qwen3.8-27b": "none",
@@ -453,35 +305,18 @@ _TRANSIENT_SDK_ERRORS = (
     # _status_code_from_exc() and _retry_after_seconds() already read, so
     # they flow through the existing error buckets unchanged.
     AnthropicRateLimitError, AnthropicAPIStatusError,
+    # PV-14: a connection failure or a timeout (APITimeoutError is a subclass
+    # of APIConnectionError in all three SDKs) carries no status code. The
+    # guide's policy retries it like a 5xx (1 s, then 2 s, then the next step),
+    # so it must reach _handle_transient_error() instead of escaping as a hard
+    # error.
+    GroqAPIConnectionError, OpenAIAPIConnectionError, AnthropicAPIConnectionError,
 )
 
-
-class _CloudflareTransientError(Exception):
-    """Raised for Cloudflare responses that look retryable (429, 5xx,
-    timeout, connection failure) -- kept as its own exception type so it
-    can sit in the same _TRANSIENT_ERRORS tuple as the SDK exceptions
-    without generate_text() needing to know Cloudflare uses requests
-    instead of an SDK under the hood."""
-
-
-_TRANSIENT_ERRORS = _TRANSIENT_SDK_ERRORS + (_CloudflareTransientError,)
-
-
-class _StepUnwinnableError(RuntimeError):
-    """Bug fix (2026-08-28): raised by _ledger_gate()'s unwinnable-step
-    fast-fail (2026-08-27 patch) when a step's own estimated input plus
-    its resolved max_tokens ceiling already exceeds the model's entire
-    tpm budget on its own. That fast-fail correctly avoids burning the
-    full _MAX_LEDGER_WAIT_RETRIES/_MAX_LEDGER_WAIT_BUDGET_SECONDS budget
-    on a structurally impossible wait -- but until now it was a bare
-    RuntimeError raised from inside _run_chain_step()'s per-step retry
-    loop with no surrounding try/except, so it propagated straight past
-    every later chain step instead of triggering the same "reroute to
-    next step" behavior every other _ledger_gate() outcome gets. Giving
-    it its own subclass lets _run_chain_step() catch this specific case
-    (and only this case) and reroute like the "reroute" gate action
-    already does, while still letting it escape unhandled everywhere
-    else RuntimeError was never being caught anyway."""
+# The name every caller and test knows. Before PV-14 it also held the
+# Cloudflare REST error type; that call path is gone, so the two tuples are
+# the same now. Both names stay.
+_TRANSIENT_ERRORS = _TRANSIENT_SDK_ERRORS
 
 
 class ChainExhaustedError(RuntimeError):
@@ -499,8 +334,7 @@ class ChainExhaustedError(RuntimeError):
         unclassified error (still a real bug; masking it as "chain
         exhausted" would hide it instead of surfacing it)
 
-    Not underscore-prefixed, unlike _CloudflareTransientError/
-    _EmptyReasoningBudgetError above -- eo/executor.py's _run_loop()
+    Not underscore-prefixed, unlike _EmptyReasoningBudgetError above -- eo/executor.py's _run_loop()
     (Phase 6b) needs to import and catch this one specifically, so it's
     part of this module's public surface, not an internal implementation
     detail."""
@@ -550,11 +384,8 @@ def _status_code_from_exc(exc):
     this directly as exc.status_code (confirmed against both SDKs'
     own _exceptions.py source); fall back to exc.response.status_code
     for anything that only carries it on the underlying response object.
-    Returns None if neither is present -- e.g. _CloudflareTransientError,
-    which is only ever raised for an already-confirmed-transient case
-    (429/5xx/timeout; see _call_cloudflare_step()), so it has no status
-    code of its own to check here and correctly falls through to the
-    existing Retry-After / default-cooldown handling below."""
+    Returns None if neither is present -- e.g. a connection failure or a
+    timeout, which carries no HTTP status at all."""
     status_code = getattr(exc, "status_code", None)
     if status_code is not None:
         return status_code
@@ -615,6 +446,30 @@ def _retry_after_seconds(exc) -> float:
     if parsed is not None:
         return parsed
     return _DEFAULT_COOLDOWN_SECONDS
+
+
+def _explicit_retry_after_seconds(exc) -> "float | None":
+    """PV-14: the Retry-After the provider ACTUALLY stated for this error, or
+    None when it stated none. Unlike _retry_after_seconds() above this never
+    invents a default, because the retry policy treats "no figure" and "a short
+    figure" differently from a long one. Reads, in order, a real `Retry-After`
+    response header (a number of seconds; an HTTP-date is ignored) and Groq's
+    "try again in 8m5.568s" wording inside the message. Never raises."""
+    try:
+        response = getattr(exc, "response", None)
+        headers = getattr(response, "headers", None) if response is not None else None
+        if headers:
+            value = headers.get("retry-after") or headers.get("Retry-After")
+            if value:
+                try:
+                    seconds = float(value)
+                except (TypeError, ValueError):
+                    seconds = None
+                if seconds is not None and seconds >= 0:
+                    return seconds
+        return _seconds_from_retry_after_text(str(exc))
+    except Exception:
+        return None
 
 
 _REQUEST_TOO_LARGE_LIMIT_PATTERN = re.compile(
@@ -835,16 +690,9 @@ def _shrink_max_tokens_for_retry(max_tokens: "int | None", exc) -> "int | None":
     two _handle_transient_error() branches (CONTEXT_LENGTH_EXCEEDED, and
     the unwaitable-by-definition RATE_LIMIT_WINDOW case).
 
-    Root Cause A's fix caps llm_client._max_tokens_for()'s flat defaults
-    at a model's real tpm figure WHEN that model has a verified entry in
-    rate_ledger's QUOTA_CONFIG -- but for a model added later without one
-    (the exact gap Root Cause A's own comment calls out, and the same gap
-    Fix 3 closes for openai/gpt-oss-safeguard-20b specifically), that
-    function still falls back to the flat, unclamped
-    DEFAULT_MAX_TOKENS/REASONING_MODEL_MAX_TOKENS constants -- which can
-    alone exceed the model's real per-minute ceiling, the exact failure
-    mode that motivated tonight's audit in the first place. Before this
-    fix, a 413 caused that way was unrecoverable via retry-in-place:
+    _max_tokens_for()'s flat defaults can alone exceed a model's real
+    per-minute budget. Before this fix, a 413 caused that way was
+    unrecoverable via retry-in-place:
     _shrink_prompt_for_retry() only ever shrinks user_content, and a
     reserved-completion-budget overage doesn't get smaller no matter how
     short the prompt is (a two-character "hi" 413s identically to a
@@ -886,110 +734,56 @@ def _shrink_max_tokens_for_retry(max_tokens: "int | None", exc) -> "int | None":
 
 
 def _set_cooldown(provider: str, key_id: str, exc) -> None:
-    """Writes cooldown_until:{provider}:{key_id} = a UTC unix timestamp
-    to the bus after a PERMANENT_AUTH failure, so eo/panel.py's
-    _best_match() can skip this specific account until that timestamp
-    passes instead of only checking daily token usage (Fix B).
-    Deliberately mirrors log_usage()'s own "never raises" contract below
-    -- a cooldown-write failure should never take down the actual
-    generate_text() call that triggered it, it just means this account
-    isn't skipped early next time, same as if quota tracking itself had
-    failed to log.
+    """PV-14: takes a key out of rotation after an AUTH or BILLING failure (a
+    401/403, or a depleted balance), through the key balancer, for the
+    balancer's UNHEALTHY_S (5 minutes). Nothing is written to Redis any more.
 
-    Phase 3e: this now fires from exactly one call site per branch --
-    the ErrorBucket.PERMANENT_AUTH arm below -- rather than
-    unconditionally at the top of every `except _TRANSIENT_ERRORS` block.
-    _retry_after_seconds(exc) resolves to the long (6h)
-    _PERMANENT_ERROR_COOLDOWN_SECONDS duration for the 401/403 status
-    codes that land in this bucket, so the actual duration written is
-    unchanged -- only when it's written has narrowed. RATE_LIMIT_WINDOW
-    failures with no headroom anywhere in the remaining chain get their
-    own short, ledger-derived cooldown via _set_ledger_cooldown() below
-    instead of this one; CONTEXT_LENGTH_EXCEEDED, MALFORMED_REQUEST, and
-    TRANSIENT_NETWORK no longer write a cooldown at all -- none of those
-    three indicate the account/key itself is bad or rate-limited, so
-    cooling it down was never the correct signal for them.
-    """
+    A 429 is deliberately NOT a reason to mark a key unhealthy: the balancer
+    already blocks the key for the provider's own Retry-After when the lease is
+    released with outcome "rate_limited", and a rate limit says nothing about
+    the key itself. Any other error does nothing either.
+
+    Never raises -- same contract as log_usage(): bookkeeping must not take
+    down the call that triggered it."""
     try:
-        cooldown_until = datetime.now(UTC).timestamp() + _retry_after_seconds(exc)
-        bus_write(f"cooldown_until:{provider}:{key_id}", cooldown_until)
-    except Exception as write_exc:
-        print(f"  [llm_client] cooldown write failed (non-fatal): {write_exc}")
+        if is_billing_error(exc) or _status_code_from_exc(exc) in _PERMANENT_ERROR_STATUS_CODES:
+            key_balancer.mark_unhealthy(key_id)
+    except Exception as mark_exc:
+        print(f"  [llm_client] marking {key_id} unhealthy failed (non-fatal): {mark_exc}")
 
 
 def _set_ledger_cooldown(provider: str, key_id: str, wait_seconds: float) -> None:
-    """Phase 3e: the RATE_LIMIT_WINDOW counterpart to _set_cooldown()
-    above. Used only from the "neither does anything else remaining in
-    the chain" arm of the RATE_LIMIT_WINDOW branch -- i.e. exactly the
-    case where _decide_ledger_action() already decided this call site is
-    about to sleep wait_seconds and retry THIS step in place. Writing
-    that same short, ledger-derived duration as a cooldown (rather than
-    _set_cooldown()'s exception-derived _retry_after_seconds(exc), which
-    for a rate-limit response is often either absent or a whole-window
-    figure far longer than the ledger's own reset estimate) means any
-    other caller/worker consulting cooldown_until:{provider}:{key_id} in
-    the meantime -- e.g. eo/panel.py's _best_match() -- sees a duration
-    consistent with what the ledger itself believes, instead of a
-    mismatched or overly long one. Same "never raises" contract as
-    _set_cooldown(): a write failure here must never take down the
-    generate_text() call that's already decided to wait and retry.
-    """
-    try:
-        cooldown_until = datetime.now(UTC).timestamp() + wait_seconds
-        bus_write(f"cooldown_until:{provider}:{key_id}", cooldown_until)
-    except Exception as write_exc:
-        print(f"  [llm_client] ledger cooldown write failed (non-fatal): {write_exc}")
+    """PV-14: no-op, kept so existing callers keep importing. A rate-limit wait
+    is the key balancer's job now (it blocks the key when a lease is released
+    as "rate_limited"); nothing is written to Redis."""
+    return None
 
 
 def _model_cooldown_id(key_id: str, model: str) -> str:
-    """Audit fix 2026-09-25: rate-limit / zero-quota cooldowns are recorded per
-    (key, MODEL). Groq's TPM and Gemini's quota are per model, so cooling down
-    the whole key because gpt-oss-120b was busy would also (wrongly) skip
-    qwen/gpt-oss-20b on the same key. 401/403 cooldowns stay key-wide."""
+    """Audit fix 2026-09-25: a (key, MODEL) identifier. Unchanged by PV-14 and
+    kept for its callers; nothing in this module cools a key down per model any
+    more (the balancer works per key)."""
     return f"{key_id}::{model}"
 
 
 def _is_cooling_down(provider: str, key_id: str, model: str = None) -> bool:
-    """Reads cooldown_until:{provider}:{key_id} straight off the bus --
-    the same key _set_cooldown() above writes on every transient/
-    permanent-error failure, and the same key eo/panel.py's
-    _is_cooling_down() already reads for the tag-driven worker pool.
-    That pool checks it before picking an account; the hardcoded CHAIN
-    walked by generate_text()/stream_completion() below never did, so a
-    step whose key had already earned a 6-hour cooldown (e.g. a 403
-    PERMISSION_DENIED -- see _PERMANENT_ERROR_STATUS_CODES above) was
-    retried on every single call anyway, burning a real request (and
-    the latency of waiting for it to fail) before falling through to
-    the next step, every time, until the cooldown happened to be
-    checked by some other code path.
-
-    Fails toward "treat it as available" on a bad/missing read (no
-    recorded cooldown, or a bus error) -- same posture
-    eo/panel.py's own _is_cooling_down() takes, and the same "never let
-    quota/cooldown bookkeeping take down the real call" contract
-    _set_cooldown() itself follows above. A key genuinely still broken
-    will just fail again and re-extend its own cooldown, so failing
-    open here costs at most one wasted attempt, never a false skip of
-    a key that's actually fine.
-    """
+    """PV-14: True while the key balancer holds `key_id` out of rotation (a 429
+    block or an auth/billing failure). Fails toward "available" on any error:
+    a key that is really broken just fails again and is blocked again."""
     try:
-        cooldown_until = bus_read(f"cooldown_until:{provider}:{key_id}", default=None)
-        model_cooldown_until = (
-            bus_read(f"cooldown_until:{provider}:{_model_cooldown_id(key_id, model)}", default=None)
-            if model else None)
+        return bool(key_balancer.is_blocked(key_id))
     except Exception:
         return False
-    now_ts = datetime.now(UTC).timestamp()
-    if cooldown_until and cooldown_until > now_ts:
-        return True
-    return bool(model_cooldown_until and model_cooldown_until > now_ts)
 
 
 _client_cache = {}
 
 
 def _get_groq(key_env: str, timeout: float = None) -> Groq:
-    key = os.getenv(key_env)
+    """Groq client for the key variable `key_env`, or None when it is unset or
+    blank. PV-14: the key is read through the model catalog (`api_key()`), the
+    one reader of key variables, like _get_anthropic()."""
+    key = _model_catalog.api_key(key_env)
     if not key:
         return None
     cache_key = ("groq", key_env, timeout)
@@ -1001,25 +795,13 @@ def _get_groq(key_env: str, timeout: float = None) -> Groq:
     return _client_cache[cache_key]
 
 
-def _get_mistral(key_env: str, timeout: float = None) -> OpenAI:
-    key = os.getenv(key_env)
-    if not key:
-        return None
-    cache_key = ("mistral", key_env, timeout)
-    if cache_key not in _client_cache:
-        kwargs = {"base_url": MISTRAL_BASE_URL, "api_key": key}
-        if timeout is not None:
-            kwargs["timeout"] = timeout
-        _client_cache[cache_key] = OpenAI(**kwargs)
-    return _client_cache[cache_key]
-
-
 def _get_gemini(key_env: str, timeout: float = None) -> OpenAI:
-    """Same OpenAI-SDK-via-base_url trick as _get_mistral() above --
-    Gemini's OpenAI-compatibility layer takes a normal OpenAI
-    client pointed at GEMINI_BASE_URL, so no new SDK dependency and no new
-    branch in _call_step() (it's already provider-agnostic OpenAI-shaped)."""
-    key = os.getenv(key_env)
+    """Gemini's OpenAI-compatibility layer takes a normal OpenAI client pointed
+    at GEMINI_BASE_URL, so no new SDK dependency and no new branch in
+    _call_step() (it's already provider-agnostic OpenAI-shaped). The key is
+    read through the model catalog (`api_key()`); None when it is unset or
+    blank."""
+    key = _model_catalog.api_key(key_env)
     if not key:
         return None
     cache_key = ("gemini", key_env, timeout)
@@ -1042,15 +824,15 @@ _ANTHROPIC_DEFAULT_TIMEOUT_S = 180.0
 
 
 def _get_anthropic(key_env: str, timeout: float = None) -> "Anthropic | None":
-    """Native Anthropic client (PD-2). Unlike _get_groq()/_get_gemini() it
+    """Native Anthropic client (PD-2). Like _get_groq() and _get_gemini() it
     reads the key through the model catalog (`api_key()`), the one reader of
     key variables from PV-01 on.
 
     max_retries=0 is REQUIRED: this module already retries (and rotates keys
     and steps); the SDK's own retries on top would multiply attempts and
-    cost, and would hide 429s from the retry/cooldown logic that needs to
-    see them. Returns None when the key is unset, like the other getters, so
-    the chain walker skips the step."""
+    cost, and would hide 429s from the retry logic that needs to see them.
+    Returns None when the key is unset, like the other getters, so the chain
+    walker skips the step."""
     key = _model_catalog.api_key(key_env)
     if not key:
         return None
@@ -1060,56 +842,6 @@ def _get_anthropic(key_env: str, timeout: float = None) -> "Anthropic | None":
         _client_cache[cache_key] = Anthropic(
             api_key=key, timeout=effective_timeout, max_retries=0)
     return _client_cache[cache_key]
-
-
-def _get_huggingface(key_env: str, timeout: float = None) -> OpenAI:
-    """Same trick again, pointed at HF's Inference Providers router. Note
-    this is a genuinely different HF product surface than
-    utils/embedding.py's embed_text() (which hits HF's older
-    hf-inference/feature-extraction endpoint directly, not this router) --
-    same HUGGINGFACE_API_KEY* token works for both, since it's just a
-    Bearer credential on the account, but don't conflate the two call
-    paths when debugging a failure in one vs. the other."""
-    key = os.getenv(key_env)
-    if not key:
-        return None
-    cache_key = ("huggingface", key_env, timeout)
-    if cache_key not in _client_cache:
-        kwargs = {"base_url": HF_ROUTER_BASE_URL, "api_key": key}
-        if timeout is not None:
-            kwargs["timeout"] = timeout
-        _client_cache[cache_key] = OpenAI(**kwargs)
-    return _client_cache[cache_key]
-
-
-def _get_openrouter(key_env: str, timeout: float = None) -> OpenAI:
-    """Same OpenAI-SDK-via-base_url trick as _get_mistral()/_get_gemini()/
-    _get_huggingface() above -- OpenRouter's API is OpenAI-compatible, so no
-    new SDK dependency and no new branch needed in the OpenAI-shaped half of
-    _call_step(). Reasoning-suppression for this provider specifically is
-    handled in _call_step() via extra_body, not here."""
-    key = os.getenv(key_env)
-    if not key:
-        return None
-    cache_key = ("openrouter", key_env, timeout)
-    if cache_key not in _client_cache:
-        kwargs = {"base_url": OPENROUTER_BASE_URL, "api_key": key}
-        if timeout is not None:
-            kwargs["timeout"] = timeout
-        _client_cache[cache_key] = OpenAI(**kwargs)
-    return _client_cache[cache_key]
-
-
-def _get_cloudflare_creds(account_id_env: str, token_env: str):
-    """Not a real client object (Cloudflare has no SDK client here, just
-    a REST call) -- returns (account_id, token) or None if either is
-    missing, so the calling code can skip this step the same way a
-    missing key_env skips a step for the other three providers."""
-    account_id = os.getenv(account_id_env)
-    token = os.getenv(token_env)
-    if not account_id or not token:
-        return None
-    return account_id, token
 
 
 def _traced_generation(label: str, model: str, system_prompt: str, prompt_for_step: str,
@@ -1216,93 +948,42 @@ def _usage_details_from_usage(usage) -> dict | None:
 def _call_step(client, model: str, system_prompt: str, user_content: str,
                 max_tokens: int = None, provider: str = None,
                 reasoning_effort: str = None):
-    """OpenAI-SDK-shaped call, used for groq/mistral/gemini/
-    openrouter. Returns (text, usage, finish_reason) — usage is the
-    provider SDK's usage object (has .total_tokens on all of them, since
-    they're all OpenAI-compatible chat.completions responses) or None if
-    the response didn't include one for some reason.
+    """OpenAI-SDK-shaped call, used for groq and gemini. Returns
+    (text, usage, finish_reason, headers) — usage is the provider SDK's usage
+    object (has .total_tokens on both, since they're OpenAI-compatible
+    chat.completions responses) or None if the response didn't include one;
+    `headers` is the raw HTTP response headers (best-effort, a missing mapping
+    is a normal outcome and not an error).
 
-    OR-1c (reliability_overhaul_plan.md, empty-output guard): OpenRouter's
-    free-tier auto-router ("openrouter/free") can land a call on a
-    reasoning model. When that happens with a small max_tokens budget, the
-    model spends the entire budget on hidden reasoning tokens and returns
-    finish_reason == "length" with an EMPTY message.content -- confirmed
-    live against openai/gpt-oss-120b:free (whole budget went to
-    reasoning_tokens in the usage object, zero completion text). This is
-    silent: no exception, no error field, just an empty string that looks
-    like a normal (if unhelpful) response to any caller that doesn't
-    specifically check for it.
+    Empty-output guard: a reasoning model can spend the entire max_tokens
+    budget on hidden reasoning and return finish_reason == "length" with an
+    EMPTY message.content. That is silent -- no exception, no error field,
+    just an empty string that looks like a normal (if unhelpful) response to
+    any caller that doesn't check for it. For groq and gemini this raises
+    _EmptyReasoningBudgetError so the dispatch closure in _walk_chain_once()
+    can retry the step once with a larger budget instead of propagating an
+    empty string downstream. Callers that call _call_step() directly (bypassing
+    generate_text()) see this exception rather than a swallowed empty string --
+    that's intentional; there's no safe default text to return here.
 
-    Fix here is two-part, gated on provider == "openrouter" so
-    mistral/gemini call behavior is unchanged (provider == "groq" gets
-    its own, separately-gated reasoning suppression -- see
-    _GROQ_REASONING_EFFORT_BY_MODEL above -- since Groq's parameter
-    shape/values differ from OpenRouter's `extra_body` one):
-      1. Send `extra_body={"reasoning": {"exclude": true}}` so OpenRouter
-         suppresses reasoning-token spend on models that support the
-         param, leaving the full max_tokens budget for visible output.
-      2. If the response still comes back with empty text AND
-         finish_reason == "length" (some models on the free rotation may
-         not honor `exclude`), raise _EmptyReasoningBudgetError so the
-         caller (generate_text()) can retry with a larger budget instead
-         of silently propagating an empty string downstream. Callers that
-         call _call_step() directly (bypassing generate_text()) will see
-         this exception rather than a swallowed empty string -- that's
-         intentional; there's no safe default text to return here.
+    finish_reason is the third element of the tuple: "length" when the
+    provider stopped because it hit max_tokens (real, partial output exists
+    and is worth keeping) versus "stop" for a normal completion.
 
-    Fix C (reliability guide, §3 "Fix C", truncation handoff):
-    finish_reason is the third element of the tuple now — it's
-    "length" when the provider stopped because it hit max_tokens
-    (real, partial output exists and is worth keeping) versus "stop"
-    for a normal completion. All three OpenAI-compatible providers
-    here expose this on response.choices[0].finish_reason. Callers
-    that don't care can just ignore the third value.
-
-    Root Cause A fix: max_tokens is now an explicit argument instead
-    of being omitted (which silently fell back to whatever short
-    default the provider/SDK applies -- see the comment above
-    _max_tokens_for()). generate_text() always resolves and passes a
-    real value via _max_tokens_for(); callers hitting this function
-    directly (there are none left as of this fix) still fall back to
-    "don't send the key at all" when max_tokens is left None/falsy, so
-    this stays backward compatible.
-
-    Phase 3c: now returns a 4th element, `headers` -- the raw HTTP
-    response headers (a case-insensitive mapping), so generate_text()
-    can feed rate_ledger.record_headroom() the provider-reported
-    x-ratelimit-* values (rule 1, the preferred signal -- see
-    rate_ledger's module docstring) after every call. Getting at the
-    headers means going through .with_raw_response.create(...) instead
-    of .create(...) directly and parsing the body ourselves --
-    confirmed present on both SDKs used here (groq,
-    openai, the latter of which mistral/gemini/huggingface also ride via
-    _get_mistral()/_get_gemini()/_get_huggingface()'s base_url trick).
-    `headers` is best-effort like everything else in this tuple: a
-    missing/empty mapping is a normal "this provider didn't send
-    rate-limit headers on this call" outcome, not an error.
-
-    OR-1: confirmed OpenRouter never sends x-ratelimit-* headers on any
-    model tried, so `headers` will be an empty/near-empty mapping for
-    every openrouter call, same as a provider that just didn't include
-    them -- record_headroom() already treats that as a normal no-op, no
-    special-casing needed here for that part."""
+    max_tokens is an explicit argument (generate_text() always resolves a real
+    value via _max_tokens_for()); left None/falsy, the key is not sent at all.
+    """
     # Bug fix (2026-08-28, injection-guard audit): the system message was
-    # always included, even when system_prompt is "" (empty string is
-    # still truthy-shaped here -- it was unconditionally appended as
-    # {"role": "system", "content": ""}). That's fine for ordinary chat
-    # models, but single-label classification models served behind this
-    # same /chat/completions shape (e.g. Groq's llama-prompt-guard-2-86m,
-    # see eo/injection_guard.py) reject any request that isn't exactly
-    # one user message with a 400 ("messages must contains a single user
-    # message for text classification models"). Every injection_guard
-    # call was therefore malformed before it ever reached the model --
-    # confirmed live, 100% failure rate -- and injection_guard.py's own
-    # fail-open except-clause silently treated every one of those 400s
-    # as "not flagged," so scraped web content was passing through
-    # completely unscreened. Omitting the system message entirely when
-    # it's empty/falsy fixes the 400 for classifier-shaped callers while
-    # being a no-op for every existing chat-model caller, which always
-    # passes a real system_prompt.
+    # always included, even when system_prompt is "" -- it was
+    # unconditionally appended as {"role": "system", "content": ""}. That's
+    # fine for ordinary chat models, but single-label classification models
+    # served behind this same /chat/completions shape (e.g. Groq's
+    # llama-prompt-guard-2-86m, see eo/injection_guard.py) reject any request
+    # that isn't exactly one user message with a 400 ("messages must contains
+    # a single user message for text classification models"). Omitting the
+    # system message entirely when it's empty/falsy fixes the 400 for
+    # classifier-shaped callers while being a no-op for every existing
+    # chat-model caller, which always passes a real system_prompt.
     messages = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
@@ -1313,19 +994,12 @@ def _call_step(client, model: str, system_prompt: str, user_content: str,
     )
     if max_tokens:
         kwargs["max_tokens"] = max_tokens
-    if provider == "openrouter":
-        # Suppress reasoning-token spend -- see docstring above. Ignored
-        # (harmlessly, per OpenRouter's docs) by models that don't expose
-        # a reasoning budget at all.
-        kwargs["extra_body"] = {"reasoning": {"exclude": True}}
-    elif provider == "groq":
-        # Bug fix (2026-09-13, SGA Groq-latency audit): mirror the
-        # openrouter branch above for direct Groq calls -- see
-        # _GROQ_REASONING_EFFORT_BY_MODEL's module-level comment for why
-        # this is a per-model value rather than a single flag, and why
-        # models absent from that map (llama-3.x/mistral/gemini shaped
-        # calls never reach this branch anyway) are deliberately left
-        # alone rather than guessing a value that would 400.
+    if provider == "groq":
+        # Bug fix (2026-09-13, SGA Groq-latency audit): reasoning suppression
+        # for direct Groq calls -- see _GROQ_REASONING_EFFORT_BY_MODEL's
+        # module-level comment for why this is a per-model value rather than a
+        # single flag, and why models absent from that map are deliberately
+        # left alone rather than guessing a value that would 400.
         _groq_reasoning_effort = _GROQ_REASONING_EFFORT_BY_MODEL.get(model)
         if _groq_reasoning_effort is not None:
             kwargs["reasoning_effort"] = _groq_reasoning_effort
@@ -1347,11 +1021,18 @@ def _call_step(client, model: str, system_prompt: str, user_content: str,
     text = (choice.message.content or "").strip()
     usage = getattr(response, "usage", None)
     finish_reason = getattr(choice, "finish_reason", None)
-    if provider == "openrouter" and not text and finish_reason == "length":
+    if provider in _EMPTY_REASONING_GUARD_PROVIDERS and not text and finish_reason == "length":
         raise _EmptyReasoningBudgetError(
             model=model, usage=usage, finish_reason=finish_reason,
         )
     return text, usage, finish_reason, headers
+
+
+# Providers whose OpenAI-shaped reply can come back empty with
+# finish_reason == "length" because hidden reasoning used the whole budget.
+_EMPTY_REASONING_GUARD_PROVIDERS = ("groq", "gemini")
+
+
 
 
 class _EmptyReasoningBudgetError(RuntimeError):
@@ -1494,23 +1175,6 @@ def _step_with_effort(step: dict, session_id) -> dict:
     if step.get("effort") == value and step.get("effort_level") == level:
         return step
     return {**step, "effort": value, "effort_level": level}
-
-
-def _step_with_key_hint(step):
-    """PV-10 interim, removed by PV-14 (the balancer picks the key then).
-
-    eo.dynamic_chain.build_fallback_chain_excluding clears the `key_env` hint of
-    a step whose key a sibling worker already uses ("any key of this pool"). The
-    retry engine below still reads `step["key_env"]` to know which key to call,
-    so a step without one gets the primary key of its pool
-    (eo.model_catalog.step_key_hint). Returns the step itself when it already
-    has a key or names no catalog pool (then the old behaviour is unchanged),
-    otherwise a shallow copy: the caller's chain is never mutated.
-    """
-    if not isinstance(step, dict) or step.get("key_env") or step.get("provider") == "cloudflare":
-        return step
-    hint = _model_catalog.step_key_hint(step)
-    return {**step, "key_env": hint} if hint else step
 
 
 def _reasoning_headroom(provider: str, model: str, step: "dict | None") -> int:
@@ -1693,11 +1357,10 @@ def _stream_anthropic_step(client, model: str, system_prompt: str, user_content:
 # to Groq directly via the `openai` SDK, deliberately bypassing this
 # module's whole fallback chain (see that script's own header comment).
 #
-# generate_text()/_call_step()/_call_cloudflare_step() above still don't
-# accept a `tools` kwarg at all -- that's the two gaps flagged in this
-# module's own docstring (step 2.1 findings), and wiring `tools` through
-# the *entire* multi-provider chain (including Cloudflare's raw REST
-# shape) is real, separate work, not required by step 2.5's actual scope:
+# generate_text()/_call_step() above still don't accept a `tools` kwarg at
+# all -- that's the two gaps flagged in this module's own docstring (step
+# 2.1 findings), and wiring `tools` through the *entire* multi-provider
+# chain is real, separate work, not required by step 2.5's actual scope:
 # "add the classification call before sendTask() -- but only log the
 # result for now, don't branch." So this function deliberately mirrors
 # the test harness's choice rather than solving those two gaps: single
@@ -1717,7 +1380,7 @@ def _stream_anthropic_step(client, model: str, system_prompt: str, user_content:
 # model, so openai/gpt-oss-120b was picked as the closer capability match
 # of the two suggested replacements -- qwen/qwen3.6-27b is used elsewhere.
 CLASSIFY_INTENT_MODEL = "openai/gpt-oss-120b"
-CLASSIFY_INTENT_KEY_ENV = "GROQ_API_KEY"  # shared default key, same as most chains above
+CLASSIFY_INTENT_KEY_ENV = "GROQ_API_KEY"  # PV-14: compatibility only; classify_tool_intent() uses the groq-120b pool
 
 
 # CHANGED — Phase 2 step 2.4 revisit, surfaced by Phase 5 step 5.8's
@@ -1817,10 +1480,18 @@ def classify_tool_intent(message: str, tools: list) -> dict:
     if not tools:
         return {"tool_calls": [], "ambiguous": False, "content": None, "error": "no tools available"}
 
-    client = _get_groq(CLASSIFY_INTENT_KEY_ENV)
+    # PV-14: the key comes from the groq-120b pool (the pool of
+    # CLASSIFY_INTENT_MODEL) -- its first configured key; CLASSIFY_INTENT_KEY_ENV
+    # stays only for compatibility and as the fallback when the pool is empty.
+    try:
+        _pool_key_names = _model_catalog.pool_keys("groq-120b")
+    except Exception:
+        _pool_key_names = []
+    _classify_key = _pool_key_names[0] if _pool_key_names else CLASSIFY_INTENT_KEY_ENV
+    client = _get_groq(_classify_key)
     if client is None:
         return {"tool_calls": [], "ambiguous": False, "content": None,
-                 "error": f"{CLASSIFY_INTENT_KEY_ENV} not set"}
+                 "error": f"{_classify_key} not set"}
 
     try:
         response = client.chat.completions.create(
@@ -1868,102 +1539,6 @@ def classify_tool_intent(message: str, tools: list) -> dict:
     }
 
 
-def _call_cloudflare_step(creds, model: str, system_prompt: str, user_content: str,
-                           json_mode: bool = False, max_tokens: int = None):
-    """Plain REST call — Cloudflare Workers AI has no OpenAI-compatible
-    SDK, so this is its own path rather than going through _call_step().
-    Returns (text, usage_dict_or_None). See the module docstring's
-    CLOUDFLARE CAVEAT: usage is frequently absent from this response.
-
-    json_mode: when True, sends response_format: {"type": "json_object"}
-    -- only reliable on models Cloudflare has confirmed for JSON Mode
-    (see dependency_mapper.py's docstring for why it opts into this).
-    Default False keeps every existing caller (reviewer.py, fixer_pool.py,
-    security_scanner.py's Cloudflare fallback steps) byte-for-byte
-    unchanged -- they never set this key in their chain, so this param
-    stays at its default for them.
-
-    Root Cause A fix: max_tokens is threaded through to Workers AI's
-    own "max_tokens" request field the same way _call_step() now
-    threads it to the OpenAI-compatible providers -- previously this
-    request never set it either, riding on Cloudflare's own default.
-
-    Phase 3c: now returns a 4th element, `headers` -- the raw REST
-    response's headers (a `requests` CaseInsensitiveDict), mirroring
-    _call_step()'s new 4th return value so generate_text() can feed
-    both branches into rate_ledger.record_headroom() the same way. Per
-    the module docstring's CLOUDFLARE CAVEAT above (usage is often
-    absent from this response entirely), don't assume Cloudflare's
-    headers carry standard x-ratelimit-* fields either -- Workers AI
-    isn't confirmed to send them. This is threaded through anyway (a)
-    on the chance a given account/model does surface them, matching the
-    same honest-but-hopeful posture the usage field already gets, and
-    (b) so the cloudflare branch in generate_text() doesn't need a
-    special-cased call shape vs. the SDK branch. record_headroom()
-    itself already treats an all-None reading as a no-op (see its own
-    docstring), so a Cloudflare call with no rate-limit headers costs
-    nothing beyond one harmless bus write of empty values."""
-    account_id, token = creds
-    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
-    payload = {
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
-        ],
-    }
-    if json_mode:
-        payload["response_format"] = {"type": "json_object"}
-    if max_tokens:
-        payload["max_tokens"] = max_tokens
-    try:
-        response = requests.post(
-            url,
-            headers={"Authorization": f"Bearer {token}"},
-            json=payload,
-            timeout=60,
-        )
-        response.raise_for_status()
-    except requests.exceptions.HTTPError as exc:
-        status = exc.response.status_code if exc.response is not None else None
-        if status == 429 or (status is not None and 500 <= status < 600):
-            raise _CloudflareTransientError(str(exc)) from exc
-        raise  # auth errors, 4xx other than 429 -- a real bug, don't mask it
-    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
-        raise _CloudflareTransientError(str(exc)) from exc
-
-    data = response.json()
-    if not data.get("success", True) and data.get("errors"):
-        # Cloudflare can return HTTP 200 with an error payload inside --
-        # treat as transient (matches reviewer.py/fixer_pool.py/
-        # security_scanner.py's existing hand-rolled behavior for this).
-        raise _CloudflareTransientError(f"Cloudflare error: {data['errors']}")
-
-    result = data.get("result", {}) or {}
-    text = (result.get("response", "") or "")
-    # Some structured/tool-shaped completions (seen on
-    # @cf/meta/llama-3.1-8b-instruct, wired into eo/panel.py's
-    # MEMBER_B_CHAIN) come back with result["response"] as a nested
-    # dict/list instead of a plain string. A non-empty dict/list is
-    # truthy, so the `or ""` above doesn't rescue it, and the old
-    # `text.strip()` below threw AttributeError on the un-stringified
-    # object -- which isn't in _TRANSIENT_ERRORS, so it wasn't caught
-    # chain-locally and killed the whole member vote instead of just
-    # this step. Normalize to a string here so callers always get text.
-    if not isinstance(text, str):
-        text = json.dumps(text) if text else ""
-    usage = result.get("usage")  # often absent -- see module docstring
-    # Fix C: Cloudflare Workers AI's REST response doesn't expose a
-    # finish_reason field the way the OpenAI-compatible providers do, so
-    # this is almost always None. Kept as a real lookup (not a hardcoded
-    # None) in case a given model/account does surface it, but don't
-    # rely on Cloudflare ever reporting "length" -- truncation handoff
-    # (below) simply won't trigger for a Cloudflare step in practice,
-    # same honest-scoping caveat as the module docstring's usage-object
-    # caveat above.
-    finish_reason = result.get("finish_reason")
-    return text.strip(), usage, finish_reason, response.headers
-
-
 # Perf audit follow-up (latency discussion, point #5): the per-session
 # ledger_events:{session_id} counter below answers "how did THIS run
 # behave," which is what api/task_runner.py's per-task quota_summary
@@ -1988,21 +1563,19 @@ def _ledger_event_stats_key(kind: str) -> str:
 
 
 def _record_ledger_event(session_id: str, kind: str) -> None:
-    """Phase 8c -- best-effort per-task counter of how the ledger's
-    gating actually behaved during this run, read back at the end of
+    """Phase 8c -- best-effort per-task counter of how the retry policy
+    actually behaved during this run, read back at the end of
     api/task_runner.py's run_task() via
     eo/quota_sentinel.get_ledger_event_counts(). `kind` is one of:
-      "wait"             -- _run_chain_step() slept and retried the
-                             same step in place (_ledger_gate()
-                             returned "waited-retry").
-      "reroute"          -- a step was skipped in favor of a later
-                             step with headroom (_ledger_gate()
-                             returned "reroute").
+      "wait"             -- the step waited for a key (a Retry-After within
+                             the balancer's limit) and retried in place.
+      "reroute"          -- a step was given up on in favor of the next
+                             one: its pool was busy, its Retry-After was
+                             too long to wait, or its quota is zero.
       "provider_failure" -- a call actually went out and came back
                              with a transient provider error (rate
                              limit/5xx/timeout) -- a genuine failure,
-                             not a ledger gating decision, and the
-                             thing the per-task summary needs to
+                             and the thing the per-task summary needs to
                              distinguish from the two above.
 
     Session-scoped and short-TTL'd (1h -- generously longer than any
@@ -2261,10 +1834,9 @@ def _log_usage(provider: str, key_id: str, usage, session_id: str, tier, path, a
     step called -- generate_text() already has it in scope as `model` at
     both call sites, just forwarded through here and into log_usage().
 
-    Phase 3c: the actual extraction now lives in the shared
-    _extract_total_tokens() helper (above _LEDGER_WAIT_CAP_SECONDS) --
-    record_usage() needs the identical tolerant unwrap, so it's factored
-    out rather than copied a second time."""
+    Phase 3c: the actual extraction lives in the shared
+    _extract_total_tokens() helper (_balancer_actual_tokens() needs the
+    identical tolerant unwrap), so it's factored out rather than copied."""
     tokens = _extract_total_tokens(usage)
     log_usage(provider, key_id, tokens, session_id=session_id, tier=tier, path=path,
               agent_name=agent_name, domain=domain, model=model)
@@ -2421,11 +1993,9 @@ def _record_call_log(*, provider: str, model: str, key_id: str, agent_name: str,
 
     `elapsed_ms` is wall-clock time for the real network call only (the
     caller times strictly around call_fn()/the streamed request, from
-    dispatch to response) -- it deliberately does NOT include the
-    pre-flight ledger-gate wait (_ledger_gate()'s own
-    same_step_ledger_wait_elapsed, already tracked and printed
-    separately in _run_chain_step()) or any sleep-and-retry time from a
-    prior failed attempt on this same step. This is "how long did the
+    dispatch to response) -- it deliberately does NOT include the wait
+    for a key lease (key_balancer.acquire()) or any sleep-and-retry time
+    from a prior failed attempt on this same step. This is "how long did the
     provider take to answer," not "how long did this step take
     end-to-end including our own throttling" -- the two are useful for
     different questions and conflating them would make the latency
@@ -2589,30 +2159,6 @@ def _probe_usage_shape(provider: str, model: str, usage, agent_name: str) -> Non
               f"probe raised {exc!r} while inspecting usage; ignoring.")
 
 
-# Audit fix 2026-09-25 -- cooldown bounds used by the no-sleep rate-limit path.
-_RATE_LIMIT_COOLDOWN_MIN_SECONDS = float(os.getenv("LLM_RATE_LIMIT_COOLDOWN_MIN", "15"))
-_RATE_LIMIT_COOLDOWN_MAX_SECONDS = float(os.getenv("LLM_RATE_LIMIT_COOLDOWN_MAX", "120"))
-_ZERO_QUOTA_COOLDOWN_SECONDS = float(os.getenv("LLM_ZERO_QUOTA_COOLDOWN", "3600"))
-_MAX_RATE_LIMIT_RETRIES = 5  # Bug fix (2026-08-25 CI hang): cap how many
-# times a single chain step will sleep-and-retry-in-place on
-# RATE_LIMIT_WINDOW before giving up. Mirrors _MAX_REQUEST_TOO_LARGE_RETRIES
-# below for CONTEXT_LENGTH_EXCEEDED. Without this cap, a single-step chain
-# (e.g. provider_override forcing exactly one provider/model) can never
-# satisfy _decide_ledger_action()'s "reroute" branch -- there is no later
-# step in the chain to have headroom -- so every RATE_LIMIT_WINDOW failure
-# unconditionally falls into the "wait" branch and _handle_transient_error()
-# retries the same key/model forever. In production, with several chain
-# steps, this rarely bites because reroute usually finds headroom elsewhere
-# well before it would matter. In CI, with provider_override pinning a
-# single Groq key/model, it manifested as an unbounded retry loop that only
-# stopped when promptfoo's external eval timeout killed the worker -- zero
-# api calls ever reaching the grading key (generation never returned), ~100+
-# calls burned on the generation key (each retry is a real request), and a
-# spike of ambiguous 413s that classify_error() (correctly, per its own
-# documented policy) buckets as RATE_LIMIT_WINDOW rather than
-# CONTEXT_LENGTH_EXCEEDED. Once this cap is hit, raise a clean RuntimeError
-# instead of looping -- see the RATE_LIMIT_WINDOW branch of
-# _handle_transient_error() below.
 _MAX_REQUEST_TOO_LARGE_RETRIES = 2  # Fix D2: cap how many times a single
 # chain step will be retried in place after a 413 "request too large"
 # (see classify_error()'s CONTEXT_LENGTH_EXCEEDED bucket / 3d, and
@@ -2633,7 +2179,7 @@ _MAX_CONTINUATIONS = 2  # Fix C: cap how many times one call will chase a
 # and leave nothing for a genuine 429/5xx to fall back to.
 
 # Root Cause A fix (2026-08-16 reliability audit): every call through
-# _call_step()/_call_cloudflare_step() previously left max_tokens unset
+# _call_step() previously left max_tokens unset
 # entirely, so it silently rode on whatever short default the provider/
 # SDK applies. That's the actual reason truncation (finish_reason ==
 # "length") was showing up on almost every agent in the chain rather
@@ -2653,27 +2199,6 @@ DEFAULT_MAX_TOKENS = 8192
 REASONING_MODEL_MAX_TOKENS = 16384
 _REASONING_MODEL_HINTS = ("qwen3.6", "qwen/qwen3.6", "-thinking", "r1", "deepseek-r1")
 
-# Quota-reality fix, Root Cause A follow-up (2026-08-27 audit): these two
-# flat constants above were picked independently of QUOTA_CONFIG and were
-# never checked against it -- qwen/qwen3.6-27b (tpm=8000) got the 16384
-# REASONING ceiling reserved for it, more than double its entire per-minute
-# budget, before a single prompt token was added; openai/gpt-oss-120b and
-# llama-3.1-8b-instant (tpm=8000/6000) got the flat 8192 default, which is
-# already over or nearly over budget alone. Any chain step calling one of
-# these without its own explicit step["max_tokens"] override was
-# guaranteed to 413 on any input, independent of prompt size.
-#
-# _MAX_TOKENS_SAFETY_MARGIN is reserved headroom for the prompt itself
-# (system + user content) plus provider overhead, since this function is
-# called before the prompt is estimated/known at the call site -- without
-# reserving *some* room here, capping max_tokens at exactly tpm would still
-# guarantee a 413 the moment any nonzero prompt is added. 1500 tokens is a
-# conservative floor for this repo's agents (short-to-medium prompts); a
-# chain step with a genuinely larger prompt should set its own
-# step["max_tokens"] rather than rely on this fallback.
-_MAX_TOKENS_SAFETY_MARGIN = 1500
-
-
 def _anthropic_max_tokens_for(model: str, step: "dict | None") -> int:
     """PV-02: the max_tokens budget for an Anthropic step. The caller's
     step["max_tokens"] (or DEFAULT_MAX_TOKENS) plus room for hidden thinking
@@ -2691,20 +2216,17 @@ def _anthropic_max_tokens_for(model: str, step: "dict | None") -> int:
 
 def _max_tokens_for(provider: str, model: str, step: dict) -> int:
     """Resolves the max_tokens budget for one chain step. An explicit
-    step["max_tokens"] (set by the caller's chain definition) always
-    wins.
+    step["max_tokens"] (set by the caller's chain definition) always wins.
 
-    Otherwise, resolves a model-family default (REASONING_MODEL_MAX_TOKENS
-    for a model matching _REASONING_MODEL_HINTS, DEFAULT_MAX_TOKENS
-    otherwise) and then caps it at QUOTA_CONFIG[provider][model]'s real
-    verified "tpm" figure minus _MAX_TOKENS_SAFETY_MARGIN, when that figure
-    is known -- see the Root Cause A follow-up comment above
-    _MAX_TOKENS_SAFETY_MARGIN for why the flat defaults alone were
-    guaranteed to exceed several models' entire per-minute budget. Falls
-    back to the flat model-family default, uncapped, only when this
-    provider/model has no verified tpm figure in QUOTA_CONFIG at all --
-    same "no verified number -> don't fabricate one" posture
-    rate_ledger._tpm_limit_for() already documents.
+    Otherwise a model-family default (REASONING_MODEL_MAX_TOKENS for a model
+    matching _REASONING_MODEL_HINTS, DEFAULT_MAX_TOKENS otherwise) plus the
+    room the step's effort level needs for hidden reasoning, never above the
+    catalog's max_output_tokens for the model.
+
+    PV-14: this no longer caps the budget at a per-model tokens-per-minute
+    figure. The key balancer's pool budgets are the limit now: the engine
+    fits the result under them for every call (_fit_max_tokens_to_pool()),
+    and shrinks it again on a "too large" refusal.
 
     See the Root Cause A comment above _MAX_CONTINUATIONS for why this
     function exists in the first place."""
@@ -2727,27 +2249,14 @@ def _max_tokens_for(provider: str, model: str, step: dict) -> int:
     default = (REASONING_MODEL_MAX_TOKENS
                if any(hint in model_lower for hint in _REASONING_MODEL_HINTS)
                else DEFAULT_MAX_TOKENS)
-    default += headroom
-    tpm_limit = rate_ledger._tpm_limit_for(provider, model)
-    if tpm_limit is None:
-        return _within_catalog(default)
-    capped = tpm_limit - _MAX_TOKENS_SAFETY_MARGIN
-    if capped <= 0:
-        # tpm itself is smaller than the safety margin (shouldn't happen
-        # with today's QUOTA_CONFIG figures, but don't emit a <=0
-        # max_tokens if it ever does) -- fall back to whatever's smaller
-        # of the flat default and the raw tpm figure.
-        capped = min(default, tpm_limit)
-    return _within_catalog(max(1, min(default, capped)))
+    return _within_catalog(default + headroom)
 
 
 def _estimate_tokens_for_call(system_prompt: str, user_content: str) -> int:
     """Phase 3 (§PHASE 2 'Pre-flight estimation') -- rough chars/4
-    heuristic. Doesn't need to be exact, only good enough to gate
-    rate_ledger.can_proceed() before a call goes out; record_usage()
-    (fed from the real usage object after the call returns) is what
-    keeps the ledger's sliding window accurate over time regardless of
-    how rough this pre-flight guess is."""
+    heuristic. Doesn't need to be exact: it only sizes the key lease the
+    balancer grants before a call goes out, and the lease is corrected to the
+    real usage (_balancer_actual_tokens()) when the call returns."""
     return (len(system_prompt or "") + len(user_content or "")) // 4
 
 
@@ -2768,126 +2277,6 @@ def _extract_total_tokens(usage) -> "int | None":
     return tokens
 
 
-# Phase 3c -- provider-reported rate-limit header names this module has
-# actually seen (Groq, and the OpenAI-compatible providers
-# riding _get_mistral()/_get_gemini()/_get_huggingface()'s base_url
-# trick all use the same OpenAI-style x-ratelimit-* header names).
-# Cloudflare's REST response isn't confirmed to send any of these --
-# see _call_cloudflare_step()'s Phase 3c docstring note -- so a
-# Cloudflare header mapping just won't match and this falls through to
-# all-None, which record_headroom() already treats as a no-op.
-_HEADROOM_REMAINING_TOKENS_HEADERS = ("x-ratelimit-remaining-tokens",)
-_HEADROOM_REMAINING_REQUESTS_HEADERS = ("x-ratelimit-remaining-requests",)
-# Reset can come back as a plain seconds figure ("60") or a duration
-# string ("1m0s", "30s") depending on provider -- Groq (and the OpenAI-
-# compatible providers) use the duration-string form.
-_HEADROOM_RESET_TOKENS_HEADERS = ("x-ratelimit-reset-tokens",)
-_HEADROOM_RESET_REQUESTS_HEADERS = ("x-ratelimit-reset-requests",)
-_RESET_DURATION_RE = re.compile(
-    r"(?:(?P<minutes>\d+(?:\.\d+)?)m)?(?:(?P<seconds>\d+(?:\.\d+)?)s)?$")
-
-
-def _parse_reset_seconds(raw: "str | None") -> "float | None":
-    """Best-effort parse of a reset header value into seconds. Accepts
-    a bare number ("60", "60.0") or Groq/OpenAI-style duration strings
-    ("1m0s", "30s", "2m"). Returns None (never raises) on anything that
-    doesn't match either shape -- can_proceed()'s caller-side fallback
-    (a flat 5.0s guess, see its own docstring) covers that case."""
-    if not raw:
-        return None
-    try:
-        return float(raw)
-    except ValueError:
-        pass
-    match = _RESET_DURATION_RE.match(raw.strip())
-    if not match or not (match.group("minutes") or match.group("seconds")):
-        return None
-    minutes = float(match.group("minutes") or 0)
-    seconds = float(match.group("seconds") or 0)
-    return minutes * 60 + seconds
-
-
-def _extract_headroom_from_headers(headers) -> "tuple[int|None, int|None, float|None]":
-    """Phase 3c -- parses whatever provider-reported rate-limit headers
-    are present into rate_ledger.record_headroom()'s
-    (remaining_tokens, remaining_requests, reset_seconds) shape.
-
-    Never raises: any missing/malformed header just falls through to
-    None for that field, same fail-open posture as everything else this
-    phase touches (see rate_ledger's own module docstring). `headers`
-    may be a requests CaseInsensitiveDict (cloudflare branch) or an
-    httpx-style Headers mapping (SDK branch, off raw_response.headers)
-    -- both support case-insensitive .get(), which is all this needs.
-    Picks the SMALLER of the tokens/requests reset windows when both are
-    present, since that's the soonest point *either* ceiling frees up,
-    and can_proceed() only needs one wait figure back out."""
-    try:
-        if not headers:
-            return None, None, None
-
-        def _int_header(names):
-            for name in names:
-                value = headers.get(name)
-                if value is not None:
-                    try:
-                        return int(float(value))
-                    except (TypeError, ValueError):
-                        return None
-            return None
-
-        remaining_tokens = _int_header(_HEADROOM_REMAINING_TOKENS_HEADERS)
-        remaining_requests = _int_header(_HEADROOM_REMAINING_REQUESTS_HEADERS)
-
-        reset_candidates = []
-        for names in (_HEADROOM_RESET_TOKENS_HEADERS, _HEADROOM_RESET_REQUESTS_HEADERS):
-            for name in names:
-                parsed = _parse_reset_seconds(headers.get(name))
-                if parsed is not None:
-                    reset_candidates.append(parsed)
-        reset_seconds = min(reset_candidates) if reset_candidates else None
-
-        return remaining_tokens, remaining_requests, reset_seconds
-    except Exception as parse_exc:
-        print(f"  [rate_ledger] header headroom parse failed (non-fatal): {parse_exc}")
-        return None, None, None
-
-
-# Phase 3b -- hard ceiling on how long a single gated call will sleep
-# before retrying, regardless of what rate_ledger.can_proceed() suggests.
-# Bounds worst-case added latency from a single step's wait/reroute
-# decision; a suggested_wait_seconds bigger than this (e.g. a whole
-# window's worth) gets capped rather than blocking the caller for real.
-_LEDGER_WAIT_CAP_SECONDS = 20.0
-
-# Bug fix (2026-08-25, CI hang part 2): _MAX_RATE_LIMIT_RETRIES bounds how
-# many times a single step will sleep-and-retry-in-place, but each of
-# those sleeps is independently capped at _LEDGER_WAIT_CAP_SECONDS -- so
-# worst case is _MAX_RATE_LIMIT_RETRIES * _LEDGER_WAIT_CAP_SECONDS (5 *
-# 20s = 100s) of sleeping alone, before any network round-trips, on a
-# single chain step. That's long enough to blow through external
-# harness timeouts (promptfoo's per-test 120s default) with nothing but
-# a bare "Evaluation timed out" and zero diagnostic info -- worse than
-# just failing fast with the real RuntimeError _handle_transient_error()
-# already raises once _MAX_RATE_LIMIT_RETRIES is hit. This is a second,
-# independent ceiling on the SAME loop: total wall-clock time spent
-# sleeping on RATE_LIMIT_WINDOW waits for this step, checked before each
-# sleep so the step can't oversleep its budget even if the retry count
-# alone hasn't been exhausted yet.
-_MAX_RATE_LIMIT_WAIT_BUDGET_SECONDS = 45.0
-
-# Bug fix (2026-08-27, ledger-gate hang): _ledger_gate()'s own "no headroom
-# anywhere in the chain" wait branch never got the 2026-08-25 CI-hang fix
-# above -- that fix only capped the RATE_LIMIT_WINDOW retry loop further
-# down in this same function (a real provider 429 coming back), which is
-# a different code path from this PRE-flight estimate-based gate. Without
-# its own cap, a step whose estimated prompt size just never shrinks
-# (e.g. a bloated workspace-facts block that nothing trims between
-# retries) sleeps and retries here forever, with no ceiling at all. Same
-# two-part shape as _MAX_RATE_LIMIT_RETRIES/_MAX_RATE_LIMIT_WAIT_BUDGET_SECONDS
-# above, just scoped to this sibling loop.
-_MAX_LEDGER_WAIT_RETRIES = 5
-_MAX_LEDGER_WAIT_BUDGET_SECONDS = 45.0
-
 # NEW — Patch 6: cooperative-cancellation flag for graceful shutdown.
 # Uvicorn's SIGINT handler can't interrupt a worker thread, so instead
 # of trying to kill the thread, every blocking sleep in this module
@@ -2901,8 +2290,8 @@ _SHUTDOWN_REQUESTED = threading.Event()
 
 def request_shutdown() -> None:
     """Called once, from the app's SIGINT/SIGTERM handler. Every
-    upcoming and in-progress time.sleep() call in this module (rate-
-    limit waits) will raise ShutdownRequested at its next checkpoint
+    upcoming and in-progress wait in this module (_interruptible_sleep(),
+    which every rate-limit and balancer wait goes through) will raise ShutdownRequested at its next checkpoint
     instead of completing the sleep."""
     _SHUTDOWN_REQUESTED.set()
 
@@ -2959,9 +2348,10 @@ class PauseRequestedMidRetry(Exception):
 
 
 def _interruptible_sleep(seconds: float, session_id: str = None) -> None:
-    """Drop-in replacement for time.sleep() in the rate-limit retry
-    path: sleeps in short slices so a shutdown request lands within
-    ~0.5s instead of waiting out the full duration.
+    """The only way this module waits. Waits in short slices so a shutdown
+    request lands within ~0.5 s instead of after the full duration (a shutdown
+    ends the wait at once: the wait is on the shutdown event itself, not a
+    plain sleep).
 
     NEW — Patch 7: also pause-aware, not just shutdown-aware, since
     both are "stop what you're doing at the next safe checkpoint"
@@ -2969,7 +2359,9 @@ def _interruptible_sleep(seconds: float, session_id: str = None) -> None:
     pause_requested:{session_id} on the bus and raises
     PauseRequestedMidRetry if it's been set. session_id defaults to
     None so callers with no session context (if any) keep the old
-    shutdown-only behavior."""
+    shutdown-only behavior.
+
+    PV-14: the key balancer's waits go through here too (see _balancer_wait())."""
     from memory.bus import read as bus_read   # deferred -- avoid import cycle
     remaining = seconds
     while remaining > 0:
@@ -2978,372 +2370,228 @@ def _interruptible_sleep(seconds: float, session_id: str = None) -> None:
         if session_id and bus_read(f"pause_requested:{session_id}", default=False):
             raise PauseRequestedMidRetry("pause requested during rate-limit wait")
         slice_s = min(0.5, remaining)
-        time.sleep(slice_s)
+        if _SHUTDOWN_REQUESTED.wait(slice_s):
+            raise ShutdownRequested("shutdown requested during rate-limit wait")
         remaining -= slice_s
 
 
-def _remaining_chain_headroom(chain: list, from_index: int, estimated_tokens: int):
-    """Phase 3b -- cheap, read-only look-ahead used once the CURRENT
-    step's can_proceed() has already reported no headroom. For every
-    step after from_index, applies the same skip conditions the main
-    dispatch loop below applies right before it would otherwise send
-    (missing creds, active cooldown) so this never counts a step that
-    couldn't actually be dispatched to anyway, then asks the ledger --
-    no network call, just a bus read -- whether THAT step currently has
-    headroom for the same estimated_tokens figure.
 
-    Returns a list of (index, provider, key_id, model, ok, wait_seconds)
-    tuples, one per still-eligible step, so a caller can both look for a
-    reroute target (any ok=True) and, failing that, work out which of
-    the remaining steps resets soonest.
+# --------------------------------------------------------------------------
+# PV-14 -- helpers of the retry engine on the key balancer (guide 4.2).
+# --------------------------------------------------------------------------
 
-    Patch I.2 follow-up: each step's own max_tokens ceiling is now
-    resolved via _max_tokens_for(provider, model, step) and threaded into
-    can_proceed()'s max_output_tokens param. Before this, every step got
-    max_output_tokens=None regardless of gating mode -- harmless for
-    "requests" steps (they ignore the param entirely), but for a
-    "neurons" step (cloudflare) it meant _estimate_neurons() always fell
-    back to its None-safe default rather than the step's real output
-    ceiling, so the look-ahead either under- or over-stated a cloudflare
-    step's actual headroom depending on that fallback's shape. As of the
-    2026-08-27 root-cause audit fix, "tokens"-mode steps are no longer
-    harmless to leave at None either: can_proceed()'s tokens branch now
-    folds max_output_tokens into its prospective-usage check too (see
-    rate_ledger.can_proceed()'s own docstring), so an accurate value here
-    is what lets this look-ahead correctly rule out a step whose resolved
-    completion ceiling alone would blow the remaining window. Each step's
-    own max_tokens is looked up per-step (not once for the whole chain)
-    since different steps can carry different explicit max_tokens
-    overrides -- see _max_tokens_for()'s own docstring for why an
-    explicit step["max_tokens"] always wins over the model-based
-    default."""
-    results = []
-    for j in range(from_index + 1, len(chain)):
-        step = _step_with_key_hint(chain[j])  # PV-10 interim
-        provider = step["provider"]
-        model = step["model"]
-        if provider == "cloudflare":
-            creds = _get_cloudflare_creds(step["account_id_env"], step["token_env"])
-            if creds is None:
-                continue
-            key_id = step["account_id_env"]
-        else:
-            if not os.getenv(step["key_env"]):
-                continue
-            key_id = step["key_env"]
-        if _is_cooling_down(provider, key_id, model):
-            continue
-        step_max_tokens = _max_tokens_for(provider, model, step)
-        ok, wait = rate_ledger.can_proceed(provider, key_id, model, estimated_tokens,
-                                            max_output_tokens=step_max_tokens)
-        results.append((j, provider, key_id, model, ok, wait))
-    return results
+_engine_logger = logging.getLogger("utils.llm_client.engine")
 
 
-# Phase 9 -- separate, larger ceiling than _LEDGER_WAIT_CAP_SECONDS above.
-# That constant bounds a single step's in-place retry wait; this one
-# bounds the ONE bounded wait-and-recheck-the-whole-chain attempt made
-# only after every step has already been tried and none worked. Kept as
-# a distinct constant (not reused) since the two waits answer different
-# questions -- "is it worth waiting on THIS step" vs. "is it worth
-# waiting at all before giving up entirely" -- and tuning one shouldn't
-# silently retune the other. Configurable per the plan's own "e.g.
-# 30-60s" framing; 45s splits the difference.
-#
-# Audit fix 2026-09-25: DEFAULT IS NOW 0 (never sleep). Waiting 45s for a
-# rate-limit window to reset just to re-run a chain that is already exhausted
-# stalled every role for a minute+ (and, stacked across roles, blew through the
-# 300s request deadline). Rate-limited keys are cooled down and skipped
-# instantly (see _handle_transient_error), so an exhausted chain now fails fast
-# and the NEXT call automatically picks the keys back up as their cooldowns
-# expire. Set LLM_CHAIN_EXHAUSTION_WAIT_SECONDS>0 to restore the old behaviour.
-_EXHAUSTIVE_WAIT_CAP_SECONDS = float(os.getenv("LLM_CHAIN_EXHAUSTION_WAIT_SECONDS", "0"))
+def _balancer_wait(seconds: float, session_id: str = None) -> None:
+    """The one function every key-balancer wait goes through: a stopped or
+    over-limit run raises RunStopped first (eo/run_guard.py), then the wait
+    itself is _interruptible_sleep(), which raises ShutdownRequested on a
+    shutdown and PauseRequestedMidRetry on a pause. The balancer cannot import
+    this module (this module imports it), so the waiter is injected below."""
+    if session_id:
+        from eo import run_guard
+        run_guard.raise_if_stopped(session_id)
+    _interruptible_sleep(seconds, session_id)
 
 
-def _chain_exhaustion_wait(chain: list, estimated_tokens: int, step_buckets: set,
-                            session_id: str = None) -> bool:
-    """Phase 9a -- the "never fail until everything is truly exhausted"
-    verdict, called once generate_text()/stream_completion()'s main
-    loop has fallen off the end of `chain` with nothing returned (every
-    step tried, none produced output). Pure decision + the bounded
-    sleep as a side effect; does NOT re-run the chain itself -- that's
-    the caller's job (Phase 9b/9c), since this function has no access
-    to the loop's own retry machinery and shouldn't need it.
+key_balancer.set_waiter(_balancer_wait)
 
-    `step_buckets`: the set of ErrorBucket values classify_error()
-    returned across every step that fell through to "next-step" during
-    this call (built by the caller -- see 9b/9c's docstrings for
-    exactly where). Only steps that actually failed contribute a
-    bucket; a step skipped pre-dispatch for missing creds/active
-    cooldown never raised an exception at all, so it contributes
-    nothing here (same "only count what was actually tried" posture
-    _remaining_chain_headroom() already takes for its own skip
-    conditions below).
 
-    Returns True when it's worth the caller re-trying the whole chain
-    once more, False when the caller should give up and raise
-    immediately. Per the plan's own acceptance criteria:
-      - every step's failure classified RATE_LIMIT_WINDOW (the set is
-        exactly {RATE_LIMIT_WINDOW}, never empty) -- worth a bounded
-        wait: this function computes the minimum wait_seconds across
-        every step via _remaining_chain_headroom(chain, -1, ...)
-        (from_index=-1 -- unlike its normal 3b call site, which only
-        looks AHEAD of the current step, this needs every step in the
-        chain, since by now every step has already been tried), caps
-        it at _EXHAUSTIVE_WAIT_CAP_SECONDS, sleeps, and returns True.
-      - ANY step's failure classified PERMANENT_AUTH -- a permanently
-        broken key waiting never fixes, mixed in with any other
-        outcome -- returns False immediately, no sleep. (Chain steps
-        that raise MALFORMED_REQUEST never reach this function at all;
-        _handle_transient_error()'s "raise" action already propagates
-        that one straight out of the loop -- see its own docstring.)
-      - step_buckets is empty, or contains TRANSIENT_NETWORK/
-        CONTEXT_LENGTH_EXCEEDED alongside RATE_LIMIT_WINDOW -- also
-        False. This is a deliberately conservative default beyond what
-        the plan's own bullet spells out verbatim (it only names the
-        two pure cases): a mixed bag of failure reasons means at least
-        one step failed for a reason a wait can't fix either, so
-        waiting on the CHANCE that only the rate-limited ones matter
-        would be optimistic rather than principled. Revisit only with
-        real data showing mixed-bucket exhaustion is common enough to
-        be worth a more granular (per-step, not whole-chain) verdict.
-    """
-    if _EXHAUSTIVE_WAIT_CAP_SECONDS <= 0:
-        return False   # fail fast -- see _EXHAUSTIVE_WAIT_CAP_SECONDS
-    if step_buckets != {ErrorBucket.RATE_LIMIT_WINDOW}:
+# Providers that were part of the free-tier chains and are gone. A step that
+# still names one is skipped with one warning per provider; a provider this
+# module has never known raises ValueError.
+_RETIRED_PROVIDERS = ("mistral", "huggingface", "openrouter", "cloudflare")
+_retired_provider_warned: set = set()
+
+# The pool a step of this provider falls back to when nothing names its pool.
+_PROVIDER_DEFAULT_POOL = {"groq": "groq-120b", "gemini": "gemini", "anthropic": "anthropic"}
+
+
+def _skip_retired_provider(provider: str, model: str, agent_name: str) -> bool:
+    """True (after saying so) when `provider` is a retired one."""
+    if provider not in _RETIRED_PROVIDERS:
         return False
-
-    look_ahead = _remaining_chain_headroom(chain, -1, estimated_tokens)
-    if not look_ahead:
-        # Nothing left that's even dispatchable (every step missing
-        # creds or mid-cooldown) -- waiting changes nothing here either.
-        return False
-
-    wait_seconds = min(w for (_j, _p, _k, _m, _ok, w) in look_ahead)
-    wait_seconds = min(wait_seconds, _EXHAUSTIVE_WAIT_CAP_SECONDS)
-    print(f"  [llm_client] chain exhausted -- every step is rate-limited "
-          f"with no immediate headroom anywhere, but the soonest reset "
-          f"is ~{wait_seconds:.1f}s away -- waiting that long "
-          f"(capped at {_EXHAUSTIVE_WAIT_CAP_SECONDS:.0f}s) before "
-          f"re-checking the whole chain once more, instead of failing "
-          f"outright.")
-    _interruptible_sleep(wait_seconds, session_id=session_id)   # CHANGED — Patch 7: now pause-aware too
+    if provider not in _retired_provider_warned:
+        _retired_provider_warned.add(provider)
+        _engine_logger.warning(
+            "chain step for retired provider %r skipped (PV-14 keeps groq, gemini and anthropic)", provider)
+    print(f"  [{agent_name}] {provider}:{model} skipped — {provider} is retired.")
     return True
 
 
-def _decide_ledger_action(chain: list, index: int, current_wait: float,
-                           estimated_tokens: int) -> "tuple[str, float]":
-    """Phase 3 (§PHASE 3, the 'If NOT OK' branch) -- shared by both the
-    cloudflare and SDK-shaped dispatch loops below so the reroute-vs-wait
-    decision itself isn't duplicated in two places.
+def _pool_for_step(step: dict) -> "str | None":
+    """The key pool a step draws its key from, in this order:
 
-    Returns ("reroute", 0.0) when some later, still-eligible step in the
-    chain already has headroom right now -- the caller should skip
-    sending on the current step entirely and fall through to that next
-    step instead, same as this codebase's existing "falling back to next
-    in chain" pattern on a hard failure.
+      1. step["pool"], when it names a pool of the catalog;
+      2. the pool of the step's catalog model (model_key_for());
+      3. the pool whose key prefix (or dev key) the step's key_env carries,
+         within the step's provider;
+      4. the provider's first pool (groq-120b, gemini, anthropic).
 
-    Returns ("wait", wait_seconds) when nothing downstream has headroom
-    either. wait_seconds is the smaller of _LEDGER_WAIT_CAP_SECONDS and
-    the soonest reset among the current step and every remaining step
-    checked -- i.e. "the step with the soonest reset" from the plan,
-    whichever step that turns out to be. The caller retries the CURRENT
-    step after sleeping rather than jumping straight to that other step
-    (the chain is walked in order elsewhere in this function); waiting
-    only as long as the best-case step needs, rather than the current
-    step's own possibly-longer suggested wait, means the next gate check
-    re-evaluates sooner instead of over-sleeping."""
-    ahead = _remaining_chain_headroom(chain, index, estimated_tokens)
-    if any(ok for (_j, _p, _k, _m, ok, _w) in ahead):
-        return "reroute", 0.0
-    candidate_waits = [current_wait] + [w for (_j, _p, _k, _m, _ok, w) in ahead]
-    return "wait", min(min(candidate_waits), _LEDGER_WAIT_CAP_SECONDS)
+    None for a provider with no pool (the caller raises or skips)."""
+    pools = _model_catalog.POOLS
+    pool = step.get("pool")
+    if isinstance(pool, str) and pool in pools:
+        return pool
+    provider = step.get("provider")
+    model_key = _model_catalog.model_key_for(provider, step.get("model"))
+    if model_key:
+        return _model_catalog.MODELS[model_key]["pool"]
+    key_env = step.get("key_env")
+    if isinstance(key_env, str) and key_env:
+        for name, spec in pools.items():
+            if spec["provider"] == provider and (
+                    key_env.startswith(spec["key_prefix"]) or key_env == spec["dev_key_env"]):
+                return name
+    return _PROVIDER_DEFAULT_POOL.get(provider)
 
 
-def _ledger_gate(chain: list, index: int, provider: str, key, model: str,
-                  system_prompt: str, prompt_for_step: str, label: str,
-                  agent_name: str, max_tokens: "int | None" = None,
-                  session_id: str = None,
-                  same_step_ledger_waits: int = 0,
-                  same_step_ledger_wait_elapsed: float = 0.0
-                  ) -> "tuple[str, str | None, int, float]":
-    """3f-1 -- shared pre-flight ledger gate, extracted verbatim from the
-    duplicated cloudflare/SDK-shaped blocks in generate_text(). Reads
-    ledger state AND books the provisional reservation in the same call
-    (estimate -> rate_ledger.reserve() -> _decide_ledger_action()),
-    sleeping in the "wait" case as a side effect.
+def _client_for(provider: str, key_env: str, timeout: float = None):
+    """The SDK client of `provider` for the key variable `key_env` (None when
+    the variable is unset). The getter is looked up when called, so a test can
+    replace _get_groq / _get_gemini / _get_anthropic."""
+    getter = {"groq": _get_groq, "gemini": _get_gemini, "anthropic": _get_anthropic}.get(provider)
+    if getter is None:
+        raise ValueError(f"Unknown provider '{provider}' in chain.")
+    return getter(key_env, timeout)
 
-    Bug fix (2026-08-27, ledger-gate hang): this function is no longer
-    fully stateless with respect to generate_text()'s loop -- the caller
-    now threads same_step_ledger_waits/same_step_ledger_wait_elapsed in
-    and gets updated values back out (mirroring how the RATE_LIMIT_WINDOW
-    handler further down already threads same_step_rate_limit_waits/
-    same_step_rate_limit_elapsed), so this loop can enforce its own
-    _MAX_LEDGER_WAIT_RETRIES / _MAX_LEDGER_WAIT_BUDGET_SECONDS ceiling
-    instead of retrying forever. session_id is threaded through purely so
-    the actual sleep can go through _interruptible_sleep() and become
-    shutdown/pause-aware -- previously this branch used a bare time.sleep()
-    that neither Ctrl+C's request_shutdown() nor the UI's Pause button
-    (pause_requested:{session_id}) could ever interrupt.
 
-    Phase 4: swaps the old read-only rate_ledger.can_proceed() for
-    rate_ledger.reserve() -- same decision logic, but reserve() also
-    writes the provisional booking back before returning, closing the
-    race can_proceed()'s read-only check left open (see rate_ledger.py's
-    Phase 4 section docstring). _decide_ledger_action()'s own
-    look-ahead (_remaining_chain_headroom()) still calls the read-only
-    can_proceed() for every OTHER step in the chain -- it's a cheap
-    "does anything else have headroom" probe, not itself booking
-    anything, so it doesn't need to reserve.
+def _fit_max_tokens_to_pool(pool: str, est_input_tokens: int, max_tokens: "int | None") -> "int | None":
+    """Shrinks max_tokens so the call can ever be granted a lease. The balancer
+    refuses at once ("too_large") a call whose estimated input plus max_tokens
+    exceeds one key's tokens-per-minute budget, and whose max_tokens alone
+    exceeds its output budget; with the small budgets of a dev key (Groq free
+    tier: 8,000 tpm x 0.7) the default of 8,192 would be refused on every call.
+    Only a shrink that leaves at least _MIN_SHRUNK_MAX_TOKENS is applied: when
+    the prompt alone nearly fills the budget the call is left as it is, and the
+    balancer's refusal moves the chain on to the next step."""
+    if not max_tokens:
+        return max_tokens
+    try:
+        budgets = key_balancer.pool_budgets(pool)
+    except Exception:
+        return max_tokens
+    room = max_tokens
+    if budgets.get("tpm"):
+        room = min(room, budgets["tpm"] - est_input_tokens)
+    if budgets.get("otpm"):
+        room = min(room, budgets["otpm"])
+    if room >= max_tokens or room < _MIN_SHRUNK_MAX_TOKENS:
+        return max_tokens
+    return room
 
-    `key` is whichever identifier this call site uses to key the ledger
-    (key_id for cloudflare, key_env for the SDK-shaped branch) -- this
-    function is agnostic to which one it's given.
 
-    Returns (action, reservation_id, same_step_ledger_waits, same_step_ledger_wait_elapsed):
-      ("proceed", reservation_id, ...) -- headroom confirmed and booked;
-                         caller should make the call, then pass
-                         reservation_id straight through to
-                         _record_ledger_bookkeeping() afterwards so the
-                         provisional booking gets corrected rather than
-                         left as a permanent overcount.
-      ("reroute", None, ...) -- caller should `break` out of this step's
-                         retry loop and fall through to the next chain
-                         step. Nothing was booked for this step.
-      ("waited-retry", None, ...) -- caller already slept the decided
-                         duration and should `continue` to retry THIS
-                         step now. Nothing was booked yet either. The
-                         two counters are updated and must be passed
-                         back in on the next call for this same step.
+def _balancer_actual_tokens(usage) -> "tuple | None":
+    """(uncached input tokens, output tokens) of a finished call, the figure the
+    balancer replaces its estimate with; None when the provider gave no usable
+    usage (the lease then keeps its estimate)."""
+    if usage is None:
+        return None
 
-    Raises RuntimeError if same_step_ledger_waits/elapsed would exceed
-    _MAX_LEDGER_WAIT_RETRIES / _MAX_LEDGER_WAIT_BUDGET_SECONDS -- same
-    "give up cleanly instead of looping forever" contract the
-    RATE_LIMIT_WINDOW handler already has.
+    def _num(name):
+        value = getattr(usage, name, None)
+        if value is None and isinstance(usage, dict):
+            value = usage.get(name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return int(value)
 
-    `max_tokens` (Patch I.2 follow-up): the step's configured max_tokens
-    ceiling (both call sites below already resolve this via
-    _max_tokens_for() before building their `_call_fn` closure -- this
-    just threads the same value through one more level). Only meaningful
-    for a "neurons" gating-mode step (currently cloudflare only -- see
-    rate_ledger.reserve()'s own docstring); every other mode ignores it,
-    same "accepted but unused when it doesn't apply" convention this
-    module's estimate params already follow elsewhere.
+    prompt, completion = _num("prompt_tokens"), _num("completion_tokens")
+    if prompt is None and completion is None:
+        total = _extract_total_tokens(usage)
+        if isinstance(total, bool) or not isinstance(total, (int, float)):
+            return None
+        return int(total), 0
+    cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", 0)
+    cached = int(cached) if isinstance(cached, (int, float)) and not isinstance(cached, bool) else 0
+    return max(0, (prompt or 0) - cached), completion or 0
+
+
+def _is_oversize_request(exc) -> bool:
+    """True for the "Limit X, Requested Y" 413 with Y > X: the single request
+    is bigger than the whole per-minute budget, so waiting can never help."""
+    match = _REQUEST_TOO_LARGE_LIMIT_PATTERN.search(str(exc))
+    return bool(match and int(match.group("requested")) > int(match.group("limit")))
+
+
+def _lease_outcome_for(exc) -> "tuple[str, tuple | None, float | None]":
+    """How a failed call is reported to the balancer when its lease is
+    released: (outcome, actual_tokens, retry_after_s).
+
+      shutdown / stop / pause               -> cancelled, (0, 0)
+      billing (checked before the status)   -> billing, (0, 0)
+      401 / 403                             -> auth, (0, 0)
+      429, or the rate-window bucket except
+        the oversize 413                    -> rate_limited, (0, 0), the
+                                               provider's own Retry-After
+      400, context length, oversize 413     -> ok, (0, 0): our request was
+                                               refused, the key is fine
+      5xx                                   -> server_error, (0, 0)
+      no status (connection, timeout)       -> timeout, (0, 0)
+      any other exception                   -> server_error, (0, 0)
     """
-    _estimated_tokens = _estimate_tokens_for_call(system_prompt, prompt_for_step)
-    _ledger_ok, _ledger_wait, _reservation_id = rate_ledger.reserve(
-        provider, key, model, _estimated_tokens, max_output_tokens=max_tokens)
-    if _ledger_ok:
-        return "proceed", _reservation_id, same_step_ledger_waits, same_step_ledger_wait_elapsed
-    _action, _wait_seconds = _decide_ledger_action(
-        chain, index, _ledger_wait, _estimated_tokens)
-    if _action == "reroute":
-        print(f"  [{agent_name}] {label} has no headroom for "
-              f"~{_estimated_tokens} estimated tokens -- a later chain "
-              f"step already has headroom, rerouting immediately "
-              f"instead of waiting.")
-        return "reroute", None, same_step_ledger_waits, same_step_ledger_wait_elapsed
-    # Structural wall: this step's own input + completion budget can never fit
-    # under the model's per-minute ceiling. Caller catches this and moves on to
-    # the next chain step (or raises ChainExhaustedError if it was the last).
-    if rate_ledger.exceeds_tpm_ceiling(provider, model, _estimated_tokens, max_tokens):
-        print(f"  [{agent_name}] {label} needs ~{_estimated_tokens} "
-              f"estimated input tokens + {max_tokens or 0} max output "
-              f"tokens, which alone exceeds this model's tpm ceiling -- "
-              f"skipping this step.")
-        raise _StepUnwinnableError(
-            f"{label} cannot fit under its tpm ceiling: ~{_estimated_tokens} "
-            f"estimated input tokens + {max_tokens or 0} max output tokens "
-            f"exceeds the model's per-minute token budget on its own. "
-            f"Reduce this step's prompt size, or give it a higher-tpm "
-            f"fallback earlier in the chain."
-        )
-    # Audit fix 2026-09-25 (no-sleep policy): this used to sleep up to
-    # _LEDGER_WAIT_CAP_SECONDS x _MAX_LEDGER_WAIT_RETRIES (45s budget) retrying the
-    # SAME step in place whenever nothing later in the chain had headroom.
-    # Sleeping is pure wasted wall-clock: the ledger already knows this step is
-    # full, so just skip it. The reservation was never booked, nothing is
-    # cooled down, and the very next call re-checks this step on its own merits
-    # -- "we have fallbacks, we automatically get back to it". If this was the
-    # last step the caller falls off the end of the chain and fails fast.
-    print(f"  [{agent_name}] {label} has no headroom for ~{_estimated_tokens} "
-          f"estimated tokens (suggested wait {_ledger_wait:.1f}s) -- skipping "
-          f"to the next chain step instead of sleeping.")
-    return "reroute", None, same_step_ledger_waits, same_step_ledger_wait_elapsed
+    if isinstance(exc, (ShutdownRequested, PauseRequestedMidRetry)):
+        return "cancelled", (0, 0), None
+    if is_billing_error(exc):
+        return "billing", (0, 0), None
+    status = _status_code_from_exc(exc)
+    if status in _PERMANENT_ERROR_STATUS_CODES:
+        return "auth", (0, 0), None
+    if isinstance(exc, _EmptyReasoningBudgetError):
+        return "ok", _balancer_actual_tokens(exc.usage), None
+    bucket = classify_error(exc)
+    if status == 429 or bucket == ErrorBucket.RATE_LIMIT_WINDOW:
+        if status != 429 and _is_oversize_request(exc):
+            return "ok", (0, 0), None
+        return "rate_limited", (0, 0), _explicit_retry_after_seconds(exc)
+    if bucket in (ErrorBucket.CONTEXT_LENGTH_EXCEEDED, ErrorBucket.MALFORMED_REQUEST):
+        return "ok", (0, 0), None
+    if status is None:
+        return ("timeout" if isinstance(exc, _TRANSIENT_SDK_ERRORS) else "server_error"), (0, 0), None
+    return "server_error", (0, 0), None
 
 
-def _record_ledger_bookkeeping(provider: str, key, model: str, usage, headroom_headers,
-                                reservation_id: "str | None" = None) -> None:
-    """3f-2 -- shared post-call ledger bookkeeping, extracted verbatim
-    from the duplicated cloudflare/SDK-shaped blocks in generate_text().
-    Called right after _log_usage() in both branches.
+def _release_lease(lease, outcome: str, actual_tokens, retry_after_s=None) -> None:
+    """Releases a lease; never raises (the balancer ignores a second release)."""
+    try:
+        key_balancer.release(lease, actual_tokens=actual_tokens, outcome=outcome,
+                             retry_after_s=retry_after_s)
+    except Exception as release_exc:
+        _engine_logger.warning("lease release failed (non-fatal): %s", release_exc)
 
-    Both signals get fed regardless of which one can_proceed()/reserve()
-    ends up trusting on the next call: record_headroom() with whatever
-    this response's headers carried (often nothing at all for Cloudflare
-    -- see _call_cloudflare_step()'s Phase 3c docstring note, and
-    record_headroom() itself no-ops cleanly on an all-None reading), and
-    the real token count this call actually cost feeding the
-    sliding-window fallback that's the ONLY signal available whenever
-    provider-reported headroom is absent or stale.
 
-    Phase 4: that real token count is now reconciled via
-    rate_ledger.release_reservation(reservation_id, actual_tokens, ...,
-    dispatched=True) rather than a bare rate_ledger.record_usage() call,
-    whenever `reservation_id` is given -- _ledger_gate() already booked
-    an ESTIMATE into the ledger at dispatch time (Phase 4's whole point:
-    closing the race between the pre-flight check and the post-hoc
-    booking), so calling record_usage() again here on top of that would
-    double-count the same call. release_reservation() corrects the
-    existing provisional entry to the real figure instead of adding a
-    second one. reservation_id is None only for a caller that bypassed
-    _ledger_gate()'s reserve() entirely (none currently do -- this is a
-    defensive fallback, not a live path), in which case this still falls
-    back to the old plain record_usage() so bookkeeping never silently
-    goes missing.
+def _pool_has_other_free_key(pool: str, failed_key: str) -> bool:
+    """True when the pool holds another configured key that the balancer is not
+    holding out of rotation right now."""
+    try:
+        return any(name != failed_key and not key_balancer.is_blocked(name)
+                   for name in _model_catalog.pool_keys(pool))
+    except Exception:
+        return False
 
-    Patch I.2 follow-up: this function is only ever called from the
-    SUCCESS path (right after a real response came back -- see both
-    dispatch loops below), so it always passes dispatched=True. That
-    distinction used to not exist -- release_reservation() inferred
-    "never dispatched" from actual_units being None, which broke
-    "neurons" mode specifically: `_extract_total_tokens(usage)` is
-    routinely None on a real, successful Cloudflare call (the module's
-    own CLOUDFLARE CAVEAT docstring), so every such call was silently
-    rolling its whole reservation back to zero instead of leaving the
-    worst-case estimate standing. Also now sources
-    actual_input_tokens/actual_output_tokens via
-    _usage_details_from_usage(usage) -- the same tolerant unwrap D1
-    patch 2 already uses for Langfuse -- so a "neurons" mode booking
-    gets trued up to a real figure on the (less common but real) case
-    where Cloudflare's response DOES carry a usable prompt/completion
-    split. Both are None (usage entirely absent, or an SDK-shaped
-    provider whose usage object has a total but no prompt/completion
-    breakdown) -> release_reservation()'s neurons branch no-ops, same
-    conservative fallback as before.
 
-    Purely side-effecting -- no control flow, no loop-scoped state to
-    hand back, unlike 3f-3/3f-4.
+@dataclasses.dataclass
+class _StepState:
+    """Counters of ONE chain step's retries in place, reset for every step.
+    `next_wait_s` is the acquire wait the next attempt needs (a Retry-After to
+    sit out); None means the normal wait."""
+    shrinks: int = 0
+    rate_limit_retries: int = 0
+    transient_retries: int = 0
+    key_hops: int = 0
+    next_wait_s: "float | None" = None
 
-    `key` is whichever identifier this call site uses to key the ledger
-    (key_id for cloudflare, key_env for the SDK-shaped branch) -- this
-    function is agnostic to which one it's given.
-    """
-    _remaining_tokens, _remaining_requests, _reset_seconds = \
-        _extract_headroom_from_headers(headroom_headers)
-    rate_ledger.record_headroom(provider, key, model,
-                                 _remaining_tokens, _remaining_requests, _reset_seconds)
-    _actual_tokens = _extract_total_tokens(usage)
-    if reservation_id is not None:
-        _usage_details = _usage_details_from_usage(usage)
-        _actual_input = _usage_details.get("input") if _usage_details else None
-        _actual_output = _usage_details.get("output") if _usage_details else None
-        rate_ledger.release_reservation(
-            reservation_id, _actual_tokens,
-            actual_input_tokens=_actual_input, actual_output_tokens=_actual_output,
-            dispatched=True)
-    elif _actual_tokens is not None:
-        rate_ledger.record_usage(provider, key, model, _actual_tokens)
+
+# Per-step limits of the retry policy (guide 4.2). Waits themselves are the
+# balancer's settings: LLM_ACQUIRE_WAIT_S, LLM_ACQUIRE_WAIT_LAST_S,
+# LLM_RETRY_AFTER_MAX_S.
+_RATE_LIMIT_RETRIES_PER_STEP = 2      # waits for a short Retry-After, per step
+_KEY_HOPS_PER_STEP = 2                # retries on another key, per step
+_TRANSIENT_ATTEMPTS_PER_STEP = 3      # 5xx / timeout / connection: attempts, per step
+_TRANSIENT_BACKOFF_SECONDS = (1.0, 2.0)
+_TRANSIENT_JITTER_FRACTION = 0.25
+_RETRY_AFTER_PAD_SECONDS = 0.5        # sit out a Retry-After a little longer than stated
 
 
 def _continuation_prompt(original_user_content: str, partial_text: str) -> str:
@@ -3431,501 +2679,273 @@ def _handle_finish_reason(accumulated_text: str, full_text: str, finish_reason,
     return "return", accumulated_text, continuations_used
 
 
-def _handle_transient_error(exc, provider: str, key, model: str, chain: list, index: int,
-                             is_last: bool, label: str, agent_name: str, system_prompt: str,
-                             prompt_for_step: str, user_content: str, accumulated_text: str,
-                             same_step_shrinks: int, session_id: str = None,
-                             same_step_rate_limit_waits: int = 0,
-                             same_step_rate_limit_elapsed: float = 0.0,
-                             max_tokens: "int | None" = None) -> "tuple[str, str, str, int, int, float, int | None]":
-    """3f-4 -- shared classify_error() exception dispatch, extracted
-    from the duplicated `except _TRANSIENT_ERRORS as exc:` bodies in
-    generate_text() (cloudflare/SDK-shaped branches), including the 3e
-    _set_cooldown()/_set_ledger_cooldown() call sites for whichever
-    bucket actually cools a key down.
+def _handle_transient_error(exc, provider: str, key, model: str, pool: "str | None", chain: list,
+                             index: int, is_last: bool, label: str, agent_name: str,
+                             system_prompt: str, prompt_for_step: str, user_content: str,
+                             accumulated_text: str, state: "_StepState", session_id: str = None,
+                             max_tokens: "int | None" = None) -> "tuple[str, str, str, int | None]":
+    """PV-14 -- decides what to do about a failed call (guide 4.2). The key
+    balancer already learnt the outcome when the lease was released, so this
+    function neither marks nor cools anything down; it only picks the next move
+    and keeps the per-step counters in `state`.
 
-    This is the riskiest of the 3f extractions: the original code uses
-    `raise`, `continue`, and `break` to control the OUTER while/for loop
-    directly, which a nested helper can't do on the caller's behalf. So
-    instead of running that control flow itself, this returns a
-    sentinel that the caller's except-block translates back into the
-    real raise/continue/break, plus whatever loop-scoped state
-    (`user_content`, `accumulated_text`, `same_step_shrinks`) the
-    bucket's handling needs to update.
+    `key` is the key variable NAME the failed call used. `pool` is the step's
+    key pool (None when it has none).
 
-    `key` is whichever identifier this call site uses to key the
-    ledger/cooldown (key_id for cloudflare, key_env for the SDK-shaped
-    branch) -- this function is agnostic to which one it's given.
+    Returns (action, user_content, accumulated_text, max_tokens):
+      "raise"          -- the caller re-raises the exception being handled
+                          (a malformed request: our own payload is wrong).
+      "retry-in-place" -- the caller attempts THIS step again now. Any wait
+                          has already happened (a backoff slept here) or is
+                          left to the next acquire (state.next_wait_s).
+      "next-step"      -- the caller moves on to the next chain step.
 
-    `session_id` (Phase 8c, optional): forwarded to
-    _record_ledger_event() for the RATE_LIMIT_WINDOW bucket's own
-    reroute-vs-wait decision below -- same counter _run_chain_step()'s
-    pre-flight _ledger_gate() call already feeds for the two decisions
-    made before a call goes out; this covers the third, made in
-    reaction to an actual rate-limit response instead. None is a safe
-    default (_record_ledger_event() is itself a no-op on None), so
-    every existing caller that doesn't pass one is unaffected.
-
-    `same_step_rate_limit_waits` (bug fix, 2026-08-25): mirrors
-    `same_step_shrinks`'s scoping -- caller resets it to 0 fresh for each
-    new chain step and threads the returned value back in on the next
-    call for the SAME step. Counts how many times this step has already
-    slept-and-retried-in-place on RATE_LIMIT_WINDOW. Capped at
-    _MAX_RATE_LIMIT_RETRIES; see that constant's docstring for why an
-    uncapped version of this loop can spin forever on a single-step
-    chain.
-
-    `max_tokens` (Root-cause audit fix, Fix 5, 2026-08-27): the step's
-    CURRENT max_tokens ceiling for this retry loop -- the caller's
-    original _max_tokens_for() resolution on the first call, or whatever
-    this function itself already shrank it to on a previous retry-in-
-    place of the SAME step. Only the CONTEXT_LENGTH_EXCEEDED and
-    unwaitable-RATE_LIMIT_WINDOW branches below touch it (via
-    _shrink_max_tokens_for_retry(), alongside their existing
-    _shrink_prompt_for_retry() call) -- see that function's own
-    docstring for why a prompt-only shrink is not always sufficient.
-    Every other branch returns it unchanged.
-
-    Returns (action, user_content, accumulated_text, same_step_shrinks,
-    same_step_rate_limit_waits, same_step_rate_limit_elapsed, max_tokens):
-      action == "raise"          -- caller should bare `raise` (re-raise
-                                     the exception currently being
-                                     handled) -- MALFORMED_REQUEST, or
-                                     RATE_LIMIT_WINDOW once
-                                     _MAX_RATE_LIMIT_RETRIES is exhausted;
-                                     a bare raise still works here since
-                                     the caller's except-block frame is
-                                     what's actually executing it, and
-                                     that frame's "currently handled
-                                     exception" context is unaffected by
-                                     this helper call returning normally.
-      action == "retry-in-place" -- caller should `continue` to retry
-                                     THIS step now (a shrink was just
-                                     applied, or a rate-limit wait
-                                     already ran inside this call).
-      action == "next-step"      -- caller should `break` to fall
-                                     through to the next chain step (or
-                                     off the end, if is_last).
+    In order:
+      1. A billing error is treated like a permanent auth error. It is
+         checked first because a depleted Anthropic balance comes back as an
+         HTTP 400 that classify_error() reads as malformed.
+      2. Auth / billing: the key is out of rotation already; hop to another
+         key of the pool (at most _KEY_HOPS_PER_STEP times), else next step.
+      3. Too large (context length, or the "Requested > Limit" 413): shrink
+         the prompt and max_tokens and retry in place, at most
+         _MAX_REQUEST_TOO_LARGE_RETRIES times.
+      4. Rate limit: zero quota -> next step; another free key -> retry on it
+         at once; else a Retry-After within the balancer's retry_after_max_s
+         is waited out (by the next acquire), at most
+         _RATE_LIMIT_RETRIES_PER_STEP times; a longer one -> next step.
+      5. Malformed -> raise.
+      6. Network / 5xx / timeout: back off 1 s, then 2 s (plus jitter) through
+         _interruptible_sleep(), _TRANSIENT_ATTEMPTS_PER_STEP attempts in all.
     """
-    _bucket = classify_error(exc)  # Phase 3d
-    if _bucket == ErrorBucket.CONTEXT_LENGTH_EXCEEDED:
-        # Unchanged Fix D/D2 shrink-and-retry-in-place logic -- a genuine
-        # per-request size ceiling is the one case where shrinking the
-        # prompt is the correct recovery.
-        if same_step_shrinks < _MAX_REQUEST_TOO_LARGE_RETRIES:
+    settings = key_balancer.get_balancer().settings
+    bucket = ErrorBucket.PERMANENT_AUTH if is_billing_error(exc) else classify_error(exc)
+
+    if bucket == ErrorBucket.PERMANENT_AUTH:
+        keys = _model_catalog.pool_keys(pool) if pool else []
+        if len(keys) > 1 and state.key_hops < min(_KEY_HOPS_PER_STEP, len(keys) - 1):
+            state.key_hops += 1
+            print(f"  [{agent_name}] {label} (key {key}) failed with an auth or billing "
+                  f"error ({exc.__class__.__name__}) -- key out of rotation, retrying on "
+                  f"another key of the pool (hop {state.key_hops}).")
+            return "retry-in-place", user_content, accumulated_text, max_tokens
+        if not is_last:
+            print(f"  [{agent_name}] {label} (key {key}) failed with an auth or billing "
+                  f"error ({exc.__class__.__name__}) -- falling back to next in chain...")
+        return "next-step", user_content, accumulated_text, max_tokens
+
+    oversize = bucket == ErrorBucket.RATE_LIMIT_WINDOW and _is_oversize_request(exc)
+    if bucket == ErrorBucket.CONTEXT_LENGTH_EXCEEDED or oversize:
+        # A genuine per-request size ceiling: shrinking is the one recovery
+        # that helps (waiting never does, and another key has the same limit).
+        if state.shrinks < _MAX_REQUEST_TOO_LARGE_RETRIES:
             shrunk = _shrink_prompt_for_retry(user_content, exc)
-            # Fix 5: shrink the reserved completion budget the same pass,
-            # not just the prompt -- see _shrink_max_tokens_for_retry()'s
-            # own docstring for why a prompt-only shrink can retry the
-            # IDENTICAL oversized max_tokens forever on a model whose
-            # resolved ceiling alone exceeds its real tpm (e.g. one added
-            # without a QUOTA_CONFIG entry, same gap Fix 3 closes for one
-            # specific model but that will recur for the next one added
-            # without a verified figure).
             shrunk_max_tokens = _shrink_max_tokens_for_retry(max_tokens, exc)
-            same_step_shrinks += 1
-            print(f"  [{agent_name}] {label} rejected the request as too "
-                  f"large ({exc.__class__.__name__}, CONTEXT_LENGTH_EXCEEDED) "
-                  f"-- shrinking prompt from {len(user_content)} to "
-                  f"{len(shrunk)} chars (max_tokens {max_tokens} -> "
+            state.shrinks += 1
+            print(f"  [{agent_name}] {label} rejected the request as too large "
+                  f"({exc.__class__.__name__}) -- shrinking prompt from "
+                  f"{len(user_content)} to {len(shrunk)} chars (max_tokens {max_tokens} -> "
                   f"{shrunk_max_tokens}) and retrying {label} in place "
-                  f"(attempt {same_step_shrinks}/{_MAX_REQUEST_TOO_LARGE_RETRIES})...")
+                  f"(attempt {state.shrinks}/{_MAX_REQUEST_TOO_LARGE_RETRIES})...")
             # stale partial output no longer matches the shrunk prompt
-            return ("retry-in-place", shrunk, "", same_step_shrinks,
-                    same_step_rate_limit_waits, same_step_rate_limit_elapsed,
-                    shrunk_max_tokens)
+            return "retry-in-place", shrunk, "", shrunk_max_tokens
         if not is_last:
-            print(f"  [{agent_name}] {label} still over context length "
-                  f"after {_MAX_REQUEST_TOO_LARGE_RETRIES} in-place shrinks, "
+            print(f"  [{agent_name}] {label} still too large after "
+                  f"{_MAX_REQUEST_TOO_LARGE_RETRIES} in-place shrinks, "
                   f"falling back to next in chain...")
-        return ("next-step", user_content, accumulated_text, same_step_shrinks,
-                same_step_rate_limit_waits, same_step_rate_limit_elapsed, max_tokens)
-    if _bucket == ErrorBucket.RATE_LIMIT_WINDOW:
-        # Patch G1: a TPM-window 413 whose own body says "Limit X,
-        # Requested Y" with Y > X can NEVER succeed by waiting -- the
-        # single request already exceeds the entire per-minute budget,
-        # not just the currently-used slice of it. Detect that specific,
-        # unwaitable shape first and shrink immediately, reusing the same
-        # machinery/markers/cap (_MAX_REQUEST_TOO_LARGE_RETRIES) the
-        # CONTEXT_LENGTH_EXCEEDED branch below already uses. Falls
-        # through to the normal reroute-or-wait path for every other
-        # RATE_LIMIT_WINDOW case (Requested <= Limit -- a genuine "come
-        # back later" quota problem, where shrinking would be pointless).
-        _oversize_match = _REQUEST_TOO_LARGE_LIMIT_PATTERN.search(str(exc))
-        if _oversize_match and int(_oversize_match.group("requested")) > int(_oversize_match.group("limit")):
-            if same_step_shrinks < _MAX_REQUEST_TOO_LARGE_RETRIES:
-                shrunk = _shrink_prompt_for_retry(user_content, exc)
-                # Fix 5: same rationale as the CONTEXT_LENGTH_EXCEEDED
-                # branch above -- this is precisely the "Requested >
-                # Limit, unwaitable" shape a max_tokens-driven overage
-                # produces (a tiny prompt plus an oversized reserved
-                # completion budget together exceed the tpm ceiling), so
-                # this is the branch most likely to be hit by exactly the
-                # gap Fix 5 exists to close.
-                shrunk_max_tokens = _shrink_max_tokens_for_retry(max_tokens, exc)
-                same_step_shrinks += 1
-                print(f"  [{agent_name}] {label} rate-limit 413 has "
-                      f"Requested ({_oversize_match.group('requested')}) > "
-                      f"Limit ({_oversize_match.group('limit')}) -- unwaitable "
-                      f"by definition, shrinking prompt from "
-                      f"{len(user_content)} to {len(shrunk)} chars "
-                      f"(max_tokens {max_tokens} -> {shrunk_max_tokens}) and "
-                      f"retrying {label} in place (attempt "
-                      f"{same_step_shrinks}/{_MAX_REQUEST_TOO_LARGE_RETRIES})...")
-                return ("retry-in-place", shrunk, "", same_step_shrinks,
-                        same_step_rate_limit_waits, same_step_rate_limit_elapsed,
-                        shrunk_max_tokens)
-            print(f"  [{agent_name}] {label} still over its TPM window "
-                  f"after {_MAX_REQUEST_TOO_LARGE_RETRIES} in-place shrinks "
-                  f"-- falling back to next in chain...")
-            return ("next-step", user_content, accumulated_text, same_step_shrinks,
-                    same_step_rate_limit_waits, same_step_rate_limit_elapsed, max_tokens)
-        # Audit fix 2026-09-25 (no-sleep policy). A rate limit / quota error on
-        # THIS key must never make the caller wait. Cool the key down for as
-        # long as the provider says (bounded), then move to the next chain step
-        # IMMEDIATELY. Because the cooldown is recorded, every later call skips
-        # this key without even trying it, and picks it up again on its own as
-        # soon as the cooldown expires -- no sleeping, no retry-in-place.
-        from utils.llm_errors import is_zero_quota
+        return "next-step", user_content, accumulated_text, max_tokens
+
+    if bucket == ErrorBucket.RATE_LIMIT_WINDOW:
         if is_zero_quota(exc):
-            # Provider says our quota on this model/region is ZERO (e.g. Gemini
-            # free tier not granted): a rolling window never resets, so park
-            # the key for a long time instead of re-probing it every call.
-            _cooldown_seconds = _ZERO_QUOTA_COOLDOWN_SECONDS
-            _why = "zero quota granted"
-        else:
-            _cooldown_seconds = max(
-                _RATE_LIMIT_COOLDOWN_MIN_SECONDS,
-                min(float(_retry_after_seconds(exc)), _RATE_LIMIT_COOLDOWN_MAX_SECONDS))
-            _why = f"rate-limit window, cooling down ~{_cooldown_seconds:.0f}s"
-        _set_ledger_cooldown(provider, _model_cooldown_id(key, model), _cooldown_seconds)
-        print(f"  [{agent_name}] {label} (key {key}) hit {exc.__class__.__name__} ({_why}) -- "
-              f"moving to the next chain step immediately (no sleep).")
+            # Our quota on this model is ZERO (e.g. a free tier not granted):
+            # neither a wait nor another key of the same account helps.
+            print(f"  [{agent_name}] {label} (key {key}) has zero quota granted -- "
+                  f"moving to the next chain step.")
+            _record_ledger_event(session_id, "reroute")
+            return "next-step", user_content, accumulated_text, max_tokens
+        if pool and _pool_has_other_free_key(pool, key) and state.key_hops < _KEY_HOPS_PER_STEP:
+            state.key_hops += 1
+            print(f"  [{agent_name}] {label} (key {key}) hit {exc.__class__.__name__} "
+                  f"(rate limit) -- retrying at once on another key of the pool "
+                  f"(hop {state.key_hops}).")
+            return "retry-in-place", user_content, accumulated_text, max_tokens
+        explicit = _explicit_retry_after_seconds(exc)
+        wait = explicit if explicit is not None else key_balancer.DEFAULT_RETRY_AFTER_S
+        if wait <= settings.retry_after_max_s and state.rate_limit_retries < _RATE_LIMIT_RETRIES_PER_STEP:
+            state.rate_limit_retries += 1
+            state.next_wait_s = wait + _RETRY_AFTER_PAD_SECONDS
+            print(f"  [{agent_name}] {label} (key {key}) hit {exc.__class__.__name__} "
+                  f"(rate limit, Retry-After ~{wait:.1f}s) -- waiting for a free key and "
+                  f"retrying in place (attempt {state.rate_limit_retries}/"
+                  f"{_RATE_LIMIT_RETRIES_PER_STEP}).")
+            _record_ledger_event(session_id, "wait")
+            return "retry-in-place", user_content, accumulated_text, max_tokens
+        print(f"  [{agent_name}] {label} (key {key}) hit {exc.__class__.__name__} "
+              f"(rate limit, Retry-After ~{wait:.0f}s) -- too long to wait, "
+              f"moving to the next chain step.")
         _record_ledger_event(session_id, "reroute")
-        return ("next-step", user_content, accumulated_text, same_step_shrinks,
-                same_step_rate_limit_waits, same_step_rate_limit_elapsed, max_tokens)
-    if _bucket == ErrorBucket.MALFORMED_REQUEST:
-        # Our own payload is wrong. Never retry unchanged -- retrying
-        # (same step, next step, or after a wait) would just fail
-        # identically. Log loudly and surface it to the caller as the
-        # real bug it is.
-        print(f"  [{agent_name}] {label} rejected the request as "
-              f"malformed ({exc.__class__.__name__}) -- this is a bug "
-              f"in the request itself, not a transient failure. "
-              f"Not retrying; raising.")
-        return ("raise", user_content, accumulated_text, same_step_shrinks,
-                same_step_rate_limit_waits, same_step_rate_limit_elapsed, max_tokens)
-    if _bucket == ErrorBucket.PERMANENT_AUTH:
-        # Bad/revoked key -- no amount of retrying helps. 3e: this is now
-        # the ONLY place in this branch that calls _set_cooldown() -- it
-        # applies the long (6h) cooldown for a 401/403 (see
-        # _retry_after_seconds()'s _PERMANENT_ERROR_STATUS_CODES check)
-        # right where the decision to pull this key from rotation is
-        # made, instead of unconditionally at the top of the except
-        # block regardless of bucket.
-        _set_cooldown(provider, key, exc)
-        if not is_last:
-            print(f"  [{agent_name}] {label} (key {key}) failed with a permanent "
-                  f"auth error ({exc.__class__.__name__}) -- pulling it "
-                  f"from rotation for this chain and falling back to "
-                  f"next in chain...")
-        return ("next-step", user_content, accumulated_text, same_step_shrinks,
-                same_step_rate_limit_waits, same_step_rate_limit_elapsed, max_tokens)
-    # ErrorBucket.TRANSIENT_NETWORK -- timeout/5xx/connection reset. 3e:
-    # no longer cooled down here -- a single network blip doesn't mean
-    # this account/key is bad, so standard backoff is just "move to the
-    # next chain step now, this step gets tried again on its own merits
-    # next time it comes up" rather than an explicit cooldown.
+        return "next-step", user_content, accumulated_text, max_tokens
+
+    if bucket == ErrorBucket.MALFORMED_REQUEST:
+        # Our own payload is wrong. Never retry unchanged -- retrying would
+        # fail identically. Surface it to the caller as the real bug it is.
+        print(f"  [{agent_name}] {label} rejected the request as malformed "
+              f"({exc.__class__.__name__}) -- this is a bug in the request itself, "
+              f"not a transient failure. Not retrying; raising.")
+        return "raise", user_content, accumulated_text, max_tokens
+
+    # ErrorBucket.TRANSIENT_NETWORK -- 5xx, timeout, connection failure.
+    if state.transient_retries < _TRANSIENT_ATTEMPTS_PER_STEP - 1:
+        delay = (_TRANSIENT_BACKOFF_SECONDS[state.transient_retries]
+                 * (1 + random.uniform(0, _TRANSIENT_JITTER_FRACTION)))
+        state.transient_retries += 1
+        print(f"  [{agent_name}] {label} failed ({exc.__class__.__name__}, "
+              f"TRANSIENT_NETWORK) -- retrying in place after {delay:.1f}s "
+              f"(attempt {state.transient_retries + 1}/{_TRANSIENT_ATTEMPTS_PER_STEP}).")
+        _interruptible_sleep(delay, session_id)
+        return "retry-in-place", user_content, accumulated_text, max_tokens
     if not is_last:
         print(f"  [{agent_name}] {label} failed ({exc.__class__.__name__}, "
-              f"TRANSIENT_NETWORK), falling back to next in chain...")
-    return ("next-step", user_content, accumulated_text, same_step_shrinks,
-            same_step_rate_limit_waits, same_step_rate_limit_elapsed, max_tokens)
+              f"TRANSIENT_NETWORK) {_TRANSIENT_ATTEMPTS_PER_STEP} times, "
+              f"falling back to next in chain...")
+    return "next-step", user_content, accumulated_text, max_tokens
 
 
 def _run_chain_step(chain: list, index: int, is_last: bool, provider: str, model: str, key,
                      label: str, system_prompt: str, user_content: str, accumulated_text: str,
                      continuations_used: int, allow_continuation: bool, agent_name: str,
                      session_id, tier, path, domain, call_fn,
-                     max_tokens: "int | None" = None) -> "tuple[str, str, str, int, object]":
-    """3f-5 -- the single shared per-step retry loop, replacing the two
-    duplicated `while True:` blocks in generate_text() (the cloudflare
-    and SDK-shaped branches). Wires together 3f-1..3f-4's helpers in the
-    exact order both branches already used: pre-flight ledger gate
-    (_ledger_gate(), 3f-1) -> traced call (_traced_generation()/
-    _end_traced_generation(), unchanged since D1 patch 2) -> the one
-    remaining per-branch difference (`call_fn`, see below) -> post-call
-    bookkeeping (_record_ledger_bookkeeping(), 3f-2) -> finish_reason/
-    continuation handling (_handle_finish_reason(), 3f-3) -> transient
-    error dispatch (_handle_transient_error(), 3f-4).
+                     max_tokens: "int | None" = None, *, pool: "str | None" = None,
+                     timeout: "float | None" = None) -> "tuple[str, str, str, int, object]":
+    """PV-14 -- the one per-step attempt loop of generate_text().
 
-    `call_fn` is a two-argument closure the caller builds right before
-    calling this function, taking `(prompt_for_step, max_tokens)` and
-    returning the same 4-tuple _call_step()/_call_cloudflare_step()
-    already return -- (text, usage, finish_reason, headroom_headers),
-    the 4-tuple contract from 3c's message. Everything else that differs
-    between the two call sites (creds vs. client, json_mode) is already
-    baked into the closure by the caller, so this function itself
-    doesn't need to know which branch it's running for.
+    Each attempt: stop check -> size the call -> lease a key from the step's
+    pool (key_balancer.acquire) -> call -> release the lease -> finish-reason
+    handling. The lease is held for the call only: it is released (in a
+    finally) BEFORE the finish-reason handling and before any sleep or retry
+    in _handle_transient_error(), so a waiting caller never holds a key.
 
-    Root-cause audit fix, Fix 5 (2026-08-27): `call_fn` took only
-    `prompt_for_step` before this -- the caller baked its ORIGINAL
-    max_tokens into the closure once, at chain-step-dispatch time, so
-    every retry-in-place iteration of the while loop below sent the
-    identical value no matter how many times
-    _handle_transient_error()'s CONTEXT_LENGTH_EXCEEDED/RATE_LIMIT_WINDOW
-    branches shrank it (see that function's own Fix 5 docstring for why
-    that made an oversized-completion-budget 413 unrecoverable via
-    retry). `call_fn` now takes the loop's current `max_tokens` as its
-    second argument on every call, so a caller's closure can honor
-    whatever this loop most recently shrank it to instead of the value
-    it was built with -- see the cloudflare/SDK-shaped `_call_fn`
-    definitions in _walk_chain_once() for the updated shape.
-
-    `key` is whichever identifier this call site uses to key the
-    ledger/cooldown (key_id for cloudflare, key_env for the SDK-shaped
-    branch) -- unchanged from how 3f-1/3f-2/3f-4 already take it.
-
-    `max_tokens` (Patch I.2 follow-up): the step's configured max_tokens
-    ceiling, threaded straight through to _ledger_gate() AND `call_fn` on
-    every iteration of the retry loop below -- see _ledger_gate()'s own
-    docstring for why it matters there (only meaningful for a "neurons"
-    gating-mode step). As of the Fix 5 change above, this parameter is
-    now just the STARTING value for the loop's own local `max_tokens`,
-    which _handle_transient_error() can shrink and hand back on a
-    retry-in-place -- see that function's Fix 5 docstring.
-
-    `same_step_shrinks` (Fix D2) is NOT a parameter here: unlike
-    accumulated_text/continuations_used, it never needs to survive past
-    a single chain step, so it's initialized fresh to 0 on every call to
-    this function -- exactly matching the old `same_step_shrinks = 0`
-    that used to sit just above each branch's `while True:` in
-    generate_text(), which reset on every new `for i, step in
-    enumerate(chain)` iteration.
+    `call_fn(client, prompt, max_tokens)` makes the one provider call with the
+    SDK client of the leased key and returns (text, usage, finish_reason,
+    headers). `key` is only the PREFERRED key hint for the balancer (the
+    step's key_env); the key actually used is lease.key_env, and that is the
+    name every usage record carries. `pool` is the step's key pool (derived
+    from the step when None).
 
     Returns (action, full_text, accumulated_text, continuations_used, last_exc):
-      action == "return"    -- this step produced a complete answer.
-                                Caller should `return full_text`
-                                immediately, unchanged.
-      action == "next-step" -- caller should reassign its own
-                                accumulated_text/continuations_used loop
-                                variables to the returned values, update
-                                its own last_exc if the returned last_exc
-                                isn't None, and let its `for` loop fall
-                                through to the next chain step (this
-                                function has already done the internal
-                                `break` -- there's nothing left for the
-                                caller to break out of). full_text is
-                                unused/stale in this case.
-    A bare `raise` inside the _TRANSIENT_ERRORS handler (MALFORMED_REQUEST
-    only, per _handle_transient_error()) propagates straight out of this
-    function -- the caller doesn't need a try/except of its own for that,
-    same as before 3f-5.
+      "return"    -- full_text is a complete answer.
+      "next-step" -- this step is spent; the caller carries the returned
+                     accumulated_text / continuations_used to the next step.
+    A malformed request propagates out as the original exception.
+    ShutdownRequested, RunStopped and PauseRequestedMidRetry always propagate.
     """
+    if pool is None:
+        pool = _pool_for_step({"provider": provider, "model": model, "key_env": key})
+    if pool is None:
+        raise ValueError(f"[{agent_name}] no key pool for {label}")
+    settings = key_balancer.get_balancer().settings
+    state = _StepState()
     last_exc = None
-    same_step_shrinks = 0  # Fix D2: scoped to retries-in-place on THIS step only
-    same_step_rate_limit_waits = 0  # Bug fix (2026-08-25): same scoping, for RATE_LIMIT_WINDOW
-    same_step_rate_limit_elapsed = 0.0  # Bug fix (2026-08-25 part 2): total sleep time, same scoping
-    same_step_ledger_waits = 0  # Bug fix (2026-08-27): same scoping, for the pre-flight ledger gate
-    same_step_ledger_wait_elapsed = 0.0  # Bug fix (2026-08-27): total sleep time, same scoping
-    while True:  # Fix D2: retry loop scoped to THIS step only
+    while True:
         prompt_for_step = (
             _continuation_prompt(user_content, accumulated_text)
             if accumulated_text else user_content
         )
-        # Audit fix 2026-09-25: (a) hard-stop check -- an orphaned worker whose
-        # HTTP request already timed out / was cancelled, or a run past its HARD
-        # token ceiling, must stop here instead of spending more quota; (b) size
-        # this call's completion budget from its ACTUAL prompt so input + output
-        # fits the model's per-minute ceiling (root cause #1: the flat
-        # `tpm - 1500` cap made every prompt over ~1,500 tokens unwinnable on
-        # 8K-TPM Groq models).
+        # A run that was stopped or went over its hard ceiling must not spend
+        # more quota: check before every attempt.
         if session_id:
             from eo import run_guard
             run_guard.raise_if_stopped(session_id)
-        _est_in_tokens = _estimate_tokens_for_call(system_prompt, prompt_for_step)
-        _clamped_max_tokens = rate_ledger.clamp_max_output_tokens(
-            provider, model, _est_in_tokens, max_tokens)
-        if _clamped_max_tokens != max_tokens:
-            print(f"  [{agent_name}] {label} max_tokens {max_tokens} -> "
-                  f"{_clamped_max_tokens} (sized for ~{_est_in_tokens} input tokens "
-                  f"under the model's per-minute ceiling)")
-            max_tokens = _clamped_max_tokens
+        est_in = _estimate_tokens_for_call(system_prompt, prompt_for_step)
+        fitted = _fit_max_tokens_to_pool(pool, est_in, max_tokens)
+        if fitted != max_tokens:
+            print(f"  [{agent_name}] {label} max_tokens {max_tokens} -> {fitted} "
+                  f"(sized for ~{est_in} input tokens under the pool's per-minute budget)")
+            max_tokens = fitted
+        base_wait = settings.acquire_wait_last_s if is_last else settings.acquire_wait_s
+        max_wait = max(base_wait, state.next_wait_s or 0.0)
+        state.next_wait_s = None
+        # acquire() sits OUTSIDE the generic `except Exception` below: a
+        # shutdown, stop or pause raised from a balancer wait must reach the
+        # caller as itself, not be wrapped into ChainExhaustedError.
         try:
-            _gate, _reservation_id, same_step_ledger_waits, same_step_ledger_wait_elapsed = _ledger_gate(
-                chain, index, provider, key, model,
-                system_prompt, prompt_for_step, label, agent_name,
-                max_tokens=max_tokens, session_id=session_id,
-                same_step_ledger_waits=same_step_ledger_waits,
-                same_step_ledger_wait_elapsed=same_step_ledger_wait_elapsed)
-        except _StepUnwinnableError as _unwinnable_exc:
-            # Bug fix (2026-08-28): this step can never fit under its own
-            # tpm ceiling no matter how long we wait, but that's only
-            # fatal for the WHOLE call if there's no later chain step to
-            # fall through to. Mirror the "reroute" gate action instead
-            # of letting this escape past every remaining fallback --
-            # same as _handle_transient_error() already does for other
-            # unrecoverable-on-this-step-but-not-on-the-chain failures.
-            if is_last:
-                # Bug fix (2026-09): this WAS a bare `raise`, which
-                # re-raises _StepUnwinnableError itself (a plain
-                # RuntimeError subclass) straight out of generate_text()
-                # -- it never reaches this function's own terminal
-                # "raise ChainExhaustedError(...)" site below, because a
-                # raised exception unwinds the call stack immediately
-                # rather than falling through to later code. That let a
-                # single unfundable step take down the entire task (see
-                # eo/executor.py's _run_loop(): it only degrades
-                # ChainExhaustedError gracefully and continues to
-                # whatever doesn't depend on this role; every other
-                # exception re-raises and kills the whole run). This is
-                # exactly the "genuinely tried everything, nothing
-                # worked" terminal case ChainExhaustedError exists for
-                # (this WAS the last chain step, so there's truly nowhere
-                # left to reroute to) -- raise that instead so the
-                # existing per-role degrade-and-continue path actually
-                # applies here too.
-                raise ChainExhaustedError(
-                    f"[{agent_name}] {label} cannot fit under its tpm ceiling no matter "
-                    f"how long we wait, and no later chain step is available to reroute "
-                    f"to. Last error: {_unwinnable_exc}"
-                ) from _unwinnable_exc
-            print(f"  [{agent_name}] {label} cannot fit under its tpm "
-                  f"ceiling no matter how long we wait -- rerouting to "
-                  f"the next chain step instead of failing the request.")
-            last_exc = _unwinnable_exc
+            lease = key_balancer.acquire(pool, (est_in, max_tokens or 0), preferred=key,
+                                         session_id=session_id, max_wait_s=max_wait)
+        except key_balancer.PoolHasNoKeys as exc:
+            print(f"  [{agent_name}] {label} skipped — pool {pool} has no configured key.")
+            last_exc = exc
+            break
+        except key_balancer.PoolBusy as exc:
+            print(f"  [{agent_name}] {label} skipped — pool {pool} busy ({exc.reason}).")
+            last_exc = exc
             _record_ledger_event(session_id, "reroute")
-            break  # skip this step, fall through to the next chain step
-        if _gate == "reroute":
-            _record_ledger_event(session_id, "reroute")
-            break  # skip this step, fall through to the next chain step
-        if _gate == "waited-retry":
-            _record_ledger_event(session_id, "wait")
-            continue  # retry the SAME step now that we've waited
+            break
         try:
-            # D1 patch 2 -- tracing wraps the real network call; it runs
-            # exactly once regardless of whether tracing itself succeeds.
-            _traced = _traced_generation(label, model, system_prompt, prompt_for_step,
-                                          agent_name, session_id, tier, path, domain)
-            # Cost-per-task + latency logging: timed strictly around the
-            # real network call below (see _record_call_log()'s docstring
-            # for why the pre-flight ledger-gate wait above is deliberately
-            # excluded from this figure).
-            _call_start = time.perf_counter()
+            _rel_outcome, _rel_actual, _rel_retry_after = "cancelled", (0, 0), None
+            _skip_step = False
             try:
-                # Fix 5: pass the loop's current max_tokens (possibly
-                # already shrunk by a previous retry-in-place iteration
-                # below) rather than relying on whatever call_fn's
-                # closure was originally built with.
-                text, usage, finish_reason, headroom_headers = call_fn(prompt_for_step, max_tokens)
-            except BaseException:
-                _end_traced_generation(_traced, agent_name, label, None, None, None,
-                                        exc_info=sys.exc_info())
-                raise
-            _call_elapsed_ms = (time.perf_counter() - _call_start) * 1000
-            _end_traced_generation(_traced, agent_name, label, text, usage, finish_reason)
-            _log_usage(provider, key, usage, session_id, tier, path, agent_name, domain=domain, model=model)
-            _record_call_log(provider=provider, model=model, key_id=key, agent_name=agent_name,
-                              session_id=session_id, tier=tier, path=path, domain=domain,
-                              usage=usage, elapsed_ms=_call_elapsed_ms, finish_reason=finish_reason)
-            _record_usage_ledger(provider=provider, model=model, agent_name=agent_name,
-                                  session_id=session_id, usage=usage)   # NEW — S01
-            _record_ledger_bookkeeping(provider, key, model, usage, headroom_headers,
-                                        reservation_id=_reservation_id)
-            # Diagnostic (2026-09-13, SGA Groq-latency audit): the two
-            # numbers that were previously invisible inside a single
-            # [TIMING] sga_attempt bucket (see api/task_runner.py) --
-            # hidden reasoning-token spend and time actually slept
-            # inside the pre-flight rate-limit gate for THIS step.
-            # Split out here, per step, so a slow call can be attributed
-            # to one cause or the other (or neither) instead of guessed
-            # at from a single end-to-end wall-clock number. Cheap
-            # (attribute lookups + one conditional print) and safe to
-            # leave on permanently -- getattr() chains no-op to None on
-            # any provider/response shape that doesn't have this usage
-            # sub-field, so this never raises on gemini/mistral/cloudflare.
-            _reasoning_tokens = getattr(
-                getattr(usage, "completion_tokens_details", None),
-                "reasoning_tokens", None,
-            )
-            if _reasoning_tokens or same_step_ledger_wait_elapsed:
-                print(f"  [TIMING] {agent_name} {label}: "
-                      f"reasoning_tokens={_reasoning_tokens or 0}, "
-                      f"ledger_wait={same_step_ledger_wait_elapsed:.2f}s")
+                client = _client_for(provider, lease.key_env, timeout)
+                if client is None:
+                    print(f"  [{agent_name}] {label} skipped — {lease.key_env} not set.")
+                    _rel_outcome = "ok"
+                    _skip_step = True
+                else:
+                    _traced = _traced_generation(label, model, system_prompt, prompt_for_step,
+                                                  agent_name, session_id, tier, path, domain)
+                    _call_start = time.perf_counter()
+                    try:
+                        text, usage, finish_reason, _headers = call_fn(client, prompt_for_step, max_tokens)
+                    except BaseException as _call_exc:
+                        _rel_outcome, _rel_actual, _rel_retry_after = _lease_outcome_for(_call_exc)
+                        _end_traced_generation(_traced, agent_name, label, None, None, None,
+                                                exc_info=sys.exc_info())
+                        raise
+                    _call_elapsed_ms = (time.perf_counter() - _call_start) * 1000
+                    _rel_outcome, _rel_actual = "ok", _balancer_actual_tokens(usage)
+                    _end_traced_generation(_traced, agent_name, label, text, usage, finish_reason)
+                    _log_usage(provider, lease.key_env, usage, session_id, tier, path, agent_name,
+                               domain=domain, model=model)
+                    _record_call_log(provider=provider, model=model, key_id=lease.key_env,
+                                      agent_name=agent_name, session_id=session_id, tier=tier,
+                                      path=path, domain=domain, usage=usage,
+                                      elapsed_ms=_call_elapsed_ms, finish_reason=finish_reason)
+                    _record_usage_ledger(provider=provider, model=model, agent_name=agent_name,
+                                          session_id=session_id, usage=usage)
+                    _reasoning_tokens = getattr(
+                        getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None)
+                    if _reasoning_tokens:
+                        print(f"  [TIMING] {agent_name} {label}: reasoning_tokens={_reasoning_tokens}")
+            finally:
+                _release_lease(lease, _rel_outcome, _rel_actual, _rel_retry_after)
+            if _skip_step:
+                break
             full_text = accumulated_text + text
             _action, accumulated_text, continuations_used = _handle_finish_reason(
                 accumulated_text, full_text, finish_reason, allow_continuation,
                 continuations_used, is_last, label, agent_name)
             if _action == "next-step":
-                break  # move on to next chain step (or fall through to
-                # end-of-chain truncated-output handling, if is_last)
+                break  # next chain step (or end-of-chain truncated-output handling)
             return "return", full_text, accumulated_text, continuations_used, last_exc
         except _TRANSIENT_ERRORS as exc:
-            # Phase 4: the call went out but never produced a usable
-            # token count on this branch (that's what makes it land
-            # here instead of the success path above) -- there's no
-            # real figure to correct the reservation TO, so this is
-            # treated the same as "never went out": a full rollback,
-            # same call _decide_ledger_action()'s "reroute" case makes
-            # for a step that was skipped before dispatch. Undercounting
-            # here (some providers do consume tokens server-side even on
-            # a request that ultimately errors) is the same fail-open
-            # trade the rest of this module already makes -- the very
-            # next successful call's provider-reported headers correct
-            # the authoritative signal regardless.
-            #
-            # Patch I.2 follow-up: dispatched=False passed explicitly
-            # now (previously implied by leaving actual_units at its
-            # None default) -- see release_reservation()'s docstring for
-            # why that inference broke "neurons" mode once a SUCCESSFUL
-            # call could also legitimately reach this function with no
-            # actual_units. This call site's own rollback intent hasn't
-            # changed at all; it's just no longer ambiguous with that
-            # other case.
-            rate_ledger.release_reservation(_reservation_id, dispatched=False)
             last_exc = exc
             _record_ledger_event(session_id, "provider_failure")
-            try:
-                (_action, user_content, accumulated_text, same_step_shrinks,
-                 same_step_rate_limit_waits, same_step_rate_limit_elapsed, max_tokens) = \
-                    _handle_transient_error(
-                        exc, provider, key, model, chain, index, is_last, label,
-                        agent_name, system_prompt, prompt_for_step, user_content,
-                        accumulated_text, same_step_shrinks, session_id=session_id,
-                        same_step_rate_limit_waits=same_step_rate_limit_waits,
-                        same_step_rate_limit_elapsed=same_step_rate_limit_elapsed,
-                        max_tokens=max_tokens)
-            except PauseRequestedMidRetry:
-                # NEW — Patch 7: bubble this up as a distinct signal so
-                # eo/executor.py can snapshot mid-role instead of only at
-                # a role boundary. Re-raising rather than swallowing here,
-                # since generate_text()/_run_chain_step() itself has no
-                # snapshot/resume state to save -- only _run_loop does.
-                raise
+            (_action, user_content, accumulated_text, max_tokens) = _handle_transient_error(
+                exc, provider, lease.key_env, model, pool, chain, index, is_last, label,
+                agent_name, system_prompt, prompt_for_step, user_content, accumulated_text,
+                state, session_id=session_id, max_tokens=max_tokens)
             if _action == "raise":
                 raise
             if _action == "retry-in-place":
-                continue  # retry the SAME step now
-            break  # move on to next chain step (or fall off the end, if is_last)
+                continue
+            break
+        except (ShutdownRequested, PauseRequestedMidRetry):
+            # Shutdown, stop (RunStopped) and pause are signals for the
+            # caller (eo/executor.py), never provider failures.
+            raise
         except Exception as _hard_exc:
-            # Bug fix (2026-09): a genuinely non-transient provider error
-            # (not in _TRANSIENT_ERRORS -- e.g. _call_cloudflare_step()'s
-            # own real-4xx re-raise, documented there as "a real bug,
-            # don't mask it") falls through every branch above uncaught,
-            # so it escaped this function entirely as a raw, unclassified
-            # exception -- skipping both the reroute-to-next-provider
-            # logic just above AND this function's own intended terminal
-            # "raise ChainExhaustedError(...)" site (a raised exception
-            # unwinds the stack immediately; it never falls through to
-            # that later code). eo/executor.py's per-role catch only
-            # degrades ChainExhaustedError gracefully, so this was taking
-            # down the entire task over one provider's hard failure on
-            # one step. Preserve the "don't mask it" intent -- this is
-            # NOT retried or rerouted here, same as before -- but once
-            # there's genuinely no later chain step left to try, surface
-            # it as the same terminal "chain exhausted" outcome every
-            # other unrecoverable-on-this-step case already produces, so
-            # only this one role degrades instead of the whole run.
+            # A genuinely non-transient provider error is not retried or
+            # rerouted ("don't mask real bugs"), but once no later step is
+            # left it surfaces as ChainExhaustedError so only this one role
+            # degrades instead of the whole run (eo/executor.py).
             if is_last:
                 raise ChainExhaustedError(
                     f"[{agent_name}] {label} failed with a non-retryable error and no "
@@ -3936,179 +2956,58 @@ def _run_chain_step(chain: list, index: int, is_last: bool, provider: str, model
 
 
 def _walk_chain_once(system_prompt: str, user_content: str, chain: list, agent_name: str,
-                      session_id, tier, path, domain, allow_continuation: bool) -> "tuple[str, str, str, int, object, set]":
-    """Phase 9b -- one full pass over `chain`, exactly the loop body
-    generate_text() always ran directly (unchanged in substance; this
-    is a pure extraction). Pulled out so generate_text() can run it a
-    second time -- via _chain_exhaustion_wait()'s "worth one more pass"
-    verdict -- without duplicating ~130 lines of per-step dispatch, same
-    "extract the shared loop, wire it from the caller" seam 3f-5 already
-    used for _run_chain_step().
+                      session_id, tier, path, domain, allow_continuation: bool) -> "tuple[str, str, str, int, object]":
+    """One full pass over `chain`, the loop body generate_text() runs.
 
-    Returns (action, full_text, accumulated_text, continuations_used,
-    last_exc, step_buckets):
-      action == "return"    -- full_text is a finished answer; caller
-                                should return it as-is, unchanged from
-                                generate_text()'s old inline behavior.
-      action == "exhausted" -- every step in `chain` was either tried
-                                and failed, or skipped pre-dispatch
-                                (missing creds/cooling down), and none
-                                produced output this pass. full_text is
-                                unused/stale in this case; accumulated_text
-                                may still hold Fix C partial output --
-                                the caller decides what to do with that,
-                                same as before this extraction.
-
-    `step_buckets` -- the set of ErrorBucket values classify_error()
-    returned for every step whose call actually raised during this pass.
-    A step skipped before dispatch (missing creds, active cooldown)
-    never raises, so it contributes nothing here -- see
-    _chain_exhaustion_wait()'s docstring, which this feeds.
+    Returns (action, full_text, accumulated_text, continuations_used, last_exc):
+      "return"    -- full_text is a finished answer.
+      "exhausted" -- every step was tried and failed, or was skipped (retired
+                     provider, no key in the pool, pool busy), and none
+                     produced a finished answer. accumulated_text may still
+                     hold truncated partial output; the caller decides.
     """
     last_exc = None
-    accumulated_text = ""   # Fix C: partial output carried across a
-    # "length" truncation handoff. Empty string means "nothing generated
-    # yet" -- distinct from a step that legitimately returns "".
+    accumulated_text = ""   # partial output carried across a "length" truncation handoff
     continuations_used = 0
-    step_buckets = set()
-    _original_user_content = user_content  # Bug fix (2026-08-16), see below
+    _original_user_content = user_content
 
     for i, step in enumerate(chain):
         step = _step_with_effort(step, session_id)  # PV-08: effort from the run mode (a copy)
-        step = _step_with_key_hint(step)  # PV-10 interim: a cleared hint gets the pool's primary key
         provider = step["provider"]
         model = step["model"]
         is_last = i == len(chain) - 1
-        # Bug fix (2026-08-16): Fix D2's same_step_shrinks loop below
-        # reassigns the shared `user_content` variable in place. That's
-        # correct WITHIN one step's retry loop, but this is a plain
-        # function-local variable shared across the whole `for` loop --
-        # nothing previously reset it between chain steps, so a 413 on
-        # step 1 silently handed every later fallback provider the
-        # ALREADY-shrunk prompt too, compounding data loss across
-        # providers instead of giving each one a fresh full attempt.
-        # Resetting here scopes a shrink strictly to retries-in-place on
-        # THIS step, matching what same_step_shrinks' own name implies.
+        # A shrink of the prompt is scoped to retries in place on ONE step:
+        # every step starts from the original prompt.
         user_content = _original_user_content
-        # Fix D2 (reliability guide, §3 "Fix D2" -- retry-in-place for a
-        # too-large request): the first cut of Fix D only ever handed a
-        # shrunk prompt to the *next* chain step. That's fine when there
-        # IS a next step, but the traceback that motivated this fix hit
-        # the 413 on the chain's LAST step -- back then `if is_last:
-        # break` fired before Fix D's shrink logic ever ran, so the
-        # request was never actually retried smaller; generate_text()
-        # just gave up immediately with the same 413 as last_exc, even
-        # though this exact provider/model would likely have accepted
-        # the very same request at a smaller size. same_step_shrinks
-        # lets a too-large request be retried against the SAME step,
-        # shrunk each time from that step's own stated Limit/Requested
-        # figures, before falling through to "next step" (or giving up,
-        # on the last step) logic. 3f-5: same_step_shrinks itself is no
-        # longer initialized here -- it moved inside _run_chain_step(),
-        # which is called fresh once per chain step below and so resets
-        # it to 0 on every call, same as this loop used to do by hand.
 
-        if provider == "cloudflare":
-            account_id_env = step["account_id_env"]
-            token_env = step["token_env"]
-            creds = _get_cloudflare_creds(account_id_env, token_env)
-            if creds is None:
-                print(f"  [{agent_name}] cloudflare:{model} skipped — "
-                      f"{account_id_env}/{token_env} not set.")
-                continue
-            key_id = account_id_env  # what identifies this "account" in the usage dashboard
-            label = f"cloudflare:{model}"
-            if _is_cooling_down(provider, key_id, model):
-                print(f"  [{agent_name}] {label} skipped — still cooling down "
-                      f"(see cooldown_until:{provider}:{key_id}).")
-                continue
-            json_mode = step.get("json_mode", False)
-            _max_tok = _max_tokens_for(provider, model, step)  # Root Cause A fix
-
-            # Fix 5 (2026-08-27): _call_fn now takes max_tokens as its
-            # second positional argument -- _run_chain_step()'s retry
-            # loop passes its own current value (which may have been
-            # shrunk by _handle_transient_error() on a prior retry-in-
-            # place) on every call, instead of this closure always using
-            # the _mt it was originally built with. _mt is kept as the
-            # default so a caller that doesn't have an override handy
-            # still gets the original resolved ceiling.
-            def _call_fn(prompt_for_step, _max_tokens=None, _creds=creds, _model=model, _jm=json_mode, _mt=_max_tok):
-                return _call_cloudflare_step(_creds, _model, system_prompt, prompt_for_step,
-                                              json_mode=_jm,
-                                              max_tokens=_max_tokens if _max_tokens is not None else _mt)
-
-            # 3f-5 -- the whole retry loop (pre-flight gate -> traced call
-            # -> dispatch -> bookkeeping -> finish_reason handling ->
-            # exception dispatch) now lives in the single shared
-            # _run_chain_step(), also called from the SDK-shaped branch
-            # below. This branch differs only in `key_id` vs. `key_env`
-            # and in `_call_fn` (which wraps _call_cloudflare_step() vs.
-            # _call_step()) -- see that function's docstring.
-            _action, full_text, accumulated_text, continuations_used, _step_exc = \
-                _run_chain_step(chain, i, is_last, provider, model, key_id, label,
-                                 system_prompt, user_content, accumulated_text,
-                                 continuations_used, allow_continuation, agent_name,
-                                 session_id, tier, path, domain, _call_fn,
-                                 max_tokens=_max_tok)  # Patch I.2 follow-up: real neurons-mode gating
-            if _step_exc is not None:
-                last_exc = _step_exc
-                step_buckets.add(classify_error(_step_exc))  # Phase 9b
-            if _action == "return":
-                return "return", full_text, accumulated_text, continuations_used, last_exc, step_buckets
+        if _skip_retired_provider(provider, model, agent_name):
             continue
-
-        key_env = step["key_env"]
-        timeout = step.get("timeout")
         getter = {
-            "groq": _get_groq,
-            "mistral": _get_mistral, "gemini": _get_gemini,
-            "huggingface": _get_huggingface,
-            "openrouter": _get_openrouter,  # OR-1a
+            "groq": _get_groq, "gemini": _get_gemini,
             "anthropic": _get_anthropic,  # PV-02
         }.get(provider)
         if getter is None:
             raise ValueError(f"[{agent_name}] Unknown provider '{provider}' in chain.")
 
+        pool = _pool_for_step(step)
+        key = step.get("key_env")   # a preferred-key hint for the balancer, nothing more
+        timeout = step.get("timeout")
         label = f"{provider}:{model}"
-        if _is_cooling_down(provider, key_env, model):
-            print(f"  [{agent_name}] {label} skipped — still cooling down "
-                  f"(see cooldown_until:{provider}:{key_env}).")
-            continue
-
-        client = getter(key_env, timeout)
-        if client is None:
-            print(f"  [{agent_name}] {provider}:{model} skipped — {key_env} not set.")
-            continue
-
         _max_tok = _max_tokens_for(provider, model, step)  # Root Cause A fix
 
-        # Fix 5 (2026-08-27): same _max_tokens override shape as the
-        # cloudflare branch's _call_fn above -- see that closure's own
-        # comment for why. The _EmptyReasoningBudgetError retry below
-        # still multiplies off of whatever ceiling was ACTUALLY used for
-        # the failed call (active_mt), not the closure's original _mt --
-        # if a prior shrink already lowered the effective budget, "4x
-        # the ceiling that just produced an empty response" should scale
-        # from that shrunk value, not silently discard the shrink and
-        # jump back to 4x the pre-shrink number.
-        # PV-02: an Anthropic step goes to its own native function (the
-        # OpenAI-shaped _call_step() cannot send what Haiku 5.5 needs and
-        # would send what it rejects). Effort and json_mode come from the
-        # step; the empty-text-after-thinking retry below applies to it too,
-        # capped at the model's real output limit.
+        # PV-02: an Anthropic step goes to its own native function; effort and
+        # json_mode come from the step. PV-08: the same resolved effort for
+        # the OpenAI-shaped providers (Groq gpt-oss, Gemini).
         _anthropic_effort_for_step = _anthropic_effort(step)
         _anthropic_json_mode = bool(step.get("json_mode", False))
-        # PV-08: the same resolved effort for the OpenAI-shaped providers
-        # (Groq gpt-oss, Gemini); None for a step outside the effort scheme.
         _openai_effort = _valid_step_effort(step, provider)
 
-        def _call_fn(prompt_for_step, _max_tokens=None, _client=client, _model=model, _mt=_max_tok, _provider=provider,
-                     _effort=_openai_effort):
+        def _call_fn(client, prompt_for_step, _max_tokens=None, _model=model, _mt=_max_tok,
+                     _provider=provider, _effort=_openai_effort, _label=label):
             active_mt = _max_tokens if _max_tokens is not None else _mt
             if _provider == "anthropic":
                 try:
-                    return _call_anthropic_step(_client, _model, system_prompt, prompt_for_step,
+                    return _call_anthropic_step(client, _model, system_prompt, prompt_for_step,
                                                 max_tokens=active_mt,
                                                 effort=_anthropic_effort_for_step,
                                                 json_mode=_anthropic_json_mode)
@@ -4117,181 +3016,120 @@ def _walk_chain_once(system_prompt: str, user_content: str, chain: list, agent_n
                     _cap = _catalog_max_output_tokens(_provider, _model)
                     if _cap:
                         _retry_mt = min(_retry_mt, _cap)
-                    print(f"  [{agent_name}] {label} returned empty text "
+                    print(f"  [{agent_name}] {_label} returned empty text "
                           f"(thinking used the whole budget) — retrying once with "
                           f"max_tokens={_retry_mt} instead of {active_mt}.")
-                    return _call_anthropic_step(_client, _model, system_prompt, prompt_for_step,
+                    return _call_anthropic_step(client, _model, system_prompt, prompt_for_step,
                                                 max_tokens=_retry_mt,
                                                 effort=_anthropic_effort_for_step,
                                                 json_mode=_anthropic_json_mode)
             try:
-                return _call_step(_client, _model, system_prompt, prompt_for_step,
+                return _call_step(client, _model, system_prompt, prompt_for_step,
                                    max_tokens=active_mt, provider=_provider,
                                    reasoning_effort=_effort)
-            except _EmptyReasoningBudgetError as _empty_exc:
-                # OR-1c: whole budget went to hidden reasoning, nothing left
-                # for visible output, even with reasoning={"exclude": True}
-                # sent. Retry this SAME step once with a much larger budget
-                # rather than letting an empty string reach the caller as if
-                # it were a real (if unhelpful) answer. 4x is a starting
-                # point, not a tuned constant -- revisit if this fires often
-                # enough in practice to be worth reading real reasoning_tokens
-                # counts off of _empty_exc.usage and sizing off that instead.
-                print(f"  [{agent_name}] {label} returned empty text "
+            except _EmptyReasoningBudgetError:
+                # The whole budget went to hidden reasoning and nothing is
+                # left for visible output. Retry this SAME step once with a
+                # larger budget (capped at the model's real output limit)
+                # rather than letting an empty string reach the caller.
+                _retry_mt = active_mt * 4
+                _cap = _catalog_max_output_tokens(_provider, _model)
+                if _cap:
+                    _retry_mt = min(_retry_mt, _cap)
+                print(f"  [{agent_name}] {_label} returned empty text "
                       f"(reasoning burned the budget) — retrying once with "
-                      f"max_tokens={active_mt * 4} instead of {active_mt}.")
-                return _call_step(_client, _model, system_prompt, prompt_for_step,
-                                   max_tokens=active_mt * 4, provider=_provider,
+                      f"max_tokens={_retry_mt} instead of {active_mt}.")
+                return _call_step(client, _model, system_prompt, prompt_for_step,
+                                   max_tokens=_retry_mt, provider=_provider,
                                    reasoning_effort=_effort)
 
-        # 3f-5 -- same shared _run_chain_step() as the cloudflare branch
-        # above; this branch differs only in `key_env` vs. `key_id` and
-        # in `_call_fn` (which wraps _call_step() vs.
-        # _call_cloudflare_step()) -- see that function's docstring.
         _action, full_text, accumulated_text, continuations_used, _step_exc = \
-            _run_chain_step(chain, i, is_last, provider, model, key_env, label,
+            _run_chain_step(chain, i, is_last, provider, model, key, label,
                              system_prompt, user_content, accumulated_text,
                              continuations_used, allow_continuation, agent_name,
                              session_id, tier, path, domain, _call_fn,
-                             max_tokens=_max_tok)  # Patch I.2 follow-up: real neurons-mode gating
+                             max_tokens=_max_tok, pool=pool, timeout=timeout)
         if _step_exc is not None:
             last_exc = _step_exc
-            step_buckets.add(classify_error(_step_exc))  # Phase 9b
         if _action == "return":
-            return "return", full_text, accumulated_text, continuations_used, last_exc, step_buckets
+            return "return", full_text, accumulated_text, continuations_used, last_exc
 
-    return "exhausted", "", accumulated_text, continuations_used, last_exc, step_buckets
+    return "exhausted", "", accumulated_text, continuations_used, last_exc
 
 
 def generate_text(system_prompt: str, user_content: str, chain: list, agent_name: str = "Agent",
                    session_id: str = None, tier: int = None, path: str = None,
                    domain: str = None, allow_continuation: bool = True) -> str:
     """
-    Walks `chain` in order. Each step is a dict. For groq/mistral/gemini:
-        {"provider": "groq"|"mistral"|"gemini", "model": "...", "key_env": "..."}
-    For cloudflare:
-        {"provider": "cloudflare", "model": "...", "account_id_env": "...", "token_env": "..."}
+    Walks `chain` in order. Each step is a dict:
+        {"provider": "groq"|"gemini"|"anthropic", "model": "...",
+         "key_env": "..." (optional), "pool": "..." (optional)}
+    The key a step calls with is leased from its key pool by the balancer
+    (utils/key_balancer.py); "key_env" is only a hint of which key to prefer.
+    A step naming a retired provider is skipped with one warning.
 
-    Moves to the next step only on a transient provider error (rate limit,
-    5xx, timeout). Raises immediately on anything else (bad prompt, auth
-    error unrelated to rate limiting, etc.) so real bugs don't get masked
-    as "well, try the next provider."
+    Moves to the next step on a transient provider error (rate limit, 5xx,
+    timeout, auth or billing failure of every key) or when the pool has no
+    free key in time. Raises immediately on anything else (bad prompt, ...)
+    so real bugs don't get masked as "well, try the next provider." The retry
+    policy lives in _handle_transient_error().
 
     session_id/tier/path (Stage 6, Part 6.7; Part 27 §1): if given, logs
     this call's token usage to Upstash and fires a usage_update event so
     a connected frontend can render the quota dashboard live. Leaving
-    session_id unset keeps this function's return value and behavior
-    identical to before Stage 6 step 6 -- emit_event's own no-op-on-None
-    handles the rest, same pattern as executor.py's session_id plumbing.
+    session_id unset keeps this function's behavior identical to before
+    Stage 6 step 6 -- emit_event's own no-op-on-None handles the rest.
 
     `tier` (int, 0-3) and `path` (str, "instant"/"direct"/"fixed"/
-    "adaptive") are two distinct labels, not two names for the same
-    thing -- see this function's own module docstring update / Part 27
-    §1's audit. Pass whichever one your call site actually has; both are
-    forwarded to log_usage() and included in the usage_update payload.
-    Passing `path=` here used to raise TypeError (reviewer.py/
-    fixer_pool.py were already calling it this way) -- that's the bug
-    this parameter addition fixes.
+    "adaptive") are two distinct labels, not two names for the same thing.
+    Pass whichever one your call site actually has; both are forwarded to
+    log_usage() and included in the usage_update payload.
 
     `domain` (Part 2 §2.6, optional): the classification domain this call
-    belongs to (e.g. "coding", "simulate" -- eo/executor.py's dispatch
-    already has this as decision.get("domain")). Purely forwarded to
-    log_usage() for the per-project/per-section usage breakdown; omitting
-    it costs nothing and changes no other behavior. workspace_id is never
-    a parameter here -- log_usage() derives it from session_id on its
-    own, so existing call sites that already pass session_id don't need
-    any change to get workspace-level attribution; only call sites that
-    want domain-level attribution too need to add `domain=...`.
+    belongs to (e.g. "coding", "simulate"). Purely forwarded to log_usage()
+    for the per-project/per-section usage breakdown. workspace_id is never a
+    parameter here -- log_usage() derives it from session_id on its own.
 
     Fix C (reliability guide, §3 "Fix C", item 1 -- truncation handoff):
     if a step's response comes back with finish_reason == "length" (the
     provider stopped because it hit max_tokens, not because it errored),
-    that partial text is real output, not a failure. Rather than either
-    returning a silently-truncated answer or discarding it and retrying
-    from scratch, this walks to the next step in the chain with a
-    continuation prompt (see _continuation_prompt() above) built from
-    the partial text, and stitches the pieces together. This is capped
-    at _MAX_CONTINUATIONS additional hops so a short max_tokens setting
-    can't eat the whole fallback chain that Fix A built for account/
-    provider failures. If the chain runs out (or the cap is hit) while
-    still truncated, the accumulated partial text is returned as-is --
-    still strictly better than the pre-Fix-C behavior, which threw it
-    away on any subsequent failure.
+    that partial text is real output, not a failure. This walks to the next
+    step with a continuation prompt (see _continuation_prompt() above) built
+    from the partial text, and stitches the pieces together, capped at
+    _MAX_CONTINUATIONS additional hops. If the chain runs out (or the cap is
+    hit) while still truncated, the accumulated partial text is returned.
 
-    Raises RuntimeError if every step in the chain is exhausted or unusable
-    (e.g. missing API key/credentials) AND no partial output was ever
-    produced. If at least one step produced partial (truncated) output
-    before the chain ran out, that partial text is returned instead of
-    raising -- see Fix C note above.
+    Raises ChainExhaustedError if every step in the chain is exhausted or
+    unusable AND no partial output was ever produced.
 
-    `allow_continuation` (default True, preserves prior behavior): set
-    this False for single-shot structured-output calls (e.g. a "respond
-    with ONLY JSON" classifier) where Fix C's continuation prompt is the
-    wrong tool. Fix C's "continue exactly where the partial answer left
-    off" instruction is written for prose/code -- a reasoning model
-    (e.g. groq's qwen/qwen3.6-27b) that gets truncated mid-<think> and is
-    then told to "continue seamlessly" will just finish its train of
-    thought and stop, never emitting the JSON it was originally asked
-    for. _strip_fences() then strips the now-closed, empty <think> block,
-    leaving "" for json.loads() to choke on with "Expecting value: line 1
-    column 1 (char 0)". With allow_continuation=False, a "length"
-    truncation is treated the same as a transient error: the partial
-    text is discarded and the *original* prompt (not a continuation
-    prompt) is retried fresh, with a full token budget, on the next chain
-    step -- rather than being spliced together.
+    `allow_continuation` (default True): set this False for single-shot
+    structured-output calls (e.g. a "respond with ONLY JSON" classifier)
+    where Fix C's continuation prompt is the wrong tool. With
+    allow_continuation=False, a "length" truncation is treated like a
+    transient error: the partial text is discarded and the *original*
+    prompt is retried fresh, with a full token budget, on the next step.
 
-    Phase 9b: if the chain runs all the way out with nothing returned and
-    nothing salvaged by Fix C, this no longer raises immediately -- see
-    _chain_exhaustion_wait(). When every step's failure this pass was
-    RATE_LIMIT_WINDOW, it waits once (bounded by
-    _EXHAUSTIVE_WAIT_CAP_SECONDS) and re-walks the whole chain exactly
-    once more before raising. Any other outcome (including a mix of
-    failure reasons) raises immediately, same as before this phase.
+    One pass over the chain only: waiting for a better moment is the
+    balancer's job (inside each step's acquire), not a second walk.
     """
-    _action, full_text, accumulated_text, continuations_used, last_exc, step_buckets = \
+    _action, full_text, accumulated_text, continuations_used, last_exc = \
         _walk_chain_once(system_prompt, user_content, chain, agent_name,
                           session_id, tier, path, domain, allow_continuation)
     if _action == "return":
         return full_text
 
     if accumulated_text:
-        # Fix C: the chain ran out (or hit _MAX_CONTINUATIONS) while a
-        # prior step's output was still truncated -- that text was
-        # genuinely generated and paid for, so hand it back instead of
-        # raising and losing it. It may still be an incomplete answer;
-        # callers that care can inspect for an unnatural cutoff the same
-        # way they'd notice any other truncated response.
+        # Fix C: the chain ran out (or hit _MAX_CONTINUATIONS) while a prior
+        # step's output was still truncated -- that text was genuinely
+        # generated and paid for, so hand it back instead of raising.
         print(f"  [{agent_name}] chain exhausted while still truncated -- "
               f"returning {len(accumulated_text)} chars of partial output "
               f"instead of discarding it.")
         return accumulated_text
 
-    # Phase 9b: every step in this pass failed outright and Fix C had
-    # nothing to salvage. Before giving up, ask _chain_exhaustion_wait()
-    # whether every failure this pass was RATE_LIMIT_WINDOW (worth one
-    # bounded wait-and-recheck of the whole chain) or something a wait
-    # can't fix (PERMANENT_AUTH mixed in, or any other/empty mix) -- in
-    # which case it returns False immediately and behavior is unchanged
-    # from before this phase.
-    _estimated_tokens = _estimate_tokens_for_call(system_prompt, user_content)
-    if _chain_exhaustion_wait(chain, _estimated_tokens, step_buckets, session_id=session_id):   # CHANGED — Patch 7
-        _action, full_text, accumulated_text, continuations_used, last_exc, step_buckets = \
-            _walk_chain_once(system_prompt, user_content, chain, agent_name,
-                              session_id, tier, path, domain, allow_continuation)
-        if _action == "return":
-            return full_text
-        if accumulated_text:
-            print(f"  [{agent_name}] chain exhausted while still truncated -- "
-                  f"returning {len(accumulated_text)} chars of partial output "
-                  f"instead of discarding it.")
-            return accumulated_text
-
-    # Phase 6a: this is the genuine "tried everything, nothing worked"
-    # terminal case -- ChainExhaustedError, not a bare RuntimeError, so
-    # eo/executor.py's role-level catch (Phase 6b) can degrade this
-    # specific outcome gracefully without also swallowing the other
-    # bare-RuntimeError sites below in stream_completion(), which stay
-    # RuntimeError on purpose (see their own comments).
+    # The genuine "tried everything, nothing worked" terminal case.
+    # ChainExhaustedError, not a bare RuntimeError, so eo/executor.py's
+    # role-level catch can degrade this specific outcome gracefully.
     raise ChainExhaustedError(
         f"[{agent_name}] All providers in fallback chain exhausted or unavailable. "
         f"Last error: {last_exc}"
@@ -4301,380 +3139,272 @@ def generate_text(system_prompt: str, user_content: str, chain: list, agent_name
 async def _walk_chain_once_stream(system_prompt: str, user_content: str, chain: list,
                                    agent_name: str, session_id, tier, path, domain,
                                    outcome: dict):
-    """Phase 9c -- streaming twin of _walk_chain_once() (9b): one full
-    pass over `chain`, exactly the loop body stream_completion() always
-    ran directly (unchanged in substance; this is a pure extraction).
-
-    Unlike _walk_chain_once(), this is an async GENERATOR -- it yields
-    chunks straight through to the caller as they arrive, same as
-    stream_completion() always did directly. Python doesn't allow
-    `return <value>` inside an async generator, so there's no
-    return-tuple contract to mirror 9b's; instead the caller passes a
-    mutable `outcome` dict that this function fills in before it stops
-    yielding:
-      outcome["exhausted"]     -- False if some step produced real
-                                   output this pass (the generator ended
-                                   via the same `return` the "done"
-                                   branch always used); True if every
-                                   step in `chain` was tried (or skipped
-                                   pre-dispatch) and none produced any
-                                   streamed output this pass.
-      outcome["last_exc"]      -- same bookkeeping generate_text() keeps.
-      outcome["step_buckets"]  -- the set of ErrorBucket values
-                                   classify_error() returned for every
-                                   step whose call actually raised AND
-                                   fell through to "next step" this pass
-                                   (mirrors _walk_chain_once()'s
-                                   step_buckets exactly -- see
-                                   _chain_exhaustion_wait()'s docstring,
-                                   which this feeds).
-    A mid-stream failure (RuntimeError, raised once `started` is already
-    True) or a non-transient pre-chunk failure (RuntimeError, nothing
-    classified) still propagates straight out of this generator via
-    `raise`, exactly as before this extraction -- neither one reaches
-    `outcome` at all, same as generate_text()'s MALFORMED_REQUEST bare
-    `raise` never reaching _walk_chain_once()'s step_buckets.
-
-    Docstring below is stream_completion()'s original, describing the
-    per-step behavior this function now runs -- see stream_completion()
-    itself for the public contract (including the Phase 9c addendum).
+    """Streaming twin of _walk_chain_once(): one full pass over `chain`. An
+    async GENERATOR that yields chunks straight through to the caller as they
+    arrive. Python has no `return <value>` in an async generator, so the
+    caller passes a mutable `outcome` dict that is filled in before the
+    generator stops:
+      outcome["exhausted"] -- False if some step produced real output this
+                              pass; True if every step was tried (or skipped)
+                              and none streamed anything.
+      outcome["last_exc"]  -- the last classified failure, for the terminal
+                              error message.
+    A mid-stream failure (RuntimeError, once a chunk was already yielded) or a
+    non-transient pre-chunk failure (RuntimeError) propagates straight out of
+    this generator, as before.
 
     SCOPE -- read before wiring another chain into this:
 
-    1. OpenAI-SDK-shaped providers only (groq/mistral/gemini/
-       huggingface). Cloudflare Workers AI's step shape is a plain,
-       non-streaming REST call (_call_cloudflare_step) -- a cloudflare
-       step in `chain` is skipped here with a log line, same pattern
-       _call_step()'s callers use for a missing key_env, not attempted
-       as a hard error. output_organizer.CHAIN never includes
-       cloudflare, so this doesn't block CO5 itself; a future caller
-       that DOES need Cloudflare in its chain will silently lose that
-       fallback step here until someone adds SSE support to the REST
-       path.
+    1. Providers: groq, gemini and anthropic (the OpenAI-shaped clients and the
+       native Anthropic stream). A step naming a retired provider is skipped.
 
-    2. Fix A (fallback-on-transient-error) only applies BEFORE the
-       first chunk of a given step has been yielded to the caller.
-       Once one chunk has gone out, the caller (the SSE endpoint,
-       ultimately the browser) has already started rendering partial
-       text -- silently restarting the same answer on a different
-       provider at that point would mean either duplicating or
-       discarding visible text, so this stops and raises instead.
-       generate_text()'s "retry the same logical answer on a later
-       step" semantics only make sense before anything has been shown.
+    2. The retry policy (_handle_transient_error()) applies only BEFORE the
+       first chunk of a step has been yielded. Once one chunk has gone out the
+       caller has already started rendering partial text, so a failure then
+       stops the stream and raises instead of restarting the answer.
 
-    3. Fix C (truncation-continuation-handoff) is NOT implemented here.
-       generate_text() handles finish_reason == "length" by re-prompting
-       the next chain step with a continuation prompt and stitching the
-       text together server-side before the caller ever sees it -- doing
-       that mid-stream means the caller would see a pause/gap while a
-       second provider is prompted, which is a real UX decision, not a
-       one-line port of Fix C's non-streaming version. Left as an
-       explicit gap for a later patch; finish_reason is still checked
-       and logged if a step ends "length" so the gap is visible in logs
-       rather than silently dropped.
+    3. Fix C (truncation continuation) is NOT implemented here: doing it
+       mid-stream would show the caller a pause while a second provider is
+       prompted. finish_reason is still checked and logged.
 
-    4. stream_options={"include_usage": True} is an OpenAI-API
-       convention for getting a final usage-only chunk out of a
-       streamed response. Passed here so _log_usage() still gets real
-       numbers instead of silently logging nothing for every streamed
-       call -- confirmed accepted by the `openai` SDK (mistral/gemini/
-       huggingface steps go through that client). NOT independently
-       confirmed against the `groq` SDK's own stream
-       kwargs as of this patch -- it's OpenAI-compatible but that
-       specific kwarg needs checking against its current SDK
-       version before relying on usage numbers for that
-       provider; if the kwarg is rejected, the call fails BEFORE
-       yielding a chunk, so it falls through to the next chain step
-       via the normal Fix-A path rather than breaking the stream.
-       _probe_usage_shape() (just above _MAX_CONTINUATIONS below) logs
-       a loud [USAGE-PROBE][...] line for every groq streamed
-       step so this can be spot-checked from real logs once live keys
-       are running, instead of a shape mismatch silently degrading to
-       tokens=None inside _log_usage() with nothing to grep for.
+    4. stream_options={"include_usage": True} gets a final usage-only chunk
+       out of a streamed response, so _log_usage() sees real numbers. If an
+       SDK rejects the kwarg the call is retried once without it.
+       _probe_usage_shape() logs a loud [USAGE-PROBE] line for every groq
+       streamed step so the usage shape can be spot-checked from real logs.
 
-    5b. D1 patch 2 part B -- tracing. One Langfuse generation span per
-       chain step attempt (not per chunk): opened via _traced_generation()
-       right after this step's client is resolved, kept open across the
-       whole token-by-token stream, and closed exactly once via
-       _end_traced_generation() -- either in the "done" branch with the
-       full accumulated text + real usage_details (usage only exists once
-       the trailing usage-only chunk lands, see point 4), or in the
-       "error" branch with exc_info set, whether that error is about to
-       raise mid-stream or just fall through to the next chain step. A
-       tracing failure inside either helper is caught and logged there,
-       same non-fatal posture as generate_text()'s spans -- it never skips
-       or double-fires the real provider call, and never blocks a chunk
-       from reaching the caller.
+    5. Tracing: one Langfuse generation span per attempt, opened right after
+       the client is resolved, kept open across the stream, closed exactly
+       once via _end_traced_generation() (done branch or error branch).
 
-    5. Every provider client here is the same *synchronous* SDK client
-       generate_text() uses -- there is no separate async SDK wired up
-       anywhere in this module. To make this a real async generator
-       (so FastAPI's StreamingResponse doesn't block the event loop for
-       other in-flight requests during a long synthesis stream), the
-       blocking iteration over the SDK's stream object runs in a worker
-       thread via asyncio.to_thread, and chunks are handed back across
-       an asyncio.Queue.
+    6. The provider clients are synchronous SDKs, so the blocking iteration
+       runs in a worker thread (asyncio.to_thread) and chunks come back over
+       an asyncio.Queue. The balancer's acquire() and the retry handler also
+       block, so they run in worker threads too.
 
-    6. OR-1c-stream (reliability_overhaul_plan.md): same empty-output
-       risk _call_step() documents for generate_text() applies here too
-       -- an "openrouter" step can land on a reasoning model that burns
-       the entire max_tokens budget on hidden reasoning tokens and never
-       emits a single content delta, ending finish_reason == "length"
-       having yielded nothing. `extra_body={"reasoning": {"exclude":
-       True}}` is sent for openrouter steps (mirrors _call_step()) to
-       suppress that spend in the first place. If it still happens
-       anyway (`started` is False when the "done" event arrives, same
-       provider, same finish_reason), this falls through to the NEXT
-       chain step rather than the retry-with-larger-budget
-       generate_text() does -- deliberately simpler: retrying the SAME
-       step here would mean either restructuring this generator into a
-       nested retry loop or duplicating the whole _run_stream_sync/
-       consumer-loop pair, and per point 2 above this codebase already
-       only allows step-level fallback (not in-place retry) before the
-       first chunk goes out, so falling through is consistent with the
-       function's existing Fix-A scope rather than a new retry pattern
-       bolted on for one provider.
+    7. The key lease is held for the WHOLE stream and released in a finally
+       (which also covers the caller abandoning the generator). A retry
+       decision, and the sleep it may involve, happens only AFTER the lease
+       was released.
 
-    Yields: str delta-text chunks only (not raw SSE payloads/JSON --
-    api/routes/tasks.py's endpoint layer, CO5 step 3, is what wraps each
-    chunk in its own `data: {...}` envelope).
+    8. Empty-budget guard: a groq/gemini/anthropic step that ends with
+       finish_reason == "length" before yielding any text (the whole budget
+       went to hidden reasoning) falls through to the NEXT step, since
+       nothing has reached the caller yet.
 
-    Raises RuntimeError if every attempted step fails before yielding
-    anything, mirroring generate_text()'s all-exhausted failure mode.
-    Raises mid-stream (see point 2) if a step fails after it already
-    yielded real text -- callers should treat that as "the answer the
-    user is already seeing stopped early," not as a clean failure they
-    can silently retry.
+    Yields: str delta-text chunks only (api/routes/tasks.py wraps each chunk
+    in its own `data: {...}` envelope).
+
+    Raises RuntimeError if a step fails mid-stream or with a non-transient
+    error; callers should treat a mid-stream failure as "the answer the user
+    is already seeing stopped early," not as a clean failure to retry.
     """
     loop = asyncio.get_event_loop()
     last_exc = None
-    step_buckets = set()  # Phase 9c
+    settings = key_balancer.get_balancer().settings
 
     for i, step in enumerate(chain):
         step = _step_with_effort(step, session_id)  # PV-08: effort from the run mode (a copy)
-        step = _step_with_key_hint(step)  # PV-10 interim: a cleared hint gets the pool's primary key
         provider = step["provider"]
         model = step["model"]
+        is_last = i == len(chain) - 1
 
-        if provider == "cloudflare":
-            print(f"  [{agent_name}] cloudflare:{model} skipped in stream_completion — "
-                  f"Cloudflare's REST path doesn't support streaming yet (see docstring).")
+        if _skip_retired_provider(provider, model, agent_name):
             continue
-
-        key_env = step["key_env"]
-        timeout = step.get("timeout")
-        getter = {
-            "groq": _get_groq,
-            "mistral": _get_mistral, "gemini": _get_gemini,
-            "huggingface": _get_huggingface,
-            "openrouter": _get_openrouter,  # OR-1c-stream
-            "anthropic": _get_anthropic,  # PV-02
-        }.get(provider)
-        if getter is None:
+        if provider not in _PROVIDER_DEFAULT_POOL:
             raise ValueError(f"[{agent_name}] Unknown provider '{provider}' in chain.")
 
+        pool = _pool_for_step(step)
+        key = step.get("key_env")   # a preferred-key hint for the balancer, nothing more
+        timeout = step.get("timeout")
         label = f"{provider}:{model}"
-        if _is_cooling_down(provider, key_env, model):
-            print(f"  [{agent_name}] {label} skipped — still cooling down "
-                  f"(see cooldown_until:{provider}:{key_env}).")
-            continue
+        state = _StepState()
+        step_user_content = user_content   # a shrink is scoped to this step
+        current_max_tokens = None          # None: resolve from the step; else a shrunk value
 
-        client = getter(key_env, timeout)
-        if client is None:
-            print(f"  [{agent_name}] {provider}:{model} skipped — {key_env} not set.")
-            continue
-
-        # D1 patch 2 part B -- same traced-call pattern as generate_text()'s
-        # two branches (see _traced_generation()/_end_traced_generation()
-        # docstrings), adapted for streaming: the span opens here, before
-        # the first chunk, and stays open for the life of this step's
-        # attempt -- it's closed exactly once below, either in the "done"
-        # branch (success) or the "error" branch (failure), never both and
-        # never left dangling on a `continue`/`break` to the next chain step.
-        _traced = _traced_generation(label, model, system_prompt, user_content,
-                                      agent_name, session_id, tier, path, domain)
-        _stream_text_parts = []  # accumulates chunks so the span gets the full output, not just the last delta
-
-        chunk_queue: asyncio.Queue = asyncio.Queue()
-
-        def _run_stream_sync(client=client, model=model, provider=provider):
-            """Runs in a worker thread (blocking SDK iteration). Pushes
-            ("chunk", text) / ("done", (usage, finish_reason)) /
-            ("error", exc) onto chunk_queue via call_soon_threadsafe so
-            the async side above can await it safely."""
-            # Root Cause A fix: same _max_tokens_for() budget resolution
-            # generate_text() now uses -- this streaming path had the
-            # identical "max_tokens never set" gap.
-            _stream_max_tokens = _max_tokens_for(provider, model, step)
-            if provider == "anthropic":
-                # PV-02: native Anthropic stream (messages.stream()); same
-                # queue protocol as the OpenAI-shaped path below, same two
-                # error branches. usage comes from the final message, so no
-                # stream_options / TypeError fallback is needed here.
-                try:
-                    _a_usage, _a_finish = _stream_anthropic_step(
-                        client, model, system_prompt, user_content, _stream_max_tokens,
-                        _anthropic_effort(step), bool(step.get("json_mode", False)),
-                        lambda _delta: loop.call_soon_threadsafe(
-                            chunk_queue.put_nowait, ("chunk", _delta)))
-                    loop.call_soon_threadsafe(chunk_queue.put_nowait, ("done", (_a_usage, _a_finish)))
-                except _TRANSIENT_ERRORS as exc:
-                    loop.call_soon_threadsafe(chunk_queue.put_nowait, ("error", exc))
-                except Exception as exc:
-                    loop.call_soon_threadsafe(chunk_queue.put_nowait, ("error", exc))
-                return
-            # OR-1c-stream: see docstring point 6 -- suppress reasoning-
-            # token spend for openrouter steps the same way _call_step()
-            # does for the non-streaming path. `create_kwargs` built once
-            # so both the with-stream_options and without-stream_options
-            # attempts below stay in sync rather than drifting if only one
-            # gets this added later.
-            create_kwargs = dict(
-                model=model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content},
-                ],
-                max_tokens=_stream_max_tokens,
-                stream=True,
-            )
-            if provider == "openrouter":
-                create_kwargs["extra_body"] = {"reasoning": {"exclude": True}}
-            # PV-08: a resolved effort (Groq gpt-oss, Gemini) goes out on the
-            # streaming path too; {} for a step outside the effort scheme.
-            create_kwargs.update(_openai_shaped_effort_kwargs(
-                provider, model, _valid_step_effort(step, provider)))
+        while True:   # attempts on THIS step
+            est_in = _estimate_tokens_for_call(system_prompt, step_user_content)
+            base_max = (current_max_tokens if current_max_tokens is not None
+                        else _max_tokens_for(provider, model, step))
+            stream_max_tokens = _fit_max_tokens_to_pool(pool, est_in, base_max)
+            base_wait = settings.acquire_wait_last_s if is_last else settings.acquire_wait_s
+            max_wait = max(base_wait, state.next_wait_s or 0.0)
+            state.next_wait_s = None
             try:
-                try:
-                    response_stream = client.chat.completions.create(
-                        **create_kwargs,
-                        stream_options={"include_usage": True},
+                lease = await asyncio.to_thread(
+                    key_balancer.acquire, pool, (est_in, stream_max_tokens or 0),
+                    preferred=key, session_id=session_id, max_wait_s=max_wait)
+            except key_balancer.PoolHasNoKeys as exc:
+                print(f"  [{agent_name}] {label} skipped — pool {pool} has no configured key.")
+                last_exc = exc
+                break
+            except key_balancer.PoolBusy as exc:
+                print(f"  [{agent_name}] {label} skipped — pool {pool} busy ({exc.reason}).")
+                last_exc = exc
+                _record_ledger_event(session_id, "reroute")
+                break
+
+            # The lease is released in the finally below, whatever happens:
+            # a finished stream, an error, or the caller closing the generator.
+            _rel = {"outcome": "cancelled", "actual": None, "retry_after": None}
+            started = False
+            pending_exc = None
+            try:
+                client = _client_for(provider, lease.key_env, timeout)
+                if client is None:
+                    print(f"  [{agent_name}] {label} skipped — {lease.key_env} not set.")
+                    _rel.update(outcome="ok", actual=(0, 0))
+                    break
+                _traced = _traced_generation(label, model, system_prompt, step_user_content,
+                                              agent_name, session_id, tier, path, domain)
+                _stream_text_parts = []  # so the span gets the full output, not just the last delta
+                chunk_queue: asyncio.Queue = asyncio.Queue()
+
+                def _run_stream_sync(client=client, model=model, provider=provider,
+                                      prompt=step_user_content, max_tokens=stream_max_tokens):
+                    """Runs in a worker thread (blocking SDK iteration). Pushes
+                    ("chunk", text) / ("done", (usage, finish_reason)) /
+                    ("error", exc) onto chunk_queue via call_soon_threadsafe so
+                    the async side can await it safely."""
+                    if provider == "anthropic":
+                        # PV-02: native Anthropic stream (messages.stream()); same
+                        # queue protocol as the OpenAI-shaped path below. usage
+                        # comes from the final message.
+                        try:
+                            _a_usage, _a_finish = _stream_anthropic_step(
+                                client, model, system_prompt, prompt, max_tokens,
+                                _anthropic_effort(step), bool(step.get("json_mode", False)),
+                                lambda _delta: loop.call_soon_threadsafe(
+                                    chunk_queue.put_nowait, ("chunk", _delta)))
+                            loop.call_soon_threadsafe(chunk_queue.put_nowait, ("done", (_a_usage, _a_finish)))
+                        except Exception as exc:
+                            loop.call_soon_threadsafe(chunk_queue.put_nowait, ("error", exc))
+                        return
+                    create_kwargs = dict(
+                        model=model,
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": prompt},
+                        ],
+                        max_tokens=max_tokens,
+                        stream=True,
                     )
-                except TypeError:
-                    # See point 4 -- some SDK versions may reject
-                    # stream_options. Retry once without it rather than
-                    # losing the whole step over a usage-tracking extra;
-                    # usage will just be None for this call in that case.
-                    response_stream = client.chat.completions.create(**create_kwargs)
-                usage = None
-                finish_reason = None
-                for event in response_stream:
-                    if not event.choices:
-                        # Usage-only trailing chunk (stream_options path).
-                        usage = getattr(event, "usage", None) or usage
-                        continue
-                    choice = event.choices[0]
-                    fr = getattr(choice, "finish_reason", None)
-                    if fr:
-                        finish_reason = fr
-                    text = getattr(choice.delta, "content", None)
-                    if text:
-                        loop.call_soon_threadsafe(chunk_queue.put_nowait, ("chunk", text))
-                loop.call_soon_threadsafe(chunk_queue.put_nowait, ("done", (usage, finish_reason)))
-            except _TRANSIENT_ERRORS as exc:
-                loop.call_soon_threadsafe(chunk_queue.put_nowait, ("error", exc))
-            except Exception as exc:
-                # Non-transient (prompt/parsing/auth-shape) error -- still
-                # surfaced through the queue rather than left to hang it,
-                # but NOT retried on the next chain step (matches
-                # generate_text()'s "don't mask real bugs" rule).
-                loop.call_soon_threadsafe(chunk_queue.put_nowait, ("error", exc))
+                    # PV-08: a resolved effort (Groq gpt-oss, Gemini) goes out
+                    # on the streaming path too; {} outside the effort scheme.
+                    create_kwargs.update(_openai_shaped_effort_kwargs(
+                        provider, model, _valid_step_effort(step, provider)))
+                    try:
+                        try:
+                            response_stream = client.chat.completions.create(
+                                **create_kwargs,
+                                stream_options={"include_usage": True},
+                            )
+                        except TypeError:
+                            # See point 4: retry once without stream_options;
+                            # usage is then None for this call.
+                            response_stream = client.chat.completions.create(**create_kwargs)
+                        usage = None
+                        finish_reason = None
+                        for event in response_stream:
+                            if not event.choices:
+                                # Usage-only trailing chunk (stream_options path).
+                                usage = getattr(event, "usage", None) or usage
+                                continue
+                            choice = event.choices[0]
+                            fr = getattr(choice, "finish_reason", None)
+                            if fr:
+                                finish_reason = fr
+                            text = getattr(choice.delta, "content", None)
+                            if text:
+                                loop.call_soon_threadsafe(chunk_queue.put_nowait, ("chunk", text))
+                        loop.call_soon_threadsafe(chunk_queue.put_nowait, ("done", (usage, finish_reason)))
+                    except Exception as exc:
+                        # Transient or not, surfaced through the queue so the
+                        # consumer never hangs; the consumer decides.
+                        loop.call_soon_threadsafe(chunk_queue.put_nowait, ("error", exc))
 
-        # Cost-per-task + latency logging: timed from just before the
-        # streamed request is dispatched to the worker thread, to the
-        # "done" event below -- the streaming twin of _run_chain_step()'s
-        # _call_start/_call_elapsed_ms timing (see _record_call_log()'s
-        # docstring for what this window does and doesn't include).
-        _stream_call_start = time.perf_counter()
-        stream_task = asyncio.ensure_future(asyncio.to_thread(_run_stream_sync))
-        started = False
+                _stream_call_start = time.perf_counter()
+                stream_task = asyncio.ensure_future(asyncio.to_thread(_run_stream_sync))
 
-        while True:
-            kind, payload = await chunk_queue.get()
-            if kind == "chunk":
-                started = True
-                _stream_text_parts.append(payload)
-                yield payload
-            elif kind == "done":
-                usage, finish_reason = payload
-                _stream_elapsed_ms = (time.perf_counter() - _stream_call_start) * 1000
-                # D1 patch 2 part B -- usage only exists once the trailing
-                # usage-only SSE chunk lands (see docstring point 4), which
-                # is exactly this "done" branch, so the span can only be
-                # updated with real usage_details here -- never right after
-                # the call returns, since at that point usage isn't known yet.
-                _end_traced_generation(_traced, agent_name, label,
-                                        "".join(_stream_text_parts), usage, finish_reason)
-                _probe_usage_shape(provider, model, usage, agent_name)
-                _log_usage(provider, key_env, usage, session_id, tier, path, agent_name,
-                           domain=domain, model=model)
-                _record_call_log(provider=provider, model=model, key_id=key_env, agent_name=agent_name,
-                                  session_id=session_id, tier=tier, path=path, domain=domain,
-                                  usage=usage, elapsed_ms=_stream_elapsed_ms, finish_reason=finish_reason)
-                _record_usage_ledger(provider=provider, model=model, agent_name=agent_name,
-                                      session_id=session_id, usage=usage)   # NEW — S01
-                if finish_reason == "length":
-                    print(f"  [{agent_name}] {label} truncated (finish_reason=length) "
-                          f"mid-stream -- Fix C continuation is NOT implemented for "
-                          f"streaming (see docstring point 3); stream ends here.")
-                # OR-1c-stream (docstring point 6): nothing was ever
-                # streamed AND the step stopped because it hit max_tokens
-                # -- on openrouter specifically this means the whole
-                # budget went to hidden reasoning tokens, same failure
-                # _call_step() guards against for generate_text(). Since
-                # no chunk has reached the caller yet, it's still safe to
-                # fall through to the next chain step (Fix-A's own "before
-                # first chunk" scope, see docstring point 2) instead of
-                # ending the stream having yielded nothing at all.
-                if provider in ("openrouter", "anthropic") and not started and finish_reason == "length":
-                    print(f"  [{agent_name}] {label} yielded no output before "
-                          f"exhausting its budget (reasoning-token burn) -- "
-                          f"falling back to next in chain instead of ending "
-                          f"the stream empty.")
-                    await stream_task
-                    break
-                await stream_task
-                outcome["exhausted"] = False  # Phase 9c
-                return
-            else:  # "error"
-                last_exc = payload
-                # D1 patch 2 part B -- close the span on every failure exit
-                # from this step's attempt, whether it's about to raise
-                # (mid-stream failure) or just fall through to the next
-                # chain step (pre-first-chunk transient failure). Mirrors
-                # generate_text()'s `except BaseException: _end_traced_generation(...,
-                # exc_info=sys.exc_info()); raise` pattern -- text/usage/
-                # finish_reason are ignored by _end_traced_generation
-                # whenever exc_info is set, so None/None/None here is fine.
-                _end_traced_generation(
-                    _traced, agent_name, label, None, None, None,
-                    exc_info=(type(last_exc), last_exc, last_exc.__traceback__),
-                )
-                await stream_task
-                if started:
-                    raise RuntimeError(
-                        f"[{agent_name}] {label} failed mid-stream after partial output "
-                        f"was already sent to the caller: {last_exc}"
-                    ) from last_exc
-                if isinstance(payload, _TRANSIENT_ERRORS):
-                    _set_cooldown(provider, key_env, payload)  # Fix B
-                    step_buckets.add(classify_error(payload))  # Phase 9c
-                    print(f"  [{agent_name}] {label} failed before first chunk "
-                          f"({payload.__class__.__name__}), falling back to next in chain...")
-                    break
-                # Non-transient and nothing streamed yet for this step --
-                # still a real bug, don't mask it by falling through.
-                raise RuntimeError(f"[{agent_name}] {label} failed: {last_exc}") from last_exc
+                while True:
+                    kind, payload = await chunk_queue.get()
+                    if kind == "chunk":
+                        started = True
+                        _stream_text_parts.append(payload)
+                        yield payload
+                    elif kind == "done":
+                        usage, finish_reason = payload
+                        _rel.update(outcome="ok", actual=_balancer_actual_tokens(usage))
+                        _stream_elapsed_ms = (time.perf_counter() - _stream_call_start) * 1000
+                        _end_traced_generation(_traced, agent_name, label,
+                                                "".join(_stream_text_parts), usage, finish_reason)
+                        _probe_usage_shape(provider, model, usage, agent_name)
+                        _log_usage(provider, lease.key_env, usage, session_id, tier, path, agent_name,
+                                   domain=domain, model=model)
+                        _record_call_log(provider=provider, model=model, key_id=lease.key_env,
+                                          agent_name=agent_name, session_id=session_id, tier=tier,
+                                          path=path, domain=domain, usage=usage,
+                                          elapsed_ms=_stream_elapsed_ms, finish_reason=finish_reason)
+                        _record_usage_ledger(provider=provider, model=model, agent_name=agent_name,
+                                              session_id=session_id, usage=usage)
+                        if finish_reason == "length":
+                            print(f"  [{agent_name}] {label} truncated (finish_reason=length) "
+                                  f"mid-stream -- Fix C continuation is NOT implemented for "
+                                  f"streaming (see docstring point 3); stream ends here.")
+                        await stream_task
+                        if (provider in _EMPTY_REASONING_GUARD_PROVIDERS + ("anthropic",)
+                                and not started and finish_reason == "length"):
+                            # Point 8: nothing was streamed and the budget is
+                            # gone -- still safe to fall through to the next step.
+                            print(f"  [{agent_name}] {label} yielded no output before "
+                                  f"exhausting its budget (reasoning-token burn) -- "
+                                  f"falling back to next in chain instead of ending "
+                                  f"the stream empty.")
+                            break
+                        outcome["exhausted"] = False
+                        return
+                    else:  # "error"
+                        last_exc = payload
+                        _rel["outcome"], _rel["actual"], _rel["retry_after"] = _lease_outcome_for(payload)
+                        _end_traced_generation(
+                            _traced, agent_name, label, None, None, None,
+                            exc_info=(type(last_exc), last_exc, last_exc.__traceback__),
+                        )
+                        await stream_task
+                        if started:
+                            raise RuntimeError(
+                                f"[{agent_name}] {label} failed mid-stream after partial output "
+                                f"was already sent to the caller: {last_exc}"
+                            ) from last_exc
+                        if isinstance(payload, _TRANSIENT_ERRORS):
+                            pending_exc = payload
+                            break
+                        # Non-transient and nothing streamed yet -- still a
+                        # real bug, don't mask it by falling through.
+                        raise RuntimeError(f"[{agent_name}] {label} failed: {last_exc}") from last_exc
+            finally:
+                if _rel["outcome"] == "cancelled" and not started:
+                    _rel["actual"] = (0, 0)
+                _release_lease(lease, _rel["outcome"], _rel["actual"], _rel["retry_after"])
 
-    # Phase 9c: every step in `chain` was tried (or skipped pre-dispatch)
-    # this pass and none produced any streamed output. Report back to
-    # the caller instead of raising directly -- stream_completion()
-    # decides whether _chain_exhaustion_wait() makes a second pass worth
-    # running before it raises ChainExhaustedError (see that function's
-    # own terminal raise, the streaming twin of generate_text()'s).
+            if pending_exc is None:
+                break   # skipped step or empty-budget fall-through: next step
+            # The lease is released: now it is safe to decide, and to sleep.
+            print(f"  [{agent_name}] {label} failed before first chunk "
+                  f"({pending_exc.__class__.__name__}).")
+            (_action, step_user_content, _unused_text, current_max_tokens) = await asyncio.to_thread(
+                _handle_transient_error,
+                pending_exc, provider, lease.key_env, model, pool, chain, i, is_last, label,
+                agent_name, system_prompt, step_user_content, step_user_content, "", state,
+                session_id, stream_max_tokens)
+            if _action == "retry-in-place":
+                continue
+            break   # "next-step" -- and "raise" too: a stream falls through to the next step
+
+    # Every step in `chain` was tried (or skipped) this pass and none produced
+    # any streamed output. Report back; stream_completion() raises.
     outcome["exhausted"] = True
     outcome["last_exc"] = last_exc
-    outcome["step_buckets"] = step_buckets
 
 
 async def stream_completion(system_prompt: str, user_content: str, chain: list,
@@ -4683,73 +3413,40 @@ async def stream_completion(system_prompt: str, user_content: str, chain: list,
     """
     CO5 patch 2 -- streaming twin of generate_text() above. Built for
     agents/output_organizer.py's organize_final_answer_stream(), which
-    imports this by name; see that function's docstring for the caller
-    side of this contract. The actual per-step walk now lives in
-    _walk_chain_once_stream() (Phase 9c extraction, mirroring 9b's
-    _walk_chain_once()) -- see that function's docstring for the
-    per-step SCOPE notes (Cloudflare skip, Fix-A/Fix-C boundaries,
-    tracing, OR-1c-stream); this docstring covers this function's own
-    public contract.
+    imports this by name; see that function's docstring for the caller side
+    of this contract. The per-step walk lives in _walk_chain_once_stream();
+    see its docstring for the SCOPE notes (retry boundary, Fix C gap,
+    tracing, key leases); this docstring covers this function's own public
+    contract.
 
-    Phase 9c: if the chain runs all the way out with nothing streamed,
-    this no longer raises immediately -- see _chain_exhaustion_wait().
-    When every step's failure this pass was RATE_LIMIT_WINDOW, it waits
-    once (bounded by _EXHAUSTIVE_WAIT_CAP_SECONDS, run off the event
-    loop via asyncio.to_thread since the wait itself is a blocking
-    time.sleep()) and re-walks the whole chain exactly once more before
-    raising. Any other outcome (including a mix of failure reasons)
-    raises immediately, same as before this phase.
+    One pass over the chain only: waiting for a free key is the balancer's job
+    inside each step's acquire, not a second walk.
 
     Yields: str delta-text chunks only (not raw SSE payloads/JSON --
     api/routes/tasks.py's endpoint layer, CO5 step 3, is what wraps each
     chunk in its own `data: {...}` envelope).
 
-    Raises RuntimeError if every attempted step fails before yielding
-    anything, mirroring generate_text()'s all-exhausted failure mode.
-    Raises mid-stream (see _walk_chain_once_stream()'s docstring point 2)
-    if a step fails after it already yielded real text -- callers should
-    treat that as "the answer the user is already seeing stopped early,"
-    not as a clean failure they can silently retry.
+    Raises ChainExhaustedError if every attempted step fails before yielding
+    anything. Raises RuntimeError mid-stream (see _walk_chain_once_stream()'s
+    docstring point 2) if a step fails after it already yielded real text --
+    callers should treat that as "the answer the user is already seeing
+    stopped early," not as a clean failure they can silently retry.
     """
-    outcome = {"exhausted": False, "last_exc": None, "step_buckets": set()}
+    outcome = {"exhausted": False, "last_exc": None}
     async for chunk in _walk_chain_once_stream(system_prompt, user_content, chain, agent_name,
                                                 session_id, tier, path, domain, outcome):
         yield chunk
     if not outcome["exhausted"]:
         return
 
-    # Phase 9c: same "worth one more pass" verdict 9b wires into
-    # generate_text(), asked here before the streaming twin's terminal
-    # raise. _chain_exhaustion_wait() does a blocking time.sleep()
-    # internally, so it's run in a worker thread -- same "blocking work
-    # off the event loop" pattern this module already uses for
-    # _run_stream_sync() -- rather than stalling every other in-flight
-    # request for up to _EXHAUSTIVE_WAIT_CAP_SECONDS.
-    _estimated_tokens = _estimate_tokens_for_call(system_prompt, user_content)
-    _worth_retry = await asyncio.to_thread(
-        _chain_exhaustion_wait, chain, _estimated_tokens, outcome["step_buckets"])
-    if _worth_retry:
-        outcome2 = {"exhausted": False, "last_exc": None, "step_buckets": set()}
-        async for chunk in _walk_chain_once_stream(system_prompt, user_content, chain, agent_name,
-                                                    session_id, tier, path, domain, outcome2):
-            yield chunk
-        if not outcome2["exhausted"]:
-            return
-        last_exc = outcome2["last_exc"]
-    else:
-        last_exc = outcome["last_exc"]
-
-    # Phase 6a: streaming twin of generate_text()'s sync-path terminal
-    # raise above -- every provider tried, none produced any streamed
-    # output. ChainExhaustedError on purpose (see that raise site's
-    # comment); the two RuntimeErrors _walk_chain_once_stream() can
-    # still raise directly (mid-stream failure after partial output, and
-    # non-transient pre-chunk failure) are deliberately left as plain
-    # RuntimeError, not converted, and never reach this function at all
-    # -- they propagate straight through the `async for` loops above.
+    # The streaming twin of generate_text()'s terminal raise: every provider
+    # tried, none produced any streamed output. ChainExhaustedError on
+    # purpose; the two RuntimeErrors _walk_chain_once_stream() can still raise
+    # directly (mid-stream failure, non-transient pre-chunk failure) are
+    # deliberately plain RuntimeError and never reach this point.
     raise ChainExhaustedError(
         f"[{agent_name}] All providers in fallback chain exhausted or unavailable "
-        f"before any streamed output. Last error: {last_exc}"
+        f"before any streamed output. Last error: {outcome['last_exc']}"
     )
 
 
