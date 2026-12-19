@@ -3,7 +3,7 @@ codeagent/adapters/anthropic_native.py -- native Anthropic Messages API with too
 
 Speaks the same neutral interface as adapters/openai_compat.py (codeagent/model_adapter.py): the same
 `text_delta` / `tool_call` / `usage` events, the same ToolCall error codes, the same ModelAdapterError, the same
-cooldown policy. NOTHING SELECTS THIS ADAPTER YET (codeagent/wiring.py changes in PV-13).
+cooldown policy. Since PV-13 codeagent/loop.py selects it for the `anthropic` steps of the code agent's chain.
 
 MAPPING
   * ToolSpec -> {"name", "description", "input_schema"}. tool_choice: auto -> {"type": "auto"}, none -> {"type":
@@ -34,6 +34,11 @@ LONG_CONTEXT_TOKEN_LIMIT (about 75,000 estimated tokens) or route to the `long` 
 USAGE. Usage.input is the TOTAL prompt (input + cache writes + cache reads), Usage.cached_input the cache reads:
 the same adaptation as utils/llm_client._AnthropicUsage (PV-02) and eo/credits.py.
 
+LEASES (PV-13). A step that names a key pool and builds its own client takes a lease from utils/key_balancer.py for every
+request, exactly as adapters/openai_compat.py does (it owns the shared helper `stream_leased`; read LEASES there): the
+balancer picks the key, the client is built for it, the lease is released once with the outcome and Retry-After, and a
+busy pool is given up before any request so the next endpoint (or the loop's next provider) takes over.
+
 KEYS AND COOLDOWNS. Same as the OpenAI-compatible adapter (Endpoint.note_failure mirrors
 llm_client._handle_transient_error); the client comes from utils.llm_client._get_anthropic(key_env, timeout) (PV-02:
 max_retries=0, catalog key reader) unless a client is passed in. Logging never includes prompts, arguments, tool
@@ -58,6 +63,7 @@ from codeagent.adapters.openai_compat import (
     _IdIssuer,
     _int,
     _llm_client,
+    stream_leased,
     _strict_json_object,
 )
 from codeagent.model_adapter import (
@@ -367,22 +373,29 @@ class AnthropicNativeAdapter(ModelAdapter):
         for s in chain:
             if s.get("provider") != PROVIDER:
                 raise ValueError(f"provider {s.get('provider')!r} is not Anthropic")
-            eps.append(AnthropicEndpoint(PROVIDER, s["model"], s.get("key_env"), s.get("timeout")))
+            eps.append(AnthropicEndpoint(PROVIDER, s["model"], s.get("key_env"), s.get("timeout"), pool=s.get("pool")))
         return cls(eps)
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelEvent]:
         last: "ModelAdapterError | None" = None
-        for ep in self.endpoints:
+        for index, ep in enumerate(self.endpoints):
             if ep.cooling_down():
                 log.info("skipping %s:%s (cooling down)", ep.provider, ep.model)
                 continue
-            client = ep.resolve_client()
-            if client is None:
-                log.info("skipping %s:%s (no key)", ep.provider, ep.model)
-                continue
             try:
-                async for ev in self._stream_one(ep, client, request):
-                    yield ev
+                if ep.leasable:
+                    events = stream_leased(self, ep, request, last=index == len(self.endpoints) - 1)
+                else:
+                    client = ep.resolve_client()
+                    if client is None:
+                        log.info("skipping %s:%s (no key)", ep.provider, ep.model)
+                        continue
+                    events = self._stream_one(ep, client, request)
+                try:
+                    async for ev in events:
+                        yield ev
+                finally:
+                    await events.aclose()                # a closed stream gives its lease back now, not at garbage collection
                 return
             except ModelAdapterError as err:
                 last = err

@@ -30,7 +30,7 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | PV-11d | Replace hardcoded chains, batch d | 2026-12-14 | _(this commit)_ | _(your run; 8,945 expected)_ |
 | PV-11e | Replace hardcoded chains, batch e | 2026-12-19 | _(this commit)_ | _(your run; 8,966 expected)_ |
 | PV-12 | Committees, reviewers and the role-coverage test | 2026-12-20 | _(this commit)_ | _(your run; 9,006 expected)_ |
-| PV-13 | Code agent endpoints, leases and effort | | | |
+| PV-13 | Code agent endpoints, leases and effort | 2026-12-20 | _(this commit)_ | _(your run; 9,076 expected)_ |
 | PV-14 | Gut the retry engine; wire in the balancer and the effort | | | |
 | PV-15 | Retire the pool machinery | | | |
 | PV-16 | API routes, Token Usage tab, frontend | | | |
@@ -392,6 +392,7 @@ Every deletion is listed here by file, with the date and the commit.
 | `backend/agents/hardware_speccer.py`, `backend/eo/mech_mass.py`, `mech_motion.py`, `mech_thermal.py` | The module-level `FALLBACK_CHAIN` literals (a Groq pair each) and the `or FALLBACK_CHAIN` clauses | 2026-12-14 | _(this commit)_ | `grep -rnE "(part_price_finder\|hardware_speccer\|mech_mass\|mech_motion\|mech_thermal)\.FALLBACK_CHAIN" backend --include=*.py` finds only the test that pins their absence; each was read only by its own module | same run |
 | `backend/eo/hw_reference.py` | The `log_usage("huggingface", ...)` call after the embedding, and its import | 2026-12-14 | _(this commit)_ | the only reader of that line was the function it sat in; no test patched it | same run |
 | `backend/agents/reviewer.py`, `extraction_table_builder.py`, `note_table_builder.py`, `security_scanner.py` | The four private `_eligible_pool()` / `_select_workers()` pickers (quota-ranked) and each module's `get_quota_snapshot` import; `_select_workers` stays as a thin wrapper over `eo/worker_pool.py` | 2026-12-20 | _(this commit)_ | `grep -rnE "(reviewer\|extraction_table_builder\|note_table_builder\|security_scanner)\._eligible_pool" backend --include=*.py` finds only the tests that pin their absence | _(your run; PV-12 note 8)_ |
+| `backend/codeagent/hello.py` | `_PROVIDERS` (the private tuple of three free-tier providers) and `_MAX_KEY_SUFFIX` | 2026-12-20 | _(this commit)_ | `grep -rn "_PROVIDERS\|_MAX_KEY_SUFFIX" backend/codeagent backend/tests` finds only the test that pins their absence (`test_hello_no_longer_has_a_private_provider_list`) | _(your run; PV-13 note 8)_ |
 
 ## Notes PV-03 (2026-12-11)
 
@@ -1146,3 +1147,72 @@ to run. Files: `eo/dynamic_chain.py`, `agents/reviewer.py`, `agents/extraction_t
    tests/unit/test_agent_note_table_builder.py tests/unit/test_eo_worker_pool.py tests/unit/test_no_legacy_keys.py
    tests/integration/test_reviewer.py tests/integration/test_key_override.py tests/integration/test_security_scanner.py -q`;
    then `ruff check .`; then the full suite, equal to baseline.
+
+## Notes PV-13 (2026-12-20): the code agent on the catalog, with leases and effort
+
+Built on the PV-12 tree (`9df52e4`). **Nothing was run while building it** (no tests, lint or compile); every check in note 8
+is yours to run. Source files (all under `backend/`): `codeagent/providers.py` (new), `codeagent/hello.py`,
+`codeagent/loop.py`, `codeagent/wiring.py`, `codeagent/adapters/openai_compat.py`, `codeagent/adapters/anthropic_native.py`,
+`eo/model_catalog.py`. Tests are listed in notes 5 and 6.
+
+1. **The chain.** `codeagent/providers.py` `code_chain(environ=None)` is the `code` slot of the catalog (`slot_chain("code")`),
+   keeping only the steps whose pool has a configured key. Each step is `{"provider", "model", "pool", "key_env"}`; `key_env` is
+   the first configured key and only a hint. Order today: Anthropic (Haiku 5.5), Groq `gpt-oss-120b`, Gemini, then the tail
+   (Groq `gpt-oss-20b`). With `MINIME_USE_DEV_KEYS=1` a pool's only key is its `DEV_*` key, so the agent starts on just
+   `DEV_ANTHROPIC_API_KEY` or just `DEV_GROQ_API_KEY` (the guide's "done when"; two Groq pools share the one dev key, so that case
+   has two steps). `hello.build_chain(environ)` is now one line over it, so every provider with a key is in the chain, not only
+   the first one found. `hello._PROVIDERS` and `hello._MAX_KEY_SUFFIX` are gone.
+2. **One adapter per provider kind.** `adapter_kind(provider)` gives `anthropic_native` or `openai_compat` (ValueError for the
+   search provider or an unknown one). `loop.default_adapter_factory` picks the adapter by it, so the native Anthropic adapter is
+   finally selected by something; a provider outside the catalog still goes to the OpenAI-compatible adapter, so the old error
+   for an unsupported provider stays. `build_adapter(chain)` groups consecutive steps of one kind and returns a `ChainAdapter`
+   for a mixed chain (used by `hello.get_adapter`, the `M2C_LOOP=hello` kill switch; the loop walks its own chain).
+3. **Leases.** An endpoint with a `pool`, no injected client and no `base_url` is `leasable`. Before every request
+   `stream_leased` (in `openai_compat.py`, shared by both adapters) calls `key_balancer.acquire(pool, (est_in, est_out),
+   preferred=key_env, max_wait_s=...)` in a worker thread, builds the client for the key the balancer returned, and calls
+   `release(...)` once in a `finally` with the actual tokens from `Usage`, an outcome from the error (429 `rate_limited` with the
+   provider's Retry-After, 401/403 `auth`, 402 `billing`, 5xx `server_error`, no status `timeout`, anything else `ok`) and
+   `cancelled` for a cancel or a stream closed early. A busy pool or a pool with no key (`PoolBusy`, `PoolHasNoKeys`) becomes a
+   `ModelAdapterError(RATE_LIMIT_WINDOW, code="pool_busy", emitted_output=False)`, so `stream()` and the loop move on to the next
+   step. Nothing sleeps on a 429: it falls through at once, and the only waiting is the balancer's own budget
+   (`LLM_ACQUIRE_WAIT_S`, `LLM_ACQUIRE_WAIT_LAST_S` for the last endpoint). `stream()` now closes the inner generator
+   explicitly, so a stream closed early gives its lease back at once and not at garbage collection.
+4. **Effort.** `effort_options(provider, model, session_id)` is `{"effort": v}` for Anthropic, `{"reasoning_effort": v}` for
+   Gemini and Groq `gpt-oss`, `{}` for any other model, from `effort_value(effort_level(mode_for(session_id), "heavy"), model_key)`.
+   It differs by provider, so it cannot be part of the request built before the chain is walked: `AgentLoop._with_effort` merges it
+   into the request of each choice (options the context assembler already set win).
+5. **Test expectations changed (all listed here).** `test_codeagent_hello.py`: the "first provider with a key wins" and
+   "numbered key" cases are replaced by "every provider with a key, in the catalog's order", "the tail", "lowest number is the
+   hint", "blank key", "retired names are not read", and `M2C_HELLO_MODEL` now replaces only the first step (2 removed, 6 added).
+   `test_codeagent_wiring.py`: the `handlers` fixture and the configuration tests clear every catalog key (`PROD_*`, `DEV_*`,
+   `MINIME_USE_DEV_KEYS`) through a new `clear_provider_keys`; the build test sets `PROD_GROQ_120B_KEY_1`; the "reports every
+   missing setting" test expects `providers.missing_keys_message()`. `tests/integration/test_hello_run_e2e.py::
+   test_no_provider_key_is_provider_unavailable` clears the catalog's keys instead of reading `hello._PROVIDERS`.
+   `test_no_legacy_keys.py` lists `providers.py`, `hello.py`, `wiring.py` and `loop.py` in `CLEAN_FILES`. Nothing was weakened.
+6. **New tests.** `tests/unit/test_pv13_code_agent.py` (62 cases): the chain (slot order, one provider, dev keys, an injected
+   mapping, the override), adapter kind and `build_adapter`, effort per provider and per run mode, `_with_effort`, one lease per
+   request released once with each outcome (ok with actual tokens, 429 with Retry-After and no sleeping, 401/402/403, 5xx, early
+   close, cancel, an adapter bug), a busy or empty pool moving on, the last-endpoint wait budget, and that an injected client, a
+   `base_url` or a step with no pool never leases. Expected total: 9,006 + 62 + 4 (new hello cases, net) + 4 (`CLEAN_FILES`) = 9,076.
+7. **Judgment calls and gaps.**
+   - `session_id` is `None` in `acquire`: `ModelRequest` carries no run id, and PV-14 installs the interruptible waiter. Passing it
+     needs an optional field on the request or on `stream()`; not done.
+   - `mode_for(run_id)` returns `auto` because nothing in `codeagent/` binds a run id to a run mode; a code run gets the `auto`
+     row (`heavy` is `medium`). No binding invented; it is documented in `providers.py`.
+   - Every step is `quality_class="standard"`, so a provider switch raises no "model changed" notice.
+   - `M2C_HELLO_MODEL` overrides only the first step's model. A model the catalog does not know gets no effort option; its pool
+     still comes from the step.
+   - Only a step that carries an explicit `pool` is leased, so the old chain shape and fake names (`KEY_A`, `m1`) stay unleased.
+   - The cooldown helpers (`cooling_down`, `note_failure`) are untouched; on a leased call `note_failure` uses the leased key.
+     PV-14 rewrites them on the balancer.
+   - The token estimate is message and tool-schema characters over 4 for the input, `max_tokens` (else 4,096) for the output.
+   - Groq `gpt-oss` in `llm_client` also sends `include_reasoning=False`; not added here. Gemini gets `reasoning_effort`
+     through `extra_body` on the OpenAI layer: **unverified against the live API.**
+   - No protocol change: there is no provider-name enum in `protocol/v1`, `m2c/` or `daemon/`; hello and welcome carry no provider.
+8. **Checks to run** (all yours): `python -m pytest tests/unit/test_pv13_code_agent.py tests/unit/test_codeagent_hello.py
+   tests/unit/test_codeagent_wiring.py tests/unit/test_codeagent_wiring_flow.py tests/unit/test_codeagent_adapter.py
+   tests/unit/test_codeagent_anthropic_native.py tests/unit/test_codeagent_loop.py tests/unit/test_no_legacy_keys.py
+   tests/unit/test_key_balancer.py tests/integration/test_hello_run_e2e.py -q`; then `ruff check .` (import order in `loop.py`,
+   `hello.py` and `anthropic_native.py` was done by hand; `_busy_error(ep, busy)` has an unused `busy` argument); then the full
+   suite. Watch for an import cycle (`loop` imports `providers`; `openai_compat` imports `utils.key_balancer`). The 22 known
+   environment failures are listed in the PV-13 handoff and are not new.

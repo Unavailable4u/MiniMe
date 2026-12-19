@@ -18,20 +18,47 @@ def test_no_provider_key_gives_an_empty_chain():
     assert hello.build_chain({}) == []
 
 
-def test_the_first_provider_with_a_key_wins_and_only_the_name_is_recorded():
-    fake_key = "k" * 12
-    env = {"MISTRAL_API_KEY": fake_key, "OPENROUTER_API_KEY": fake_key}
+def test_every_provider_with_a_key_is_in_the_chain_in_the_catalogs_order():
+    fake = "k" * 12
+    env = {"PROD_GEMINI_KEY_1": fake, "PROD_GROQ_120B_KEY_1": fake, "PROD_ANTHROPIC_KEY_1": fake}
+    chain = hello.build_chain(env)
+    assert [(s["provider"], s["model"]) for s in chain] == [
+        ("anthropic", "claude-haiku-5-5"), ("groq", "openai/gpt-oss-120b"), ("gemini", "gemini-3.1-flash-lite")]
+    assert chain[1] == {"provider": "groq", "model": "openai/gpt-oss-120b", "pool": "groq-120b",
+                        "key_env": "PROD_GROQ_120B_KEY_1"}
+    assert fake not in repr(chain)                     # the chain names the variable, never its value
+
+
+def test_the_small_groq_model_is_the_tail_of_the_chain():
+    fake = "k" * 12
+    env = {"PROD_GROQ_120B_KEY_1": fake, "PROD_GROQ_20B_KEY_1": fake}
+    chain = hello.build_chain(env)
+    assert [(s["pool"], s["model"]) for s in chain] == [
+        ("groq-120b", "openai/gpt-oss-120b"), ("groq-20b", "openai/gpt-oss-20b")]
+
+
+def test_a_numbered_key_is_found_and_the_lowest_number_is_the_hint():
+    env = {"PROD_GROQ_120B_KEY_3": "k" * 12, "PROD_GROQ_120B_KEY_2": "k" * 12}
     (step,) = hello.build_chain(env)
-    assert step == {"provider": "mistral", "model": "mistral-medium-latest", "key_env": "MISTRAL_API_KEY"}
-    assert fake_key not in repr(step)                  # the chain names the variable, never its value
-    both = dict(env, GROQ_API_KEY_3=fake_key)
-    assert hello.build_chain(both)[0]["provider"] == "groq"
-    assert hello.build_chain(both)[0]["key_env"] == "GROQ_API_KEY_3"
+    assert step["provider"] == "groq" and step["key_env"] == "PROD_GROQ_120B_KEY_2"
 
 
-def test_the_model_can_be_named_by_environment():
-    env = {"GROQ_API_KEY": "k" * 12, "M2C_HELLO_MODEL": "some/model-1"}
-    assert hello.build_chain(env)[0]["model"] == "some/model-1"
+def test_a_blank_key_does_not_count():
+    assert hello.build_chain({"PROD_ANTHROPIC_KEY_1": "   "}) == []
+
+
+def test_the_retired_key_names_are_not_read():
+    fake = "k" * 12
+    env = {"GROQ_API_KEY": fake, "GROQ_API_KEY_3": fake, "MISTRAL_API_KEY": fake, "OPENROUTER_API_KEY": fake}
+    assert hello.build_chain(env) == []
+
+
+def test_the_model_can_be_named_by_environment_and_replaces_only_the_first_step():
+    fake = "k" * 12
+    env = {"PROD_ANTHROPIC_KEY_1": fake, "PROD_GROQ_120B_KEY_1": fake, "M2C_HELLO_MODEL": "some/model-1"}
+    chain = hello.build_chain(env)
+    assert chain[0]["model"] == "some/model-1" and chain[0]["provider"] == "anthropic"
+    assert chain[1]["model"] == "openai/gpt-oss-120b"
 
 
 # ---- message mapping ----------------------------------------------------------------------

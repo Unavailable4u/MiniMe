@@ -74,21 +74,20 @@ constants below. The conversation lives only in the encrypted buffer. The openai
 would log whole requests at DEBUG (it turns DEBUG on itself when OPENAI_LOG=debug is set), so
 `install()` holds the SDK's logger at INFO or above.
 
-CONFIGURATION. The adapter is built once, from the provider key environment variables S05 and
-utils/llm_client already use (GROQ_API_KEY[_N], MISTRAL_API_KEY[_N], OPENROUTER_API_KEY[_N]: the
-first one set wins). `M2C_HELLO_MODEL` optionally names the model (the provider's default is used
-otherwise). With no key set the turn answers `provider_unavailable` and pauses the run
-(paused_error); tests inject an adapter with `set_adapter`.
+CONFIGURATION. The adapter is built once, from the model catalog's `code` slot (codeagent/providers.py,
+PV-13): Anthropic, Groq and Gemini, in the slot's order, each one only when its key pool has a configured key
+(PROD_ANTHROPIC_KEY_<n>, PROD_GROQ_120B_KEY_<n>, PROD_GEMINI_KEY_<n>; with MINIME_USE_DEV_KEYS=1 the DEV_* key of
+each provider). `M2C_HELLO_MODEL` optionally replaces the model of the first step. With no key set the turn answers
+`provider_unavailable` and pauses the run (paused_error); tests inject an adapter with `set_adapter`.
 """
 import asyncio
 import logging
-import os
+
 import weakref
 
 from starlette.concurrency import run_in_threadpool
 
-from codeagent import buffer, run_handlers, run_manager, runs
-from codeagent.adapters.openai_compat import OpenAICompatAdapter
+from codeagent import buffer, providers, run_handlers, run_manager, runs
 from codeagent.emitter import get_emitter
 from codeagent.model_adapter import Message, ModelAdapterError, ModelRequest, TextDelta, Usage
 from eo import credits as credits_module
@@ -110,14 +109,6 @@ MSG_PROVIDER_UNAVAILABLE = "No model could answer right now. You can retry."
 NOTICE_REPLY_RESTARTED = "reply_restarted"
 MSG_REPLY_RESTARTED = "The connection dropped while the reply was being written, so it is being written again."
 
-# provider default chain: (provider, model, base environment variable). First one with a key wins.
-_PROVIDERS = (
-    ("groq", "openai/gpt-oss-120b", "GROQ_API_KEY"),
-    ("mistral", "mistral-medium-latest", "MISTRAL_API_KEY"),
-    ("openrouter", "openrouter/free", "OPENROUTER_API_KEY"),
-)
-_MAX_KEY_SUFFIX = 20
-
 _ADAPTER = None                                 # built on first use, or set by set_adapter()
 _RESTARTS: "dict[str, asyncio.Task]" = {}       # run id -> the restarted-turn task
 # One lock per run. Weak values: a lock lives only while a turn holds or awaits it, so the
@@ -130,16 +121,10 @@ _LOCKS: "weakref.WeakValueDictionary" = weakref.WeakValueDictionary()
 # ---------------------------------------------------------------------
 
 def build_chain(environ=None) -> list:
-    """The CHAIN (S05's step shape) for the first provider whose key variable is set; an empty
-    list when none is. Names variables and models only: never a key's value."""
-    environ = os.environ if environ is None else environ
-    for provider, model, base in _PROVIDERS:
-        names = [base] + [f"{base}_{n}" for n in range(1, _MAX_KEY_SUFFIX + 1)]
-        for name in names:
-            if environ.get(name):
-                model = environ.get("M2C_HELLO_MODEL") or model
-                return [{"provider": provider, "model": model, "key_env": name}]
-    return []
+    """The CHAIN (S05's step shape plus `pool`) of the catalog's code slot: every provider whose key pool has a
+    configured key, in the slot's order; an empty list when none has. Names variables and models only: never a
+    key's value. See codeagent/providers.py."""
+    return providers.code_chain(environ)
 
 
 def set_adapter(adapter) -> None:
@@ -154,7 +139,7 @@ def get_adapter():
     if _ADAPTER is None:
         chain = build_chain()
         if chain:
-            _ADAPTER = OpenAICompatAdapter.from_chain(chain)
+            _ADAPTER = providers.build_adapter(chain)
     return _ADAPTER
 
 

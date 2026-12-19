@@ -152,6 +152,7 @@ error codes and exception TYPES. Never a prompt, a reply, a tool argument or res
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import inspect
 import json
@@ -166,6 +167,7 @@ from typing import Any, Callable, Mapping, Sequence
 from codeagent import broker as broker_module
 from codeagent import buffer as buffer_module
 from codeagent import emitter as emitter_module
+from codeagent import providers as providers_module
 from codeagent import router as router_module
 from codeagent import run_handlers, run_manager as run_manager_module, runs as runs_module
 from codeagent.connections import ConnectionClosed
@@ -296,6 +298,7 @@ class ModelChoice:
     quality_class: str
     key_env: "str | None" = None
     timeout_s: "float | None" = None
+    pool: "str | None" = None            # the catalog key pool (PV-13): with it the adapter leases a key per call
 
     def __post_init__(self):
         if not self.provider or not self.model:
@@ -467,20 +470,30 @@ def _tool_item(call_id: str, ok: bool, output: str, *, truncated: bool = False, 
 # ---------------------------------------------------------------------------------------------
 
 def default_adapter_factory(choice: ModelChoice) -> ModelAdapter:
-    """The S05 OpenAI-compatible adapter for ONE choice (the loop walks the chain itself, so each adapter has a
-    single endpoint). Imported on first use: it is not cheap."""
-    from codeagent.adapters.openai_compat import OpenAICompatAdapter
+    """The adapter for ONE choice (the loop walks the chain itself, so each adapter has a single endpoint): the
+    native Anthropic adapter (PV-03) for an Anthropic choice, the S05 OpenAI-compatible adapter for every other
+    provider. A choice with a `pool` leases its key from the balancer on every call (PV-13). Imported on first
+    use: it is not cheap."""
+    from codeagent.adapters import adapter_class
+    try:
+        name = providers_module.adapter_kind(choice.provider)
+    except ValueError:                     # not in the catalog: the OpenAI-compatible adapter says what it supports
+        name = "openai_compat"
     step = {"provider": choice.provider, "model": choice.model, "key_env": choice.key_env}
     if choice.timeout_s:
         step["timeout"] = choice.timeout_s
-    return OpenAICompatAdapter.from_chain([step])
+    if choice.pool:
+        step["pool"] = choice.pool
+    return adapter_class(name).from_chain([step])
 
 
 def default_chain(environ=None) -> "list[ModelChoice]":
-    """The chain hello.py already builds (first provider with a key set), as one `standard` choice; empty when
-    no key is set (then every turn answers provider_unavailable). Names variables, never key values."""
+    """The chain hello.py builds from the catalog's code slot (every provider whose key pool has a configured key,
+    in the slot's order), each as a `standard` choice so a switch between providers raises no "model changed"
+    notice; empty when no key is set (then every turn answers provider_unavailable). Names variables, never key
+    values."""
     from codeagent import hello
-    return [ModelChoice(step["provider"], step["model"], "standard", step.get("key_env"))
+    return [ModelChoice(step["provider"], step["model"], "standard", step.get("key_env"), pool=step.get("pool"))
             for step in hello.build_chain(environ)]
 
 
@@ -957,8 +970,18 @@ class AgentLoop:
                                    f"The {failed.quality_class} model was not available, so a "
                                    f"{nxt.quality_class} model is answering instead.")
 
+    @staticmethod
+    def _with_effort(ctx: _Ctx, choice: ModelChoice, request: ModelRequest) -> ModelRequest:
+        """The request for ONE choice of the chain with that provider's effort option merged in (PV-13): the options
+        differ per provider, so they cannot be part of the request built before the chain is walked. Options the
+        context assembler already set win. Unchanged for a model that takes no effort (or is not in the catalog)."""
+        opts = providers_module.effort_options(choice.provider, choice.model, ctx.run_id)
+        if not opts:
+            return request
+        return dataclasses.replace(request, provider_options={**opts, **(request.provider_options or {})})
+
     async def _stream_once(self, ctx: _Ctx, choice: ModelChoice, request: ModelRequest) -> _Reply:
-        gen = self._adapter_for(choice).stream(request)
+        gen = self._adapter_for(choice).stream(self._with_effort(ctx, choice, request))
         parts, calls, usage = [], [], None
         last_poll = self._clock()
         try:

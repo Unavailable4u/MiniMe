@@ -66,6 +66,19 @@ KEY SELECTION AND COOLDOWNS (reused from utils/llm_client.py, imported read-only
     ignored). A single-endpoint adapter built from a client or base URL has no key_env and therefore no cooldown
     bookkeeping.
 
+LEASES (PV-13). An endpoint that names a catalog key pool (`pool`) and builds its own client from llm_client's factory
+takes a lease from utils/key_balancer.py before every request: `acquire(pool, est_tokens, preferred=key_env,
+session_id=..., max_wait_s=...)` picks the key that is free, the client is built for THAT key, and the lease goes back
+with `release(lease, actual_tokens=(in, out) from Usage, outcome=<from the HTTP status>, retry_after_s=<header>)` in a
+`finally`, exactly once, also when the run is cancelled (outcome "cancelled"). `acquire` blocks, so it runs in a worker
+thread. When no key of the pool is free in time (PoolBusy) or the pool has none (PoolHasNoKeys) the endpoint is given up
+before any request, as a ModelAdapterError (RATE_LIMIT_WINDOW, emitted_output False): `stream()` goes on to the next
+endpoint and the loop to the next provider of its chain. A 429 is released with its Retry-After and the adapter does
+not sleep: it falls through at once, so nothing here waits longer than the balancer's own wait budget
+(LLM_ACQUIRE_WAIT_S, LLM_ACQUIRE_WAIT_LAST_S for the last endpoint). An endpoint with an injected `client`, a `base_url`,
+or no `pool` (tests, single-endpoint adapters, the old chain shape) takes NO lease and behaves exactly as before.
+`est_tokens` is the message text length over 4 plus the tool schemas, and `max_tokens` (or a default) as output.
+
 NOT DONE HERE: no prompt-size shrinking, no "sleep and retry", no continuation of truncated text (all loop-level
 decisions, S07/S08), no ledger write (S10 commits what Usage reports). Logging never includes prompts, arguments,
 paths, tool output or provider error text; only provider, model, status, bucket and counts.
@@ -73,6 +86,7 @@ paths, tool output or provider error text; only provider, model, status, bucket 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 import logging
@@ -96,6 +110,7 @@ from codeagent.model_adapter import (
     ToolSpec,
     Usage,
 )
+from utils import key_balancer
 from utils.llm_errors import ErrorBucket, is_zero_quota
 
 log = logging.getLogger("codeagent.adapter")
@@ -498,6 +513,94 @@ def _is_tool_use_failed(exc: BaseException) -> bool:
 
 
 # ---------------------------------------------------------------------------------------------
+# leases from the key balancer (PV-13), shared by this adapter and anthropic_native.py
+# ---------------------------------------------------------------------------------------------
+
+_CHARS_PER_TOKEN = 4
+_DEFAULT_OUTPUT_EST = 4096
+
+
+def estimate_tokens(request: ModelRequest) -> "tuple[int, int]":
+    """(input, output) token estimate for a lease: the characters of the messages, tool calls and tool schemas over
+    4, and `max_tokens` (a default when the request has none). Content is only counted, never kept or logged."""
+    chars = 0
+    for m in request.messages:
+        chars += len(m.content)
+        for call in m.tool_calls:
+            chars += len(call.name) + len(call.raw_arguments or "")
+    for tool in request.tools:
+        chars += len(tool.name) + len(tool.description) + len(json.dumps(tool.input_schema, default=str))
+    return max(1, chars // _CHARS_PER_TOKEN), int(request.max_tokens or _DEFAULT_OUTPUT_EST)
+
+
+def _acquire_wait_s(last: bool) -> float:
+    """The balancer's wait budget for this endpoint: LLM_ACQUIRE_WAIT_S, or LLM_ACQUIRE_WAIT_LAST_S for the last one."""
+    settings = key_balancer.get_balancer().settings
+    return float(settings.acquire_wait_last_s if last else settings.acquire_wait_s)
+
+
+def lease_outcome(err: "ModelAdapterError") -> str:
+    """The balancer's `outcome` word for a failed call: 429 rate_limited, 401/403 auth, 402 billing, 5xx
+    server_error, a failure with no status timeout; a 400-class error is our payload, not the key, so `ok`."""
+    status, bucket = err.status_code, err.bucket
+    if status == 429 or bucket is ErrorBucket.RATE_LIMIT_WINDOW:
+        return "rate_limited"
+    if status in (401, 403) or bucket is ErrorBucket.PERMANENT_AUTH:
+        return "auth"
+    if status == 402:
+        return "billing"
+    if isinstance(status, int) and status >= 500:
+        return "server_error"
+    if bucket is ErrorBucket.TRANSIENT_NETWORK:
+        return "timeout"
+    return "ok"
+
+
+def _busy_error(ep: "Endpoint", busy: "key_balancer.PoolBusy") -> "ModelAdapterError":
+    """A pool that has no free key (or none at all) as an error `stream()` falls through on: nothing was requested."""
+    return ModelAdapterError(ErrorBucket.RATE_LIMIT_WINDOW, code="pool_busy", provider=ep.provider, model=ep.model,
+                             emitted_output=False, message="No key was free for this model right now.")
+
+
+async def stream_leased(adapter: Any, ep: "Endpoint", request: ModelRequest, *, last: bool = False) -> AsyncIterator[ModelEvent]:
+    """`adapter._stream_one` for a leasable endpoint: take a lease on a key of the endpoint's pool, run the call on
+    that key and give the lease back exactly once, whatever happens (an error, a cancel, a generator closed early)."""
+    est = estimate_tokens(request)
+    wait_s = _acquire_wait_s(last)
+    try:
+        lease = await asyncio.to_thread(key_balancer.acquire, ep.pool, est, preferred=ep.key_env, session_id=None,
+                                        max_wait_s=wait_s)
+    except key_balancer.PoolBusy as busy:                 # includes PoolHasNoKeys
+        log.info("skipping %s:%s (%s)", ep.provider, ep.model, getattr(busy, "reason", "busy"))
+        raise _busy_error(ep, busy) from busy
+    outcome, retry_after, actual = "cancelled", None, None
+    try:
+        leased = ep.for_key(lease.key_env)
+        client = leased.resolve_client()
+        if client is None:                                # the key vanished between the balancer's read and ours
+            raise ModelAdapterError(ErrorBucket.TRANSIENT_NETWORK, code="provider_unavailable", provider=ep.provider,
+                                    model=ep.model, emitted_output=False)
+        async for ev in adapter._stream_one(leased, client, request):
+            if isinstance(ev, Usage):
+                outcome = "ok"
+                if ev.reported:
+                    actual = (ev.input, ev.output)
+            yield ev
+        outcome = "ok"
+    except ModelAdapterError as err:
+        outcome, retry_after = lease_outcome(err), err.retry_after_s
+        raise
+    except Exception:                                     # noqa: BLE001 -- an adapter bug still releases the lease
+        outcome = "server_error"
+        raise
+    finally:
+        try:
+            key_balancer.release(lease, actual_tokens=actual, outcome=outcome, retry_after_s=retry_after)
+        except Exception as exc:                          # noqa: BLE001 -- bookkeeping never fails a call
+            log.warning("lease release failed (non-fatal): %s", type(exc).__name__)
+
+
+# ---------------------------------------------------------------------------------------------
 # endpoints and the adapter
 # ---------------------------------------------------------------------------------------------
 
@@ -514,6 +617,17 @@ class Endpoint:
     base_url: "str | None" = None
     api_key: "str | None" = None
     _built: Any = field(default=None, repr=False, compare=False)
+    pool: "str | None" = None                # the catalog key pool that serves this model (PV-13); None: no lease
+
+    @property
+    def leasable(self) -> bool:
+        """True when a call takes a balancer lease: the endpoint names a pool and builds its own client, so the
+        balancer can choose the key. An injected client or a base_url is a fixed key: no lease."""
+        return bool(self.pool) and self.client is None and not self.base_url
+
+    def for_key(self, key_env: str) -> "Endpoint":
+        """The same endpoint on one concrete key of its pool (what a lease picked)."""
+        return dataclasses.replace(self, key_env=key_env)
 
     def resolve_client(self) -> Any:
         if self.client is not None:
@@ -581,7 +695,8 @@ class OpenAICompatAdapter(ModelAdapter):
 
     @classmethod
     def from_chain(cls, chain: Sequence[Mapping[str, Any]], *, salvage_text_calls: bool = True) -> "OpenAICompatAdapter":
-        """From CHAIN steps ({"provider", "model", "key_env", optional "timeout"}), in order of preference. A
+        """From CHAIN steps ({"provider", "model", "key_env", optional "timeout", optional "pool"}), in order of
+        preference. A step with a catalog `pool` is leased from the key balancer (PV-13). A
         provider that is not OpenAI-compatible (cloudflare) is a configuration error, not a silent skip."""
         eps = []
         for s in chain:
@@ -589,24 +704,31 @@ class OpenAICompatAdapter(ModelAdapter):
             if provider not in PROVIDER_FACTORIES:
                 raise ValueError(f"provider {provider!r} is not OpenAI-compatible here "
                                  f"(supported: {', '.join(sorted(PROVIDER_FACTORIES))})")
-            eps.append(Endpoint(provider, s["model"], s.get("key_env"), s.get("timeout")))
+            eps.append(Endpoint(provider, s["model"], s.get("key_env"), s.get("timeout"), pool=s.get("pool")))
         return cls(eps, salvage_text_calls=salvage_text_calls)
 
     # -- the interface --------------------------------------------------------------------------
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelEvent]:
         last: "ModelAdapterError | None" = None
-        for ep in self.endpoints:
+        for index, ep in enumerate(self.endpoints):
             if ep.cooling_down():
                 log.info("skipping %s:%s (cooling down)", ep.provider, ep.model)
                 continue
-            client = ep.resolve_client()
-            if client is None:
-                log.info("skipping %s:%s (no key)", ep.provider, ep.model)
-                continue
             try:
-                async for ev in self._stream_one(ep, client, request):
-                    yield ev
+                if ep.leasable:
+                    events = stream_leased(self, ep, request, last=index == len(self.endpoints) - 1)
+                else:
+                    client = ep.resolve_client()
+                    if client is None:
+                        log.info("skipping %s:%s (no key)", ep.provider, ep.model)
+                        continue
+                    events = self._stream_one(ep, client, request)
+                try:
+                    async for ev in events:
+                        yield ev
+                finally:
+                    await events.aclose()                # a closed stream gives its lease back now, not at garbage collection
                 return
             except ModelAdapterError as err:
                 last = err
