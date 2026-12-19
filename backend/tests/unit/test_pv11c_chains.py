@@ -90,7 +90,7 @@ CALL_SITES = [
      json.dumps({"issues_found": [], "code": "x"})),
     ("implementer", lambda: code_writers.run(), "print('a')"),
     ("fixer", lambda: fixer_pool.run_fixer_pool(), json.dumps({})),
-    ("verifier", lambda: reviewer.run_reviewer(), json.dumps({"issues": [], "summary": "ok"})),
+    # "verifier" (the reviewer committee) moved to the vote slots in PV-12; see test_pv12_committees.py
     ("test_writer", lambda: test_writer_agent.run(), json.dumps({"mod_a": "assert True"})),
     ("deploy_config_writer", lambda: deploy_config_writer.run_deploy_config_writer(),
      json.dumps({"platform": "render", "config_filename": "render.yaml", "config_content": "x", "reason": "y"})),
@@ -128,7 +128,7 @@ def test_dependency_mapper_asks_for_json_on_every_step(fake_bus, mock_llm):
     assert all(step["json_mode"] is True for step in chain)
 
 
-@pytest.mark.parametrize("call", [code_writers.run, reviewer.run_reviewer], ids=["code_writers", "reviewer"])
+@pytest.mark.parametrize("call", [code_writers.run], ids=["code_writers"])  # the reviewer left in PV-12 (vote slots)
 def test_keys_picked_by_rotation_do_not_reorder_the_slot(call, fake_bus, mock_llm):
     _seed()
     mock_llm.set_response(json.dumps({"issues": [], "summary": "ok"}))

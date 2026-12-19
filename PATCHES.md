@@ -28,8 +28,8 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | PV-11b | Replace hardcoded chains, batch b | 2026-12-13 | _(this commit)_ | _(your run; 8,863 expected)_ |
 | PV-11c | Replace hardcoded chains, batch c | 2026-12-14 | _(this commit)_ | _(your run; 8,890 expected)_ |
 | PV-11d | Replace hardcoded chains, batch d | 2026-12-14 | _(this commit)_ | _(your run; 8,945 expected)_ |
-| PV-11e | Replace hardcoded chains, batch e | | | |
-| PV-12 | Committees, reviewers and the role-coverage test | | | |
+| PV-11e | Replace hardcoded chains, batch e | 2026-12-19 | _(this commit)_ | _(your run; 8,966 expected)_ |
+| PV-12 | Committees, reviewers and the role-coverage test | 2026-12-20 | _(this commit)_ | _(your run; 9,006 expected)_ |
 | PV-13 | Code agent endpoints, leases and effort | | | |
 | PV-14 | Gut the retry engine; wire in the balancer and the effort | | | |
 | PV-15 | Retire the pool machinery | | | |
@@ -387,8 +387,11 @@ Every deletion is listed here by file, with the date and the commit.
 | `backend/agents/` (nine files) | Static `CHAIN` / `FALLBACK_CHAIN` literals, `MODEL_KEYS`, `OPENROUTER_*`, `CLOUDFLARE_*`, `GROQ_MODEL`, and the `or <static chain>` clauses | 2026-12-14 | _(this commit)_ | each name was read only by its own module and that module's tests | 8,890 passed, 0 failed (PV-11c note 7) |
 | `backend/tests/` | Tests of the deleted chains and of the scanner's two deleted helpers | 2026-12-14 | _(this commit)_ | the code they tested is gone | 8,890 passed, 0 failed (PV-11c note 7) |
 | `backend/agents/part_price_finder.py` | `FALLBACK_CHAIN`, `_is_openrouter_safety_verdict()`, its pattern, and the two retry calls that dropped the `openrouter/free` step | 2026-12-14 | _(this commit)_ | `grep -rnE "_is_openrouter_safety_verdict\|_OPENROUTER_SAFETY_VERDICT_PATTERN" backend --include=*.py` finds only the test that pins their absence | 8,945 passed, 0 failed (PV-11d note 6) |
+| `backend/eo/skill_library.py` | `CONDENSE_CHAIN` (a Groq pair and an OpenRouter step) | 2026-12-19 | _(this commit)_ | `grep -rn "CONDENSE_CHAIN" backend --include=*.py` finds only the test that pins its absence | _(your run; PV-11e note 8)_ |
+| `backend/agents/architecture_diagrammer.py`, `backend/agents/schema_diagrammer.py` | `FALLBACK_CHAIN` and the `or FALLBACK_CHAIN` clause of each | 2026-12-19 | _(this commit)_ | `grep -n "FALLBACK_CHAIN" backend/agents/architecture_diagrammer.py backend/agents/schema_diagrammer.py` finds nothing | _(your run; PV-11e note 8)_ |
 | `backend/agents/hardware_speccer.py`, `backend/eo/mech_mass.py`, `mech_motion.py`, `mech_thermal.py` | The module-level `FALLBACK_CHAIN` literals (a Groq pair each) and the `or FALLBACK_CHAIN` clauses | 2026-12-14 | _(this commit)_ | `grep -rnE "(part_price_finder\|hardware_speccer\|mech_mass\|mech_motion\|mech_thermal)\.FALLBACK_CHAIN" backend --include=*.py` finds only the test that pins their absence; each was read only by its own module | same run |
 | `backend/eo/hw_reference.py` | The `log_usage("huggingface", ...)` call after the embedding, and its import | 2026-12-14 | _(this commit)_ | the only reader of that line was the function it sat in; no test patched it | same run |
+| `backend/agents/reviewer.py`, `extraction_table_builder.py`, `note_table_builder.py`, `security_scanner.py` | The four private `_eligible_pool()` / `_select_workers()` pickers (quota-ranked) and each module's `get_quota_snapshot` import; `_select_workers` stays as a thin wrapper over `eo/worker_pool.py` | 2026-12-20 | _(this commit)_ | `grep -rnE "(reviewer\|extraction_table_builder\|note_table_builder\|security_scanner)\._eligible_pool" backend --include=*.py` finds only the tests that pin their absence | _(your run; PV-12 note 8)_ |
 
 ## Notes PV-03 (2026-12-11)
 
@@ -1040,3 +1043,106 @@ also `eo/model_catalog.py` (`ROLE_TO_SLOT`) and, outside the guide, `m2c/tests/h
    skip when run as root; the first run's 3 skips were not itemised). **Replace the row with your own full run.**
 10. **Not done here.** The guide's staging run of a task that uses these files needs real keys. Python 3.11 (the other CI
     version) was not run for either project.
+
+## Notes PV-11e (2026-12-19): replace hardcoded chains, batch e (memory, graph, skills, diagrams)
+
+Built on the PV-11d commit (`c1fa4ad`). **Nothing was run while building it** (no tests, lint or compile); every check in
+note 8 is yours to run. Files: `eo/knowledge_graph.py`, `eo/skill_library.py`, `agents/architecture_diagrammer.py`,
+`agents/schema_diagrammer.py`; `agents/memory_search.py` and `agents/duplication_checker.py` were read and need no change
+(note 3); also `eo/model_catalog.py` (`ROLE_TO_SLOT`).
+
+1. **What each file does now.** `architecture_diagrammer` and `schema_diagrammer`: the static `FALLBACK_CHAIN` and the
+   `or FALLBACK_CHAIN` clause are deleted; the call takes `build_fallback_chain("<role>")`, as it already did. `skill_library`:
+   `CONDENSE_CHAIN` is deleted and the condensation call takes `build_fallback_chain("skill_library")`, imported inside the
+   function (a module-level import would close the circle `dynamic_chain.py` documents: its registry import loads
+   `agents/generic_worker.py`, which imports this module). `knowledge_graph`: the two `log_usage("huggingface",
+   "HUGGINGFACE_API_KEY", ...)` calls are removed (guide step 4). Every `agent_name=` string is unchanged
+   (`"Architecture Diagrammer"`, `"Schema Diagrammer"`, `"skill_library:condense"`).
+2. **Roles added to `ROLE_TO_SLOT`** (3): `architecture_diagrammer`, `schema_diagrammer`, `skill_library` -> `work`. The
+   diagrammers once crashed on a one-entry chain; they now have the slot's models and then the whole tail (PD-11).
+3. **`memory_search` and `duplication_checker`: confirmed, no change.** They read no registry and name no retired key in
+   code (the names appear only in comments). Both call `embed_text_with_fallback()` and log the label it returns; PV-04
+   made that function return the label `"local"` on the local backend *on purpose*, "same tuple shape", so these callers keep
+   working. One thing to know: after the PV-18 flip each embedding will write a usage row for provider `huggingface`, key
+   `"local"`. That row has no cost, and `log_usage` never raises. PV-11b removed the same call from `overlapping_checker` and
+   `source_quality_flagger`; removing it here too needs their tests changed (they assert the call), so it is left for the
+   PV-18 flip, your decision.
+4. **Judgment calls, in order of how much they could matter.**
+   - **`knowledge_graph` has no role.** The guide's table says `fast` for it, but the file makes no model call (it embeds and
+     writes), so there is no chain to build. Same decision as `hw_reference` in PV-11d. Its `tier` argument stays and is
+     unused, so no caller changes.
+   - **The diagrammers change nothing at run time; the condensation call does, watch it.** The diagrammers were not in
+     `ROLE_TO_SLOT`, so `build_fallback_chain()` already gave them the `work` chain (with a one-time warning) and the static
+     pair behind `or` never ran. Mapping them to `work` only makes that explicit. The skill library's condensation call did
+     run on its own list: `gpt-oss-120b`, `qwen/qwen3.6-27b`, then `openrouter/free`. It now takes the `work` chain:
+     `gpt-oss-120b`, Haiku (paid), Gemini, then the tail. It is the background self-improvement loop (metered as `system`,
+     see `test_usage_ledger_call_sites.py`), so a failing first model now falls to a paid model where it used to fall to
+     free ones. If that matters, put `skill_library` on `fast` (one line in `ROLE_TO_SLOT`). PV-19 eval candidate.
+   - **The `or FALLBACK_CHAIN` clause is gone, not replaced.** `build_fallback_chain()` never returns an empty list (PV-10:
+     slot models, then the whole catalog, and an unknown role runs on `work`), so the clause could not run. Tests pin that
+     whatever the builder returns is what `generate_text()` gets.
+5. **Test expectations changed (all listed here).** `test_eo_knowledge_graph.py`: the `log_usage` patch in the `fake_index`
+   fixture is removed (the name no longer exists on the module, and `setattr` on a missing name raises), and its docstring no
+   longer lists `log_usage`. No other existing test changed; no test of the diagrammers or the skill library named a chain.
+6. **New tests.** `test_pv11e_chains.py` (17: role map and tail rule, the static chains and the usage call gone, the chain and
+   label each call site passes, an empty builder result is not replaced, and the skill library's call), plus four
+   `CLEAN_FILES` cases in `test_no_legacy_keys.py`. Expected total: 8,945 + 21 = 8,966 on the PV-11d reduced environment.
+7. **Not done here.** The guide's staging run of a task that uses these files (a PRD with both diagrams, a new task type
+   that triggers the self-improvement loop) needs real keys. `skill_library`'s seed text still describes writing a chain of
+   `(provider, model, key_env)` steps; it is guidance text for the agents, not code, and was left alone.
+8. **Checks to run** (all yours): `python -m pytest tests/unit/test_pv11e_chains.py tests/unit/test_no_legacy_keys.py
+   tests/unit/test_eo_knowledge_graph.py tests/unit/test_eo_skill_library.py tests/unit/test_agent_architecture_diagrammer.py
+   tests/unit/test_agent_schema_diagrammer.py tests/unit/test_agent_memory_search.py tests/unit/test_agent_duplication_checker.py
+   tests/static/test_usage_ledger_call_sites.py -q`; then `ruff check .`; then the full suite, equal to baseline.
+
+## Notes PV-12 (2026-12-20): committees by model family, and the role-coverage test
+
+Built on the PV-11e tree. **Nothing was run while building it** (no tests, lint or compile); every check in note 8 is yours
+to run. Files: `eo/dynamic_chain.py`, `agents/reviewer.py`, `agents/extraction_table_builder.py`,
+`agents/note_table_builder.py`, `agents/security_scanner.py`; tests listed in note 5 and 6.
+
+1. **Who is a committee.** Only the reviewer: three voters (five when expanded) that judge the same code and whose
+   `next_destination` votes are merged by majority. Sizes and the consensus rule (`_merge_next_destinations`, majority, then
+   the first non-DONE vote by worker order) are untouched, and a test pins them. `reviewer_fixer_lean` is one model call, not
+   a committee, and `fixer_pool` partitions work (each worker fixes a different module, no majority), so neither changes.
+   `eo/panel.py` has its own vote (members B and C); the guide does not list it, so it stays on `work` as PV-11a left it (note 7).
+2. **The rotation.** New in `eo/dynamic_chain.py`: `vote_slot(i)` (`vote-a`, `vote-b`, `vote-c`, repeating) and
+   `build_voter_chain(role, voter_index, key_env=None, move_first=False)`, which is `slot_chain(vote_slot(i), role)` plus the
+   same key-preference rule as `build_fallback_chain_preferring` (that rule moved into a private `_prefer_key`, behaviour
+   identical). Reviewer worker `i + 1` (so `reviewer_1`, `reviewer_2`, ... as before) takes voter `i`: first choices are
+   gpt-oss-120b, Haiku, Gemini, gpt-oss-120b, Haiku. Every chain still ends with every other catalog model, so a busy or
+   failing first model is replaced, not skipped.
+3. **A caller's `key_override` wins over the rotation.** With an override the Panel chose that account, so its model goes
+   first for every voter (`move_first=True`, as before PV-12). A single-string override is still a single voter, as before.
+   Only the default path rotates.
+4. **The four private pickers are gone.** `reviewer`, `extraction_table_builder`, `note_table_builder` and `security_scanner`
+   each had their own copy of the quota-ranked selection. Each `_select_workers` is now a thin wrapper over
+   `eo/worker_pool.py`'s `_select_workers(ROLE_TAG, ...)` (the way `code_writers` does it), so the signatures and call sites
+   are unchanged. Judgment call: the rotation by voter slot is applied only to the reviewer. The other three are
+   partitioned workers (one paper, one note item, one module each), not voters; they keep `build_fallback_chain_preferring`,
+   which already spreads sibling workers over the `work` / `code` slot. Behaviour change to know: these four no longer sort
+   accounts by today's usage (PV-10 already removed quota ranking everywhere else); the order is the preferred pool of the
+   role's slot first, and the keys are hints anyway (PD-11).
+5. **Test expectations changed (all listed here).** `test_pv09_private_worker_selectors.py` now patches the pool on
+   `eo.worker_pool`; the "least-used account first" case is replaced by "the private pickers are gone". The two table-builder
+   test files patch `eo.worker_pool` instead of their own module, and their two quota-ranking cases are replaced by "unknown
+   accounts keep the registry order" and "fewer accounts than workers cycles". `test_pv11c_chains.py`: the `verifier` call
+   site leaves the "asks for its own role" list and the reviewer leaves "rotation does not reorder the slot" (both said the
+   reviewer takes the plain `code` chain, which is what PV-12 changes on purpose); `test_pv12_committees.py` covers them.
+   `test_key_override.py` reads the eligible pool from `eo.worker_pool` instead of `reviewer._eligible_pool()`.
+6. **New tests.** `test_pv12_committees.py` (30: rotation, the chain of each voter, three then five voters and their first
+   models, agent names, override, consensus rule, a first model down, one model left, the wrappers, an unknown role) and
+   `test_role_coverage.py` (12). Expected total: 8,966 + 42 - 2 (the two PV-11c cases) = 9,006.
+7. **The role-coverage test** reads the source with `ast` (the guide's grep sees only string literals; most call sites pass
+   `ROLE_TAG`). It reads a literal or a module-level string constant passed to `build_fallback_chain`, `_excluding`,
+   `_preferring` or `build_voter_chain`, and fails with the role and the file when one is missing from
+   `ROLE_TO_SLOT`. A role known only at run time cannot be read: the Panel's three are listed in the test, the roles
+   `generic_worker` hires are the "unknown role runs on `work`" case. At the time of writing a read-only scan finds 37 roles
+   and none missing. The guide's scratch-copy check is done on a copy of the map (a test removes `verifier` and expects exactly
+   it to be reported). Not done: the Panel's members on `vote-b` / `vote-c` (the one-line change PV-11a describes); it would
+   give the plan vote three families too, but it changes the Panel's models and effort class, so it is your call.
+8. **Checks to run** (all yours): `python -m pytest tests/unit/test_pv12_committees.py tests/unit/test_role_coverage.py
+   tests/unit/test_pv09_private_worker_selectors.py tests/unit/test_pv11c_chains.py tests/unit/test_agent_extraction_table_builder.py
+   tests/unit/test_agent_note_table_builder.py tests/unit/test_eo_worker_pool.py tests/unit/test_no_legacy_keys.py
+   tests/integration/test_reviewer.py tests/integration/test_key_override.py tests/integration/test_security_scanner.py -q`;
+   then `ruff check .`; then the full suite, equal to baseline.

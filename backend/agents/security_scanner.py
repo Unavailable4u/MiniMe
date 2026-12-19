@@ -28,7 +28,7 @@ from dotenv import load_dotenv
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from agents.static_scan import run_static_scan
-from eo.quota_sentinel import get_quota_snapshot
+from eo.worker_pool import _select_workers as _select_workers_for_role
 # AGENT_CAPABILITIES deliberately NOT imported here at the top of the
 # file -- see the matching import at the BOTTOM of this file for why.
 from memory.bus import KEYS, read, write
@@ -41,24 +41,11 @@ load_dotenv()
 ROLE_TAG = "security_reviewer"
 
 
-def _eligible_pool() -> list:
-    return [key for key, info in AGENT_CAPABILITIES.items() if ROLE_TAG in info.get("natural_roles", [])]
-
-
 def _select_workers(worker_count: int, key_override=None) -> list:
-    """Panel-driven hires (key_override, a key name or a list of them) win
-    outright. Otherwise ranks the full eligible pool by today's live usage
-    and takes the `worker_count` least-used accounts."""
-    if key_override:
-        return key_override if isinstance(key_override, list) else [key_override]
-    pool = _eligible_pool()
-    if not pool:
-        raise RuntimeError("security_scanner: no accounts tagged 'security_reviewer' in AGENT_CAPABILITIES.")
-    snapshot = get_quota_snapshot()
-    ranked = sorted(pool, key=lambda k: (snapshot.get(k) or {}).get("pct") or 0.0)
-    # PV-09: exactly `worker_count` entries, cycling when there are fewer accounts than workers
-    # (the registry is now a view of the catalog, a handful of keys); the keys are hints (PD-11).
-    return [ranked[i % len(ranked)] for i in range(max(0, worker_count))]
+    """Thin wrapper over eo/worker_pool.py's shared selection (PV-12, the
+    private picker is gone): Panel-driven hires (key_override, a key name or a
+    list of them) win outright; otherwise exactly `worker_count` key hints."""
+    return _select_workers_for_role(ROLE_TAG, worker_count, key_override, agent_name=ROLE_TAG)
 
 
 SYSTEM_PROMPT = """You are a security auditor. You will be given one code
@@ -205,7 +192,7 @@ def run(session_id: str = None, path: str = None, expanded: bool = False,
 # module, regardless of which of the two a given process happens to
 # import first. Same reasoning as the matching bottom-of-file import in
 # agents/generic_worker.py.
-from eo.registry import AGENT_CAPABILITIES  # noqa: E402
+from eo.registry import AGENT_CAPABILITIES  # noqa: E402,F401
 
 if __name__ == "__main__":
     print(json.dumps(run(), indent=2))

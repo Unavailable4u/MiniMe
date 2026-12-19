@@ -105,7 +105,7 @@ def test_reviewer_none_uses_default_pool(mock_llm):
     setup_common_memory()
     reviewer.run_reviewer(key_override=None)
     used = {chain_primary(c) for c in _calls(mock_llm)}
-    assert used <= set(reviewer._eligible_pool()), used
+    assert used <= set(_wp_eligible_pool("verifier")), used
 
 def test_reviewer_single_override(mock_llm):
     mock_llm.mock.side_effect = _fake_generate_text

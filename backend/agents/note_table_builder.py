@@ -76,29 +76,17 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from agents.source_planner_lean import plan
 from eo.knowledge_graph import list_nodes
-from eo.quota_sentinel import get_quota_snapshot
-from eo.registry import AGENT_CAPABILITIES
+from eo.worker_pool import _select_workers as _select_workers_for_role
 from utils.llm_client import generate_text
 
 # The registry tag that makes an account eligible, and the catalog role.
 ROLE_TAG = "note_table_builder"
 
 
-def _eligible_pool() -> list:
-    return [key for key, info in AGENT_CAPABILITIES.items() if ROLE_TAG in info.get("natural_roles", [])]
-
-
 def _select_workers(worker_count: int) -> list:
-    pool = _eligible_pool()
-    if not pool:
-        raise RuntimeError(
-            "note_table_builder: no accounts tagged 'note_table_builder' in AGENT_CAPABILITIES."
-        )
-    snapshot = get_quota_snapshot()
-    ranked = sorted(pool, key=lambda k: (snapshot.get(k) or {}).get("pct") or 0.0)
-    # PV-09: exactly `worker_count` entries, cycling when there are fewer accounts than workers
-    # (the registry is now a view of the catalog, a handful of keys); the keys are hints (PD-11).
-    return [ranked[i % len(ranked)] for i in range(max(0, worker_count))]
+    """Thin wrapper over eo/worker_pool.py's shared selection (PV-12, the
+    private picker is gone): exactly `worker_count` key hints."""
+    return _select_workers_for_role(ROLE_TAG, worker_count, agent_name=ROLE_TAG)
 
 
 def _strip_fences(text: str) -> str:

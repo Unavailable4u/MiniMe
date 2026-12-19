@@ -4,7 +4,7 @@ tests/unit/test_agent_extraction_table_builder.py — Patch 7f-4d-2.
 Covers agents/extraction_table_builder.py: the MissingDependencyError
 raised when academic_search hasn't run, exact-ID dedup (DOI wins, title
 fallback, no fuzzy collapsing of distinct papers), the fairness-rotation
-worker pool (_eligible_pool / _select_workers, all three key_override
+worker pool (_select_workers over eo/worker_pool.py, all three key_override
 shapes), the per-paper extraction worker (JSON parse, fence stripping,
 the RuntimeError/JSONDecodeError/AttributeError -> null-fields-with-
 extraction_error degrade), and run()'s keyed-union re-assembly back into
@@ -12,12 +12,10 @@ the deduped input's original order regardless of thread completion
 order.
 
 generate_text is faked via the shared `mock_llm` fixture (bound-name
-import). AGENT_CAPABILITIES and get_quota_snapshot are both bound names
-in this module's own namespace (`from eo.registry import
-AGENT_CAPABILITIES`, `from eo.quota_sentinel import
-get_quota_snapshot`), so they're monkeypatched directly on the module,
-same as test_eo_worker_pool.py does for the identical pattern in
-eo/worker_pool.py. emit_event is monkeypatched directly too.
+import). Since PV-12 the module's _select_workers is a thin wrapper over
+eo/worker_pool.py, so the account pool is monkeypatched on eo.worker_pool
+(`AGENT_CAPABILITIES`), same as test_eo_worker_pool.py. emit_event is
+monkeypatched directly on this module.
 
 Concurrency itself isn't meaningfully testable through a mock (no real
 network latency to overlap) -- same position test_code_writers_pool.py
@@ -30,6 +28,7 @@ import json
 import pytest
 
 import agents.extraction_table_builder as etb
+from eo import worker_pool
 from eo.errors import MissingDependencyError
 
 
@@ -45,15 +44,14 @@ def _fake_emit_event(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _fixed_pool(monkeypatch):
-    """A deterministic 5-account pool with a flat (no-preference) quota
-    snapshot, so _select_workers()'s ranking is stable across runs
-    without depending on the real registry/quota_sentinel contents."""
+    """A deterministic 5-account pool (patched into eo.worker_pool, which does
+    the selection since PV-12), so _select_workers()'s order is stable across
+    runs without depending on the real registry contents."""
     pool = {
         f"FAKE_KEY_{i}": {"provider": "groq", "natural_roles": ["extraction_table_builder"]}
         for i in range(1, 6)
     }
-    monkeypatch.setattr(etb, "AGENT_CAPABILITIES", pool)
-    monkeypatch.setattr(etb, "get_quota_snapshot", dict)
+    monkeypatch.setattr(worker_pool, "AGENT_CAPABILITIES", pool)
     return pool
 
 
@@ -109,35 +107,30 @@ class TestPaperKey:
 
 
 # ---------------------------------------------------------------------------
-# 3. _eligible_pool() / _select_workers(): fairness rotation
+# 3. _select_workers(): the shared worker_pool rotation (PV-12)
 # ---------------------------------------------------------------------------
 class TestSelectWorkers:
     def test_eligible_pool_only_returns_tagged_accounts(self, _fixed_pool, monkeypatch):
         mixed = dict(_fixed_pool)
         mixed["OTHER_KEY"] = {"provider": "groq", "natural_roles": ["verifier"]}
-        monkeypatch.setattr(etb, "AGENT_CAPABILITIES", mixed)
-        assert "OTHER_KEY" not in etb._eligible_pool()
-        assert set(etb._eligible_pool()) == set(_fixed_pool.keys())
+        monkeypatch.setattr(worker_pool, "AGENT_CAPABILITIES", mixed)
+        assert "OTHER_KEY" not in worker_pool._eligible_pool(etb.ROLE_TAG)
+        assert set(worker_pool._eligible_pool(etb.ROLE_TAG)) == set(_fixed_pool.keys())
+        assert set(etb._select_workers(11)) == set(_fixed_pool.keys())
 
     def test_no_eligible_accounts_raises_runtime_error(self, monkeypatch):
-        monkeypatch.setattr(etb, "AGENT_CAPABILITIES", {})
+        monkeypatch.setattr(worker_pool, "AGENT_CAPABILITIES", {})
         with pytest.raises(RuntimeError, match="no accounts tagged"):
             etb._select_workers(5)
 
-    def test_ranks_by_ascending_quota_pct(self, monkeypatch):
-        snapshot = {
-            "FAKE_KEY_1": {"pct": 0.9}, "FAKE_KEY_2": {"pct": 0.1},
-            "FAKE_KEY_3": {"pct": 0.5}, "FAKE_KEY_4": {"pct": 0.3},
-            "FAKE_KEY_5": {"pct": 0.7},
-        }
-        monkeypatch.setattr(etb, "get_quota_snapshot", lambda: snapshot)
-        result = etb._select_workers(3)
-        assert result == ["FAKE_KEY_2", "FAKE_KEY_4", "FAKE_KEY_3"]
+    def test_unknown_accounts_keep_the_registry_order(self):
+        # nothing is ranked by quota any more (PV-10); accounts of no catalog pool keep their order
+        assert etb._select_workers(3) == ["FAKE_KEY_1", "FAKE_KEY_2", "FAKE_KEY_3"]
 
-    def test_missing_snapshot_entries_treated_as_zero_usage(self, monkeypatch):
-        monkeypatch.setattr(etb, "get_quota_snapshot", lambda: {"FAKE_KEY_3": {"pct": 0.5}})
-        result = etb._select_workers(5)
-        assert result[-1] == "FAKE_KEY_3"
+    def test_fewer_accounts_than_workers_cycles(self):
+        result = etb._select_workers(7)
+        assert len(result) == 7
+        assert result[5:] == ["FAKE_KEY_1", "FAKE_KEY_2"]
 
     def test_string_key_override_wraps_to_single_item_list(self):
         assert etb._select_workers(5, key_override="SOME_KEY") == ["SOME_KEY"]

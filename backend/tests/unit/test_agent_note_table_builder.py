@@ -16,18 +16,17 @@ field_names is empty, or when the workspace has neither topics nor any
 ingested nodes.
 
 Also covers the shared worker-pool helpers this module reuses from the
-extraction_table_builder.py shape: _eligible_pool()/_select_workers()
-(fairness rotation over eo/registry.py's AGENT_CAPABILITIES, ranked by
-eo/quota_sentinel.py's get_quota_snapshot()) and _extract_one_item()'s
+extraction_table_builder.py shape: _select_workers() (a wrapper over
+eo/worker_pool.py's shared rotation since PV-12; the pool is patched on
+eo.worker_pool) and _extract_one_item()'s
 JSON-parse / fence-strip / degrade-to-null-fields-with-extraction_error
 behavior on a bad or failing generate_text() call — same posture
 test_agent_extraction_table_builder.py already takes for its
 near-identical sibling.
 
 generate_text is faked via the shared `mock_llm` fixture (bound-name
-import). AGENT_CAPABILITIES, get_quota_snapshot, plan, and list_nodes
-are all bound names in this module's own namespace and are
-monkeypatched directly.
+import). plan and list_nodes are bound names in this module's own
+namespace and are monkeypatched directly.
 """
 import json
 from unittest.mock import MagicMock
@@ -35,6 +34,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import agents.note_table_builder as ntb
+from eo import worker_pool
 
 
 @pytest.fixture(autouse=True)
@@ -45,8 +45,7 @@ def _fixed_pool(monkeypatch):
         f"FAKE_KEY_{i}": {"provider": "groq", "natural_roles": ["note_table_builder"]}
         for i in range(1, 6)
     }
-    monkeypatch.setattr(ntb, "AGENT_CAPABILITIES", pool)
-    monkeypatch.setattr(ntb, "get_quota_snapshot", dict)
+    monkeypatch.setattr(worker_pool, "AGENT_CAPABILITIES", pool)
     return pool
 
 
@@ -283,35 +282,30 @@ class TestExtractOneItem:
 
 
 # ---------------------------------------------------------------------------
-# 5. _eligible_pool() / _select_workers(): fairness rotation
+# 5. _select_workers(): the shared worker_pool rotation (PV-12)
 # ---------------------------------------------------------------------------
 class TestSelectWorkers:
     def test_eligible_pool_only_returns_tagged_accounts(self, _fixed_pool, monkeypatch):
         mixed = dict(_fixed_pool)
         mixed["OTHER_KEY"] = {"provider": "groq", "natural_roles": ["verifier"]}
-        monkeypatch.setattr(ntb, "AGENT_CAPABILITIES", mixed)
-        assert "OTHER_KEY" not in ntb._eligible_pool()
-        assert set(ntb._eligible_pool()) == set(_fixed_pool.keys())
+        monkeypatch.setattr(worker_pool, "AGENT_CAPABILITIES", mixed)
+        assert "OTHER_KEY" not in worker_pool._eligible_pool(ntb.ROLE_TAG)
+        assert set(worker_pool._eligible_pool(ntb.ROLE_TAG)) == set(_fixed_pool.keys())
+        assert set(ntb._select_workers(11)) == set(_fixed_pool.keys())
 
     def test_no_eligible_accounts_raises_runtime_error(self, monkeypatch):
-        monkeypatch.setattr(ntb, "AGENT_CAPABILITIES", {})
+        monkeypatch.setattr(worker_pool, "AGENT_CAPABILITIES", {})
         with pytest.raises(RuntimeError, match="no accounts tagged"):
             ntb._select_workers(5)
 
-    def test_ranks_by_ascending_quota_pct(self, monkeypatch):
-        snapshot = {
-            "FAKE_KEY_1": {"pct": 0.9}, "FAKE_KEY_2": {"pct": 0.1},
-            "FAKE_KEY_3": {"pct": 0.5}, "FAKE_KEY_4": {"pct": 0.3},
-            "FAKE_KEY_5": {"pct": 0.7},
-        }
-        monkeypatch.setattr(ntb, "get_quota_snapshot", lambda: snapshot)
-        result = ntb._select_workers(3)
-        assert result == ["FAKE_KEY_2", "FAKE_KEY_4", "FAKE_KEY_3"]
+    def test_unknown_accounts_keep_the_registry_order(self):
+        # nothing is ranked by quota any more (PV-10); accounts of no catalog pool keep their order
+        assert ntb._select_workers(3) == ["FAKE_KEY_1", "FAKE_KEY_2", "FAKE_KEY_3"]
 
-    def test_missing_snapshot_entries_treated_as_zero_usage(self, monkeypatch):
-        monkeypatch.setattr(ntb, "get_quota_snapshot", lambda: {"FAKE_KEY_3": {"pct": 0.5}})
-        result = ntb._select_workers(5)
-        assert result[-1] == "FAKE_KEY_3"
+    def test_fewer_accounts_than_workers_cycles(self):
+        result = ntb._select_workers(7)
+        assert len(result) == 7
+        assert result[5:] == ["FAKE_KEY_1", "FAKE_KEY_2"]
 
 
 # ---------------------------------------------------------------------------

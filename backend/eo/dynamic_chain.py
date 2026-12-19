@@ -244,7 +244,13 @@ def build_fallback_chain_preferring(role: str, key_env, move_first: bool = True)
     chain = build_fallback_chain(role)
     if not key_env or not isinstance(key_env, str):
         return chain
-    slot = _catalog.slot_for_role(role)
+    return _prefer_key(chain, _catalog.slot_for_role(role), role, key_env, move_first)
+
+
+def _prefer_key(chain: list, slot: str, role: str, key_env: str, move_first: bool) -> list:
+    """The key-preference rule of build_fallback_chain_preferring (see its
+    docstring), on a chain already built from `slot`. Shared with
+    build_voter_chain so both apply exactly the same rule."""
     try:
         name = _catalog.resolve_legacy_key_env(key_env, slot=slot)
     except KeyError:
@@ -258,6 +264,40 @@ def build_fallback_chain_preferring(role: str, key_env, move_first: bool = True)
                 chain.insert(0, chain.pop(index))
             break
     return chain
+
+
+VOTE_SLOT_LETTERS = "abc"
+
+
+def vote_slot(voter_index: int) -> str:
+    """The catalog slot of voter `voter_index` (counting from 0): `vote-a`,
+    `vote-b`, `vote-c`, then `vote-a` again. The three slots start on three
+    different model families (gpt-oss-120b, Haiku, Gemini), so a committee of
+    two or more voters is never one model (PV-12)."""
+    return "vote-" + VOTE_SLOT_LETTERS[int(voter_index) % len(VOTE_SLOT_LETTERS)]
+
+
+def build_voter_chain(role: str, voter_index: int, key_env=None, move_first: bool = False) -> list:
+    """The chain of one voter of a committee (PV-12):
+    slot_chain(vote_slot(voter_index), role). It starts on the voter's own
+    model family and still ends with every other catalog model (the tail
+    rule), so a busy or failing first model is replaced, never skipped.
+
+    `role` only labels the effort class (ROLE_EFFORT_CLASS override, else the
+    heavy class of the vote slots); it does not choose the slot.
+
+    key_env: a worker's key is a PREFERENCE, exactly as in
+    build_fallback_chain_preferring: its model's step carries it. With
+    move_first=True (a caller's key_override) that model also goes first when
+    the voter's slot lists it, which gives up the family rotation on purpose:
+    the Panel chose that account. A missing or unknown name leaves the chain
+    as it is.
+    """
+    slot = vote_slot(voter_index)
+    chain = _catalog.slot_chain(slot, role)
+    if not key_env or not isinstance(key_env, str):
+        return chain
+    return _prefer_key(chain, slot, role, key_env, move_first)
 
 
 def _dynamic_max_chain_steps(quota_status: dict) -> int:

@@ -1,8 +1,10 @@
 """
 agents/reviewer.py — Reviewer Pool
 
-- 3 genuinely parallel workers (5 in Expert and Beast), each taking the
-  catalog's chain for the role "verifier" (eo/model_catalog.py ROLE_TO_SLOT).
+- 3 genuinely parallel workers (5 in Expert and Beast). Voter i takes the
+  catalog's chain of slot vote-a, vote-b or vote-c (i mod 3), so the first
+  choices are gpt-oss-120b, Haiku and Gemini in turn and every chain still ends
+  with every other model (PV-12; eo/dynamic_chain.py build_voter_chain).
   A worker's account is a key hint; a caller's key_override also moves that
   key's model to the front.
 - The independent review outputs are merged by review_aggregator.py
@@ -45,7 +47,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # defers the import the same way -- see e.g. agents/fixer_pool.py,
 # agents/mind_mapper.py, agents/source_manager.py.
 from agents.review_aggregator import aggregate_reviews
-from eo.quota_sentinel import get_quota_snapshot
+from eo.worker_pool import _select_workers as _select_workers_for_role
 # AGENT_CAPABILITIES deliberately NOT imported here at the top of the
 # file -- see the matching import at the BOTTOM of this file for why.
 from memory.bus import KEYS, read, write
@@ -61,21 +63,12 @@ load_dotenv()
 ROLE_TAG = "verifier"
 
 
-def _eligible_pool() -> list:
-    return [key for key, info in AGENT_CAPABILITIES.items() if ROLE_TAG in info.get("natural_roles", [])]
-
-
 def _select_workers(worker_count: int, key_override=None) -> list:
-    if key_override:
-        return key_override if isinstance(key_override, list) else [key_override]
-    pool = _eligible_pool()
-    if not pool:
-        raise RuntimeError("reviewer: no accounts tagged 'verifier' in AGENT_CAPABILITIES.")
-    snapshot = get_quota_snapshot()
-    ranked = sorted(pool, key=lambda k: (snapshot.get(k) or {}).get("pct") or 0.0)
-    # PV-09: exactly `worker_count` entries, cycling when there are fewer accounts than workers
-    # (the registry is now a view of the catalog, a handful of keys); the keys are hints (PD-11).
-    return [ranked[i % len(ranked)] for i in range(max(0, worker_count))]
+    """Thin wrapper over eo/worker_pool.py's shared selection (PV-12, the
+    private picker is gone): exactly `worker_count` key hints, or the Panel's
+    key_override outright. The keys are only hints (PD-11); each voter's MODEL
+    comes from its vote slot (see _run_one_worker)."""
+    return _select_workers_for_role(ROLE_TAG, worker_count, key_override, agent_name=ROLE_TAG)
 
 
 SYSTEM_PROMPT = """You are a strict code reviewer. You will be given JSON containing
@@ -128,8 +121,11 @@ def _run_one_worker(worker_index: int, key_env: str, user_prompt: str,
                payload={"label": f"Reviewer {worker_index}"})
     started = time.monotonic()
 
-    from eo.dynamic_chain import build_fallback_chain_preferring  # deferred: it imports eo.registry
-    chain = build_fallback_chain_preferring(ROLE_TAG, key_env, move_first=key_is_override)
+    # PV-12: voter i starts on the model family of slot vote-a/b/c (i mod 3), so a
+    # committee of two or more is never one model; the chain still ends with every
+    # other catalog model. A caller's key_override moves its model first instead.
+    from eo.dynamic_chain import build_voter_chain  # deferred: it imports eo.registry
+    chain = build_voter_chain(ROLE_TAG, worker_index - 1, key_env, move_first=key_is_override)
 
     try:
         raw = generate_text(SYSTEM_PROMPT + NEXT_TAG_INSTRUCTION, user_prompt, chain,
@@ -263,7 +259,7 @@ def run_reviewer(session_id: str = None, path: str = None, expanded: bool = Fals
 # always sees a fully-formed module, regardless of which of the two a
 # given process happens to import first. Same reasoning as the matching
 # bottom-of-file import in agents/generic_worker.py.
-from eo.registry import AGENT_CAPABILITIES  # noqa: E402
+from eo.registry import AGENT_CAPABILITIES  # noqa: E402,F401
 
 if __name__ == "__main__":
     notes = run_reviewer()
