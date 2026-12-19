@@ -985,52 +985,76 @@ def test_a_step_whose_key_is_not_set_is_skipped(monkeypatch, fake):
     assert run(a, req()).text == "from B"
 
 
-def test_a_cooling_down_key_is_skipped_without_a_request(monkeypatch, fake):
+@pytest.fixture
+def pool_balancer(monkeypatch):
+    """PV-14: the cooldown of a key is the key balancer's. Two keys of the groq-120b pool in the environment and a
+    balancer on a fake clock, so a key taken out of rotation is visible through llm_client._is_cooling_down()."""
+    from tests.unit.pool_testkit import FakeClock, clear_key_env
+    from utils import key_balancer as kb
+
+    clear_key_env(monkeypatch)
+    for name in (POOL_KEY_A, POOL_KEY_B):
+        monkeypatch.setenv(name, "x")
+    clock = FakeClock()
+    balancer = kb.KeyBalancer(kb.Settings(), clock=clock, wait=clock.wait)
+    kb.reset_balancer(balancer)
+    yield balancer
+    kb.reset_balancer()
+
+
+POOL_KEY_A = "PROD_GROQ_120B_KEY_1"
+POOL_KEY_B = "PROD_GROQ_120B_KEY_2"
+
+
+def test_a_cooling_down_key_is_skipped_without_a_request(monkeypatch, fake, pool_balancer):
     a_srv, b_srv = FakeProvider(), fake
     try:
         b_srv.push(text_reply("from B"))
-        llm_client._set_cooldown("groq", "KEY_A", NS(status_code=401))            # the 6h permanent-auth cooldown
-        a = _chain_adapter(monkeypatch, {"KEY_A": a_srv, "KEY_B": b_srv}, [step("KEY_A"), step("KEY_B")])
+        llm_client._set_cooldown("groq", POOL_KEY_A, NS(status_code=401))          # out of rotation, through the balancer
+        a = _chain_adapter(monkeypatch, {POOL_KEY_A: a_srv, POOL_KEY_B: b_srv}, [step(POOL_KEY_A), step(POOL_KEY_B)])
         assert run(a, req()).text == "from B"
         assert a_srv.requests == []
     finally:
         a_srv.close()
 
 
-def test_a_401_sets_the_long_cooldown_and_falls_through_to_the_next_step(monkeypatch, fake):
+def test_a_401_takes_the_key_out_of_rotation_and_falls_through_to_the_next_step(monkeypatch, fake, pool_balancer):
     a_srv = FakeProvider()
     try:
         a_srv.push(Error(401, {"error": {"message": "Invalid API Key"}}))
         fake.push(text_reply("from B"))
-        a = _chain_adapter(monkeypatch, {"KEY_A": a_srv, "KEY_B": fake}, [step("KEY_A"), step("KEY_B")])
+        a = _chain_adapter(monkeypatch, {POOL_KEY_A: a_srv, POOL_KEY_B: fake}, [step(POOL_KEY_A), step(POOL_KEY_B)])
         assert run(a, req()).text == "from B"
-        assert llm_client._is_cooling_down("groq", "KEY_A", "m1") is True            # key-wide
-        assert llm_client._is_cooling_down("groq", "KEY_B", "m1") is False
+        assert llm_client._is_cooling_down("groq", POOL_KEY_A, "m1") is True          # key-wide
+        assert llm_client._is_cooling_down("groq", POOL_KEY_B, "m1") is False
     finally:
         a_srv.close()
 
 
-def test_a_rate_limit_cools_that_key_and_model_only_and_falls_through(monkeypatch, fake):
+def test_a_rate_limit_falls_through_and_is_not_a_verdict_on_the_key(monkeypatch, fake, pool_balancer):
+    """PV-14: only an auth or billing failure takes a key out of rotation here. A 429 on a step that takes no pool
+    lease is not recorded by the adapter at all (the balancer holds a LEASED key out for the Retry-After when the
+    lease is released)."""
     a_srv = FakeProvider()
     try:
         a_srv.push(Error(429, {"error": {"message": "rate limit reached"}}, {"Retry-After": "30"}))
         fake.push(text_reply("from B"))
-        a = _chain_adapter(monkeypatch, {"KEY_A": a_srv, "KEY_B": fake}, [step("KEY_A", "m1"), step("KEY_B", "m1")])
+        a = _chain_adapter(monkeypatch, {POOL_KEY_A: a_srv, POOL_KEY_B: fake},
+                           [step(POOL_KEY_A, "m1"), step(POOL_KEY_B, "m1")])
         assert run(a, req()).text == "from B"
-        assert llm_client._is_cooling_down("groq", "KEY_A", "m1") is True
-        assert llm_client._is_cooling_down("groq", "KEY_A", "some-other-model") is False   # audit fix 2026-09-25
+        assert llm_client._is_cooling_down("groq", POOL_KEY_A, "m1") is False
     finally:
         a_srv.close()
 
 
-def test_transient_errors_fall_through_without_a_cooldown(monkeypatch, fake):
+def test_transient_errors_fall_through_without_a_cooldown(monkeypatch, fake, pool_balancer):
     a_srv = FakeProvider()
     try:
         a_srv.push(Error(503, {"error": {"message": "overloaded"}}))
         fake.push(text_reply("from B"))
-        a = _chain_adapter(monkeypatch, {"KEY_A": a_srv, "KEY_B": fake}, [step("KEY_A"), step("KEY_B")])
+        a = _chain_adapter(monkeypatch, {POOL_KEY_A: a_srv, POOL_KEY_B: fake}, [step(POOL_KEY_A), step(POOL_KEY_B)])
         assert run(a, req()).text == "from B"
-        assert llm_client._is_cooling_down("groq", "KEY_A", "m1") is False        # phase 3e: a blip is not a verdict
+        assert llm_client._is_cooling_down("groq", POOL_KEY_A, "m1") is False        # phase 3e: a blip is not a verdict
     finally:
         a_srv.close()
 
@@ -1094,20 +1118,19 @@ def test_every_step_failing_raises_the_last_error(monkeypatch, fake):
 
 def test_each_provider_name_maps_to_the_matching_llm_client_factory(monkeypatch):
     # the factories are looked up by name at call time, so a patched one is honoured and a renamed one is caught
-    assert oc.PROVIDER_FACTORIES == {"groq": "_get_groq", "mistral": "_get_mistral", "gemini": "_get_gemini",
-                                     "huggingface": "_get_huggingface", "openrouter": "_get_openrouter"}
+    assert oc.PROVIDER_FACTORIES == {"groq": "_get_groq", "gemini": "_get_gemini"}      # PV-14: the catalog's two OpenAI-shaped providers
     for name in oc.PROVIDER_FACTORIES.values():
         assert callable(getattr(llm_client, name))
 
 
 def test_real_factories_are_used_when_nothing_is_patched(monkeypatch):
-    monkeypatch.setenv("MISTRAL_API_KEY_SMOKE_TEST", "sk-not-real")
-    llm_client._client_cache.pop(("mistral", "MISTRAL_API_KEY_SMOKE_TEST", None), None)
-    a = oc.OpenAICompatAdapter.from_chain([{"provider": "mistral", "model": "mistral-medium-latest",
-                                            "key_env": "MISTRAL_API_KEY_SMOKE_TEST"}])
+    monkeypatch.setenv("PROD_GEMINI_KEY_SMOKE_TEST", "sk-not-real")
+    llm_client._client_cache.pop(("gemini", "PROD_GEMINI_KEY_SMOKE_TEST", None), None)
+    a = oc.OpenAICompatAdapter.from_chain([{"provider": "gemini", "model": "gemini-3.1-flash-lite",
+                                            "key_env": "PROD_GEMINI_KEY_SMOKE_TEST"}])
     client = a.endpoints[0].resolve_client()
-    assert str(client.base_url).startswith(llm_client.MISTRAL_BASE_URL)
-    llm_client._client_cache.pop(("mistral", "MISTRAL_API_KEY_SMOKE_TEST", None), None)
+    assert str(client.base_url).startswith(llm_client.GEMINI_BASE_URL)
+    llm_client._client_cache.pop(("gemini", "PROD_GEMINI_KEY_SMOKE_TEST", None), None)
 
 
 def test_unknown_provider_in_a_chain_is_a_loud_configuration_error():

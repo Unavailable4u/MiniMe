@@ -157,7 +157,7 @@ class TestCodePreview:
 # ---------------------------------------------------------------------------
 class TestChainSelection:
     def test_dynamic_chain_used_when_non_empty(self, fake_bus, mock_llm, monkeypatch):
-        custom_chain = [{"provider": "cloudflare", "model": "custom", "account_id_env": "A", "token_env": "T"}]
+        custom_chain = [{"provider": "groq", "model": "custom", "key_env": "PROD_GROQ_120B_KEY_1"}]
         fake_mod = type("M", (), {"build_fallback_chain": staticmethod(lambda role: custom_chain)})()
         monkeypatch.setitem(sys.modules, "eo.dynamic_chain", fake_mod)
         write(KEYS["submitted_code"], SUBMITTED_CODE)

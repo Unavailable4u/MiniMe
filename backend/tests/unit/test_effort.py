@@ -24,8 +24,6 @@ Run standalone:
 """
 import asyncio
 import itertools
-import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -33,6 +31,8 @@ import pytest
 
 from eo import model_catalog
 from eo import run_settings as rs
+from tests.unit.pool_testkit import pool_harness
+from utils import key_balancer as kb
 from utils import llm_client
 
 GPT_OSS_120B = "openai/gpt-oss-120b"
@@ -150,40 +150,22 @@ class _FakeAnthropicClient:
         return self.create_calls + self.stream_calls
 
 
-class _FakeBus:
-    def __init__(self):
-        self.store = {}
-
-    def read(self, key, default=None):
-        return self.store.get(key, default)
-
-    def write(self, key, value, ex=None):
-        self.store[key] = value
-
-
 @pytest.fixture
 def harness(monkeypatch):
-    """Fake bus / emitter, an always-open ledger gate, and one fake client per
-    provider handed out by the real getters' names."""
-    bus = _FakeBus()
-    monkeypatch.setattr(llm_client, "bus_read", bus.read)
-    monkeypatch.setattr(llm_client, "bus_write", bus.write)
-    monkeypatch.setattr(llm_client, "emit_event", lambda *a, **k: True)
-    monkeypatch.setattr(llm_client.rate_ledger, "can_proceed", lambda *a, **k: (True, 0.0))
-    # Background threads that sleep in a loop must keep the real sleep (see
-    # the same note in test_llm_client_anthropic.py); nothing here sleeps.
-    test_thread = threading.get_ident()
-    real_sleep = time.sleep
-    monkeypatch.setattr(llm_client.time, "sleep",
-                        lambda secs: None if threading.get_ident() == test_thread else real_sleep(secs))
-
+    """Fake bus / emitter, the pool keys of every provider in the environment, a
+    key balancer on a fake clock, the 5xx backoff sleep replaced by a recorder
+    (PV-14), and one fake client per provider handed out by the real getters'
+    names."""
+    base = pool_harness(monkeypatch)
     clients = {"groq": _FakeOpenAIClient(), "gemini": _FakeOpenAIClient(),
                "anthropic": _FakeAnthropicClient()}
     for provider, getter in (("groq", "_get_groq"), ("gemini", "_get_gemini"),
                              ("anthropic", "_get_anthropic")):
         monkeypatch.setattr(llm_client, getter,
                             lambda key_env, timeout=None, _p=provider: clients[_p])
-    return SimpleNamespace(clients=clients, bus=bus)
+    yield SimpleNamespace(clients=clients, bus=base.bus, clock=base.clock,
+                          balancer=base.balancer, sleeps=base.sleeps)
+    kb.reset_balancer()
 
 
 def _step(provider, **extra):
@@ -564,7 +546,9 @@ def test_a_fallback_step_gets_its_own_providers_value(harness):
              _step("anthropic", effort_class="light")]
     for step in chain:
         step["key_env"] = "UNSET"
-    # Make the first two steps fail transiently so the walker moves on.
+    # Make the first two steps fail transiently so the walker moves on. A 503
+    # is retried 3 times (the backoff sleep is a recorder in the harness)
+    # before the step is given up, and _boom raises on every attempt.
     from groq import APIStatusError
     import httpx
 
@@ -577,6 +561,7 @@ def test_a_fallback_step_gets_its_own_providers_value(harness):
     with rs.scope(None, "fast"):
         _generate(chain)
     assert harness.clients["anthropic"].kwargs[0]["output_config"] == {"effort": "low"}
+    assert harness.sleeps == [1.0, 2.0, 1.0, 2.0]       # 3 attempts per failing step: 1 s, 2 s
 
 
 def test_the_run_mode_reaches_a_worker_thread_through_the_session_id(harness):
@@ -710,22 +695,16 @@ def test_the_explicit_budget_is_capped_at_the_catalog_maximum():
         assert llm_client._max_tokens_for(provider, model_id, step) == cap
 
 
-def test_the_default_budget_gets_the_headroom_but_never_passes_the_quota_cap():
-    """Root Cause A: a default must not exceed the model's tpm minus the margin.
-    The headroom is added BEFORE that cap, so the cap still wins."""
-    base = llm_client._max_tokens_for("groq", GPT_OSS_120B, _step("groq"))
-    high = llm_client._max_tokens_for("groq", GPT_OSS_120B, {**_step("groq"), "effort": "high"})
-    tpm = llm_client.rate_ledger._tpm_limit_for("groq", GPT_OSS_120B)
-    assert high >= base
-    if tpm is not None:
-        assert high <= max(1, tpm - llm_client._MAX_TOKENS_SAFETY_MARGIN)
-    gemini_base = llm_client._max_tokens_for("gemini", GEMINI, _step("gemini"))
-    gemini_high = llm_client._max_tokens_for("gemini", GEMINI, {**_step("gemini"), "effort": "high"})
-    gemini_tpm = llm_client.rate_ledger._tpm_limit_for("gemini", GEMINI)
-    if gemini_tpm is None:
-        assert gemini_high == gemini_base + 6144
-    else:
-        assert gemini_base <= gemini_high <= max(1, gemini_tpm - llm_client._MAX_TOKENS_SAFETY_MARGIN)
+def test_the_default_budget_gets_the_headroom_but_never_passes_the_catalog_maximum():
+    """The headroom is added to the default budget, and the sum stays within the
+    catalog's max_output_tokens. (PV-14: the per-minute quota is no longer
+    applied here; the key balancer's pool budgets are, per call, in the engine.)"""
+    for provider, key, model_id in (("groq", "gpt-oss-120b", GPT_OSS_120B),
+                                    ("gemini", "gemini-3-1-flash-lite", GEMINI)):
+        cap = model_catalog.MODELS[key]["max_output_tokens"]
+        base = llm_client._max_tokens_for(provider, model_id, _step(provider))
+        high = llm_client._max_tokens_for(provider, model_id, {**_step(provider), "effort": "high"})
+        assert base <= high <= cap, provider
 
 
 def test_groq_min_and_gemini_minimal_cost_no_extra_budget():
@@ -743,8 +722,8 @@ def test_other_providers_ignore_an_effort_key_when_sizing_the_budget():
 @pytest.mark.parametrize("provider", ["groq", "gemini", "anthropic"])
 @pytest.mark.parametrize("mode", model_catalog.RUN_MODES)
 def test_the_budget_on_the_wire_follows_the_resolved_level(harness, provider, mode):
-    # 500 + the largest headroom stays under rate_ledger's per-minute clamp on
-    # Groq's gpt-oss, which generate_text() applies after this budget is sized.
+    # 500 + the largest headroom is far under the pool's per-minute budget
+    # (groq-120b: tpm 250000 x 0.7), so _fit_max_tokens_to_pool() leaves it alone.
     chain = [_step(provider, effort_class="heavy", max_tokens=500)]
     with rs.scope(None, mode):
         _generate(chain)

@@ -245,18 +245,17 @@ def test_excluding_accepts_odd_input_without_raising():
     assert [s["pool"] for s in chain if "key_env" not in s] == ["anthropic"]
 
 
-def test_a_cleared_step_can_still_be_run_by_the_old_engine():
-    """Until PV-14 the retry engine reads step["key_env"]: a cleared hint must give
-    back the pool's primary key through the catalog (and the input stays as it was)."""
+def test_a_cleared_step_is_run_from_its_pool_by_the_engine():
+    """PV-14: the retry engine leases a key from the step's pool and reads the
+    step's key_env only as a hint, so a cleared step (no key_env) runs from the
+    pool its catalog entry names; the input stays as it was."""
     from utils import llm_client
 
     cleared = dc.build_fallback_chain_excluding("report_writer", ["PROD_GROQ_120B_KEY_1"])[0]
+    snapshot = dict(cleared)
     assert "key_env" not in cleared
-    runnable = llm_client._step_with_key_hint(cleared)
-    assert runnable["key_env"] == "PROD_GROQ_120B_KEY_1"
-    assert "key_env" not in cleared                       # not mutated
-    assert llm_client._step_with_key_hint(runnable) is runnable   # a hinted step is untouched
-    assert llm_client._step_with_key_hint({"provider": "mystery", "model": "m"}) == {"provider": "mystery", "model": "m"}
+    assert llm_client._pool_for_step(cleared) == cleared["pool"]
+    assert cleared == snapshot                                # not mutated
 
 
 def test_concurrency_gate_identifies_a_cleared_step_by_its_pool_key():

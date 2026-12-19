@@ -15,7 +15,7 @@ just build minimal fake exception/response objects.
 """
 import pytest
 
-from utils.llm_errors import ErrorBucket, classify_error
+from utils.llm_errors import ErrorBucket, classify_error, is_billing_error
 
 
 class _FakeResponse:
@@ -139,3 +139,58 @@ def test_reads_status_code_from_explicit_response_when_exc_has_none():
     exc = Exception("boom")
     response = _FakeResponse(status_code=401, text="")
     assert classify_error(exc, response=response) == ErrorBucket.PERMANENT_AUTH
+
+
+# ---------------------------------------------------------------------
+# PV-14: is_billing_error() -- checked before classify_error().
+# ---------------------------------------------------------------------
+
+def test_402_is_a_billing_error():
+    assert is_billing_error(_FakeAPIStatusError("Payment Required", status_code=402))
+
+
+def test_anthropic_depleted_balance_400_is_a_billing_error_not_a_malformed_request_by_the_engine():
+    exc = _FakeAPIStatusError(
+        "Error code: 400 - {'type': 'error', 'error': {'type': 'invalid_request_error', "
+        "'message': 'Your credit balance is too low to access the Anthropic API. Please go to "
+        "Plans & Billing to upgrade or purchase credits.'}}",
+        status_code=400,
+    )
+    assert is_billing_error(exc)
+    # classify_error() alone still calls it malformed, which is exactly why the
+    # engine asks is_billing_error() first.
+    assert classify_error(exc) == ErrorBucket.MALFORMED_REQUEST
+
+
+def test_billing_wording_is_read_from_an_explicit_response():
+    exc = Exception("HTTP 400")
+    response = _FakeResponse(status_code=400, text='{"error": {"type": "billing_error"}}')
+    assert is_billing_error(exc, response=response)
+
+
+@pytest.mark.parametrize("message", [
+    "insufficient credit on this account",
+    "payment required to continue",
+])
+def test_other_billing_wordings_are_billing_errors(message):
+    assert is_billing_error(_FakeAPIStatusError(message, status_code=400))
+
+
+def test_geminis_ordinary_429_is_not_a_billing_error():
+    exc = _FakeAPIStatusError(
+        "You exceeded your current quota, please check your plan and billing details.",
+        status_code=429,
+    )
+    assert not is_billing_error(exc)
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 529])
+def test_a_5xx_is_never_a_billing_error_even_if_the_body_mentions_credits(status):
+    exc = _FakeAPIStatusError("upstream said: credit balance is too low", status_code=status)
+    assert not is_billing_error(exc)
+
+
+def test_plain_errors_are_not_billing_errors():
+    assert not is_billing_error(_FakeAPIStatusError("Too Many Requests", status_code=429))
+    assert not is_billing_error(_FakeAPIStatusError("Invalid API Key", status_code=401))
+    assert not is_billing_error(Exception("boom"))

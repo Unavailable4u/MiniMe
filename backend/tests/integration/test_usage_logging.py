@@ -36,9 +36,23 @@ from datetime import date
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import pytest
+
+from tests.unit.pool_testkit import use_pool_keys
+from utils import key_balancer as kb
 from utils import llm_client
 
 TODAY = date.today().isoformat()
+KEY = "PROD_GROQ_120B_KEY_1"      # the key variable the groq-120b pool leases in the end-to-end tests below
+
+
+@pytest.fixture
+def pool_keys(monkeypatch):
+    """PV-14: generate_text() leases its key from the step's pool, so the pool's key is set in the
+    environment (placeholder value) and the balancer runs on a fake clock."""
+    use_pool_keys(monkeypatch, pools=("groq-120b",))
+    yield
+    kb.reset_balancer()
 
 
 class _FakeBus:
@@ -276,7 +290,7 @@ def _make_fake_client(content, total_tokens):
     return _FakeClient()
 
 
-def test_generate_text_logs_usage_after_mocked_chat_completion(monkeypatch):
+def test_generate_text_logs_usage_after_mocked_chat_completion(monkeypatch, pool_keys):
     fake_bus, fake_emitter = _patch_bus_and_emitter(monkeypatch)
     monkeypatch.setattr(
         llm_client, "_get_groq",
@@ -286,14 +300,14 @@ def test_generate_text_logs_usage_after_mocked_chat_completion(monkeypatch):
     # llama-3.3-70b-versatile decommissioned by Groq; migrated to
     # openai/gpt-oss-120b (this test only asserts the chain step's model
     # string passes through unchanged, so any live Groq model works here).
-    chain = [{"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY"}]
+    chain = [{"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": KEY}]
     result = llm_client.generate_text(
         "system prompt", "user content", chain,
         agent_name="Test Agent", session_id="sess_xyz", tier=1,
     )
 
     assert result == "hello world"
-    key = f"usage:groq:GROQ_API_KEY:{TODAY}"
+    key = f"usage:groq:{KEY}:{TODAY}"
     # quota-reality fix, §1: generate_text() now forwards the chain step's
     # `model` through to log_usage(), which stores it on the daily record
     # (record["model"]) so get_quota_snapshot() can resolve per-model
@@ -304,7 +318,7 @@ def test_generate_text_logs_usage_after_mocked_chat_completion(monkeypatch):
     assert fake_emitter.calls[0]["payload"]["tokens_used_today"] == 321
 
 
-def test_generate_text_logs_zero_tokens_when_usage_object_missing(monkeypatch):
+def test_generate_text_logs_zero_tokens_when_usage_object_missing(monkeypatch, pool_keys):
     """Rare for groq/openrouter in practice, but generate_text()'s
     own getattr(response, "usage", None) fallback must hold either way --
     same "request-only logging" contract as the Cloudflare-missing-usage
@@ -329,10 +343,10 @@ def test_generate_text_logs_zero_tokens_when_usage_object_missing(monkeypatch):
     # llama-3.3-70b-versatile decommissioned by Groq; migrated to
     # openai/gpt-oss-120b (same passthrough-only reasoning as the test
     # above).
-    chain = [{"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY"}]
+    chain = [{"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": KEY}]
     llm_client.generate_text("sys", "user", chain, agent_name="Test Agent")
 
-    key = f"usage:groq:GROQ_API_KEY:{TODAY}"
+    key = f"usage:groq:{KEY}:{TODAY}"
     assert fake_bus.store[key] == {
         "requests": 1, "tokens": 0, "model": "openai/gpt-oss-120b",
     }

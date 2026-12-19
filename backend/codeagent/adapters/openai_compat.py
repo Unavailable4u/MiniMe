@@ -53,11 +53,11 @@ KEY SELECTION AND COOLDOWNS (reused from utils/llm_client.py, imported read-only
   * A chain step is {"provider", "model", "key_env", optional "timeout"}, the shape every CHAIN in the repo uses.
     For each stream() the steps are tried in order. A step is skipped, without a request, when its key is cooling
     down (llm_client._is_cooling_down(provider, key_env, model)) or its environment variable is unset (the
-    per-provider factory, _get_groq / _get_mistral / _get_gemini / _get_huggingface / _get_openrouter, returns None).
+    per-provider factory, _get_groq / _get_gemini, returns None).
   * On a failure BEFORE any output was delivered, the policy mirrors llm_client._handle_transient_error:
-        PERMANENT_AUTH        _set_cooldown (the 6 h key-wide cooldown), next step
-        RATE_LIMIT_WINDOW     per-(key, model) cooldown for the provider's retry-after, clamped to the same
-                              LLM_RATE_LIMIT_COOLDOWN_MIN/MAX bounds (or the zero-quota duration), next step
+        PERMANENT_AUTH        _set_cooldown (takes the key out of rotation through the key balancer), next step
+        RATE_LIMIT_WINDOW     next step; the balancer blocks the key for the provider's Retry-After itself when
+                              the lease is released (PV-14: no cooldown is written here any more)
         TRANSIENT_NETWORK     next step, no cooldown (a blip is not a verdict on the key; phase 3e)
         MALFORMED_REQUEST     raise: our payload is wrong (or the model wrote a bad call); the next provider would
         CONTEXT_LENGTH_EXCEEDED  fail the same way. Trimming is the context assembler's job (S08), not this adapter's.
@@ -111,7 +111,7 @@ from codeagent.model_adapter import (
     Usage,
 )
 from utils import key_balancer
-from utils.llm_errors import ErrorBucket, is_zero_quota
+from utils.llm_errors import ErrorBucket
 
 log = logging.getLogger("codeagent.adapter")
 
@@ -119,10 +119,7 @@ log = logging.getLogger("codeagent.adapter")
 # time, so the factories stay llm_client's (no copy) and a renamed one fails a test instead of silently going stale.
 PROVIDER_FACTORIES = {
     "groq": "_get_groq",
-    "mistral": "_get_mistral",
     "gemini": "_get_gemini",
-    "huggingface": "_get_huggingface",
-    "openrouter": "_get_openrouter",
 }
 
 # Buckets for which the next provider would fail exactly like this one (llm_errors.py recovery table).
@@ -654,20 +651,13 @@ class Endpoint:
             return False
 
     def note_failure(self, exc: BaseException, bucket: ErrorBucket) -> None:
-        """Cooldown policy, mirroring llm_client._handle_transient_error. Never raises."""
+        """Only an auth or billing failure takes the key out of rotation (through llm_client._set_cooldown, i.e.
+        the key balancer); a rate limit is the balancer's job at lease release. Never raises."""
         if not self.key_env:
             return
         try:
-            llm = _llm_client()
             if bucket is ErrorBucket.PERMANENT_AUTH:
-                llm._set_cooldown(self.provider, self.key_env, exc)
-            elif bucket is ErrorBucket.RATE_LIMIT_WINDOW:
-                if is_zero_quota(exc):
-                    seconds = llm._ZERO_QUOTA_COOLDOWN_SECONDS
-                else:
-                    seconds = max(llm._RATE_LIMIT_COOLDOWN_MIN_SECONDS,
-                                  min(float(llm._retry_after_seconds(exc)), llm._RATE_LIMIT_COOLDOWN_MAX_SECONDS))
-                llm._set_ledger_cooldown(self.provider, llm._model_cooldown_id(self.key_env, self.model), seconds)
+                _llm_client()._set_cooldown(self.provider, self.key_env, exc)
         except Exception as e:                               # noqa: BLE001 -- bookkeeping must never fail a call
             log.warning("cooldown bookkeeping failed (non-fatal): %s", type(e).__name__)
 
@@ -697,7 +687,7 @@ class OpenAICompatAdapter(ModelAdapter):
     def from_chain(cls, chain: Sequence[Mapping[str, Any]], *, salvage_text_calls: bool = True) -> "OpenAICompatAdapter":
         """From CHAIN steps ({"provider", "model", "key_env", optional "timeout", optional "pool"}), in order of
         preference. A step with a catalog `pool` is leased from the key balancer (PV-13). A
-        provider that is not OpenAI-compatible (cloudflare) is a configuration error, not a silent skip."""
+        provider that this adapter does not serve (anything but groq and gemini) is a configuration error, not a silent skip."""
         eps = []
         for s in chain:
             provider = s.get("provider")

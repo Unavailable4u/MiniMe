@@ -7,12 +7,25 @@ client, fake bus/emitter); only the ledger's own commit() is intercepted.
 """
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
+
 from eo import usage_context, usage_ledger
 from tests.integration.test_usage_logging import (
     _FakeChatResponse, _FakeRawResponse, _make_fake_client, _patch_bus_and_emitter)
+from tests.unit.pool_testkit import use_pool_keys
+from utils import key_balancer as kb
 from utils import llm_client
 
-CHAIN = [{"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY"}]
+CHAIN = [{"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "PROD_GROQ_120B_KEY_1"}]
+
+
+@pytest.fixture(autouse=True)
+def _pool_keys(monkeypatch):
+    """PV-14: generate_text() leases its key from the step's pool: the pool's key is set in the environment
+    (placeholder value) and the balancer runs on a fake clock."""
+    use_pool_keys(monkeypatch, pools=("groq-120b",))
+    yield
+    kb.reset_balancer()
 
 
 class _RealisticUsage:
