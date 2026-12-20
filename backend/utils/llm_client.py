@@ -71,7 +71,6 @@ import asyncio
 import dataclasses
 import json
 import logging
-import os
 import random
 import re
 import sys
@@ -132,130 +131,11 @@ from utils.llm_errors import ErrorBucket, classify_error, is_billing_error, is_z
 # either module are greppable together.
 _trace_logger = logging.getLogger("eo.tracing")
 
-# Quota-reality fix, §1 — replaces the old flat per-provider dict. Three
-# separate bugs that one flat number hid:
-#   1a. get_quota_snapshot() was comparing TOKEN usage against a number
-#       documented (and used below) as a REQUEST-per-day ceiling.
-#   1b. One number per provider can't represent reality -- every model
-#       has its own RPM/RPD/TPM/TPD, and this repo mixes several models
-#       per provider.
-#   1c. The old numbers (14400 for groq/cerebras) were never right for
-#       the models actually in use -- llama-3.3-70b-versatile (now
-#       decommissioned by Groq; replaced by openai/gpt-oss-120b and
-#       qwen/qwen3.6-27b below) had a real RPD of 1,000, not 14,400
-#       (that figure belongs to llama-3.1-8b-instant, which nothing
-#       here calls).
-# Per-model, per-provider now. get_quota_snapshot() resolves which model
-# a given key_id actually used today (from the usage record itself, or a
-# fallback) and looks up QUOTA_CONFIG[provider][model] -- see
-# eo/quota_sentinel.py.
-QUOTA_CONFIG = {
-    "groq": {
-        # confirmed against the account's Free Plan Limits page, 2026-07-30
-        "llama-3.3-70b-versatile": {"rpm": 30, "rpd": 1000,  "tpm": 12000, "tpd": 100000},
-        "llama-3.1-8b-instant":    {"rpm": 30, "rpd": 14400, "tpm": 6000,  "tpd": 500000},
-        "qwen/qwen3.6-27b":        {"rpm": 30, "rpd": 1000,  "tpm": 8000,  "tpd": 200000},
-        "openai/gpt-oss-120b":     {"rpm": 30, "rpd": 1000,  "tpm": 8000,  "tpd": 200000},
-        # Bug fix (2026-09-13, SGA-latency audit #2): openai/gpt-oss-20b
-        # was completely absent from QUOTA_CONFIG despite eo/sga.py now
-        # using it as SGA's PRIMARY model (promoted for its ~2x Groq
-        # throughput over gpt-oss-120b/qwen3.6-27b) -- same failure mode
-        # already fixed once below for gpt-oss-safeguard-20b: with no
-        # entry here, quota reporting has nothing to show for it.
-        #
-        # UNVERIFIED PLACEHOLDER, not a confirmed figure -- unlike the
-        # entries above (each individually checked against this
-        # account's Free Plan Limits page on 2026-07-30), this reuses
-        # gpt-oss-120b's confirmed numbers as a same-tier stand-in
-        # (mirroring how gpt-oss-safeguard-20b's entry below was added),
-        # since gpt-oss-20b's actual free-tier ceiling for THIS account
-        # hasn't been checked. Being a smaller/cheaper model, its real
-        # limit may well be higher (undercounting here just means
-        # sending fewer requests than necessary, fails safe) -- but
-        # confirm against the dashboard and correct this before
-        # trusting it as a real ceiling.
-        "openai/gpt-oss-20b":      {"rpm": 30, "rpd": 1000,  "tpm": 8000,  "tpd": 200000},
-        # Root-cause audit fix (2026-08-27): this model was completely
-        # absent from QUOTA_CONFIG. Same figures as the account's Free Plan
-        # Limits page, 2026-07-30 confirmation that covered the other groq
-        # entries above.
-        "openai/gpt-oss-safeguard-20b": {"rpm": 30, "rpd": 1000, "tpm": 8000, "tpd": 200000},
-        # "qwen/qwen3-32b" deliberately absent -- not in the current live
-        # model list at all (see the reality guide §3). Don't add a number
-        # for a model that may already be 404ing.
-    },
-    "gemini": {
-        # confirmed against Google AI Studio > Rate Limit page, 2026-07-30.
-        # gemini-2.5-pro / gemini-3.1-pro deliberately absent -- 0/0 on the
-        # free tier (paid-only). Never wire either into a free-tier key's
-        # chain; it will fail every time, not just on exhaustion.
-        "gemini-3.6-flash":      {"rpm": 5,  "rpd": 20,    "tpm": 250000},
-        "gemini-3.1-flash-lite": {"rpm": 15, "rpd": 500,   "tpm": 250000},
-        "gemini-3.5-flash-lite": {"rpm": 15, "rpd": 500,   "tpm": 250000},
-        "gemma-4-31b":           {"rpm": 30, "rpd": 14400, "tpm": 16000},
-        # NOTE: same model family as the "gemma-4-31b" name used
-        # elsewhere, different provider/base_url -- verify the exact
-        # model id string Gemini's OpenAI-compat layer expects before
-        # wiring it into a CHAIN.
-    },
-    "mistral": {
-        # confirmed against admin.mistral.ai > Limits, 2026-07-30. Mistral
-        # publishes RPS/TPM, not RPD -- no daily figure to put here
-        # honestly, so "rpd" is deliberately absent for both entries
-        # below; get_quota_snapshot() treats a missing "rpd" as "no
-        # verified daily number" the same way a missing provider does.
-        "mistral-large-latest":  {"rps": 0.07, "tpm": 250000},   # ~ mistral-large-2512
-        "mistral-medium-latest": {"rps": 0.83, "tpm": 25000},
-    },
-    "cloudflare": {
-        # confirmed via dash.cloudflare.com > AI > Workers AI > Usage,
-        # 2026-07-30: "Daily usage (resets at 00:00 UTC) - Neurons used
-        # today: 0/10k". The unit is neurons, not requests/tokens. PV-14: the
-        # Cloudflare call path is gone; these rows are kept as DATA only
-        # (eo/quota_sentinel.py still reads them until PV-15), with the
-        # per-token neuron rates confirmed against Cloudflare's published
-        # Workers AI pricing table on 2026-08-26.
-        "@cf/meta/llama-3.3-70b-instruct-fp8-fast": {
-            "neurons_rpd": 10000,
-            "neurons_per_m_input_tokens": 26668,
-            "neurons_per_m_output_tokens": 204805,
-        },
-        # The 10k/day neuron ceiling is account-wide, not per model; the
-        # per-token rates below are this model's own (un-quantized 8b, so
-        # do not infer them from the fp8 70b row above).
-        "@cf/meta/llama-3.1-8b-instruct": {
-            "neurons_rpd": 10000,
-            "neurons_per_m_input_tokens": 25608,
-            "neurons_per_m_output_tokens": 75147,
-        },
-    },
-    # "github" -- retiring/retired, see the reality guide §4. Left out of
-    # this rewrite deliberately rather than given a fresh per-model
-    # number now.
-    # "huggingface" (chat, via the router) was never a request-count product:
-    # it is a monthly CREDIT pool, so a rpm/rpd/tpm figure would be a unit
-    # fabrication. The string sentinel (instead of a dict of models) means
-    # "deliberately unmetered", which eo/quota_sentinel.py special-cases.
-    # Retired by PV-14; the row stays as data until PV-15.
-    "huggingface": "unmetered_credit_pool",
-    "openrouter": {
-        # OR-1b. No "tpm"/"tpd" here, deliberately: OpenRouter's free tier is
-        # a REQUEST count ceiling and it sends no x-ratelimit-* headers, so a
-        # token figure would be fabricated. rpm=20, rpd=50 are OpenRouter's
-        # published per-key free-tier limits as of 2026-08-23 (the daily
-        # figure rises to 1000 after a one-time credit purchase). Retired by
-        # PV-14; the row stays as data until PV-15.
-        "openrouter/free": {"rpm": 20, "rpd": 50},
-    },
-}
-
 # Quota-reality fix, §4 (2026-07-30): GitHub Models retired in full.
 # PV-14 retires Mistral, HuggingFace (router), OpenRouter and Cloudflare
 # Workers AI the same way: their base URLs, client getters and call paths are
-# gone from this module, and QUOTA_CONFIG above keeps their old rows only
-# because eo/quota_sentinel.py and the rate-ledger module still read it
-# (PV-15 removes both). The three providers left are Groq, Gemini and
-# Anthropic.
+# gone from this module (and QUOTA_CONFIG with them, in PV-15). The three
+# providers left are Groq, Gemini and Anthropic.
 
 # Gemini's OpenAI-compatibility layer: a normal OpenAI client pointed at
 # GEMINI_BASE_URL, so no new SDK dependency and no new branch in _call_step()
@@ -339,8 +219,8 @@ class ChainExhaustedError(RuntimeError):
     part of this module's public surface, not an internal implementation
     detail."""
 
-# Fix B (reliability guide, §3 "Fix B"): quota tracking (QUOTA_CONFIG /
-# eo/quota_sentinel.py) only ever answered "how many tokens has this
+# Fix B (reliability guide, §3 "Fix B"): the old quota tracking (QUOTA_CONFIG,
+# deleted in PV-15, and eo/quota_sentinel.py) only ever answered "how many tokens has this
 # account used TODAY" -- it had no concept of a provider's own
 # retry-after signal (e.g. Groq's 429 body: "Please try again in
 # 8m5.568s"), so a short-lived per-minute/per-hour cooldown looked
@@ -1692,8 +1572,8 @@ def log_usage(provider: str, key_id: str, tokens, session_id: str = None, tier=N
 
     Quota-reality fix, §1: `model` (optional) is stored on the daily
     record as `record["model"]` -- the actual model string this call
-    used, so get_quota_snapshot() can look up QUOTA_CONFIG[provider][model]
-    instead of guessing which model an account is on. Overwrites the
+    used (kept as a record of the last model a key served; PV-15 deleted the
+    QUOTA_CONFIG lookup that read it). Overwrites the
     previous value on each call (a key_id can call more than one model in
     a day -- e.g. performance_reviewer.py's two-model chain on one
     Gemini key -- so this reflects the most recent call, not a running
@@ -1792,20 +1672,10 @@ def log_usage(provider: str, key_id: str, tokens, session_id: str = None, tier=N
                 "provider": provider,
                 "key_id": key_id,
                 "tokens_used_today": current["tokens"],
-                # FIX (quota-reality, §1): QUOTA_CONFIG is now per-model, not
-                # a flat per-provider number -- QUOTA_CONFIG.get(provider)
-                # alone would return a dict here, not an int, and silently
-                # break every consumer doing arithmetic on it (see
-                # TokenUsageTab.jsx's live-session panel). Resolve via the
-                # model this call actually used; None when it isn't known
-                # or that model has no verified daily figure (e.g. mistral).
-                # NOTE: this field is still compared against TOKEN usage in
-                # TokenUsageTab.jsx's live-session panel (SessionContext.jsx/
-                # the bottom "keys" section) -- the same tokens-vs-requests
-                # unit mismatch §1a fixed for get_quota_snapshot() exists
-                # here too, just not fixed as part of this patch. Flagging
-                # for a follow-up rather than expanding this one.
-                "daily_limit": QUOTA_CONFIG.get(provider, {}).get(model, {}).get("rpd") if model else None,
+                # PV-15: there is no free-tier daily ceiling any more (QUOTA_CONFIG is
+                # deleted). The field stays in the payload, always None, because
+                # TokenUsageTab.jsx reads it and treats a missing figure as "no limit".
+                "daily_limit": None,
                 "requests_used_today": current["requests"],
                 "tier": tier,
                 "path": path,
@@ -1881,8 +1751,7 @@ def _log_usage(provider: str, key_id: str, usage, session_id: str, tier, path, a
 
 # $ per 1,000,000 tokens, input vs. output priced separately, keyed by the
 # same (provider, model) strings this module's own CHAIN definitions use.
-# Hardcoded on purpose, same posture as QUOTA_CONFIG elsewhere in this
-# codebase: a verified figure or nothing, never a guess. Source each number
+# Hardcoded on purpose: a verified figure or nothing, never a guess. Source each number
 # from the provider's own current pricing page before trusting it, and
 # re-check whenever a chain is repointed at a different model -- this table
 # does NOT update itself, and a stale entry silently under/over-states real

@@ -903,10 +903,11 @@ def _default_wait_line():
     raise AssertionError("no _default_wait")
 
 
-def test_only_the_code_agent_and_the_llm_client_import_the_balancer():
+def test_only_the_expected_modules_import_the_balancer():
     """PV-13 wired the balancer into the code agent (codeagent/adapters/openai_compat.py, `stream_leased`, which
-    anthropic_native.py reuses). PV-14 wired the rest of the call path: utils/llm_client.py is the second and last
-    importer."""
+    anthropic_native.py reuses). PV-14 wired the rest of the call path (utils/llm_client.py). PV-15 added the two
+    read-only callers of `is_blocked`: eo/panel.py (_is_cooling_down) and eo/quota_sentinel.py (the snapshot's
+    `cooling_down`). Nothing else may take a lease or read balancer state."""
     importers = []
     for path in sorted(BACKEND.rglob("*.py")):
         rel = path.relative_to(BACKEND)
@@ -920,4 +921,9 @@ def test_only_the_code_agent_and_the_llm_client_import_the_balancer():
             continue
         if {"utils.key_balancer", "key_balancer"} & names:
             importers.append(rel.as_posix())
-    assert importers == ["codeagent/adapters/openai_compat.py", "utils/llm_client.py"]
+    assert importers == [
+        "codeagent/adapters/openai_compat.py",
+        "eo/panel.py",
+        "eo/quota_sentinel.py",
+        "utils/llm_client.py",
+    ]

@@ -258,15 +258,6 @@ def test_a_cleared_step_is_run_from_its_pool_by_the_engine():
     assert cleared == snapshot                                # not mutated
 
 
-def test_concurrency_gate_identifies_a_cleared_step_by_its_pool_key():
-    from eo import concurrency_gate
-
-    cleared = dc.build_fallback_chain_excluding("report_writer", ["PROD_GROQ_120B_KEY_1"])[0]
-    assert concurrency_gate._candidate_identity(cleared) == ("groq", "PROD_GROQ_120B_KEY_1", "openai/gpt-oss-120b")
-    hinted = dc.build_fallback_chain("report_writer")[0]
-    assert concurrency_gate._candidate_identity(hinted) == ("groq", "PROD_GROQ_120B_KEY_1", "openai/gpt-oss-120b")
-
-
 # ---------------------------------------------------------------------------
 # chain_step_for
 # ---------------------------------------------------------------------------

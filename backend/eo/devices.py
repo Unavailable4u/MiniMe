@@ -110,8 +110,9 @@ RATE LIMITS (module constants; counters live in Redis, fixed per key)
                       with 8 characters from a 20-letter alphabet, a 10
                       minute lifetime and one lock per account that is not
                       a meaningful gain for a guesser.
-  Redis trouble       fails closed (503), unlike utils/rate_ledger.py,
-                      which fails open because it only paces LLM calls.
+  Redis trouble       fails closed (503), unlike the LLM key balancer
+                      (utils/key_balancer.py), which fails open because it
+                      only paces LLM calls.
 Redis is used directly (like api/stream_tickets.py), not through
 memory.bus's namespaced read/write, because a counter must be shared by
 every request regardless of the app slug in scope.

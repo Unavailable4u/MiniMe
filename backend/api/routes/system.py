@@ -23,7 +23,6 @@ from api.deps import require_auth
 from eo import agent_task_pool, chat_page_cache, conversation_memory, db, laya_routing, sga, tool_budget  # NEW — sga: perf audit follow-up (#1); tool_budget: perf audit follow-up (#6); conversation_memory: perf audit follow-up (#3b); laya_routing: Laya migration Tier 3
 from eo.quota_sentinel import (
     get_quota_snapshot,
-    get_rate_window_snapshot,
     get_usage_history,
     get_usage_history_scoped,
 )
@@ -244,16 +243,12 @@ def ledger_event_stats():
 
 @router.get("/api/quota", dependencies=[Depends(require_auth)])
 def quota():
-    # Phase 8a — today's daily-quota figures (existing) plus a
-    # `rate_windows` section keyed by the same agent_key, giving the
-    # dashboard the live minute/daily headroom state from rate_ledger.py
-    # (token-based providers and OpenRouter-style request-based
-    # providers both covered, per get_rate_window_snapshot()'s
-    # docstring) alongside the once-a-day usage figures already here.
-    return {
-        **get_quota_snapshot(),
-        "rate_windows": get_rate_window_snapshot(),
-    }
+    # PV-15: today's request counts per configured key (and the Perplexity key).
+    # There is no free-tier ceiling any more, so `quota` and `pct` are None and
+    # `unmetered` is True. The old `rate_windows` section (live minute/daily
+    # headroom from the retired rate ledger) is gone; PV-16 reworks this route
+    # and the Token Usage tab.
+    return get_quota_snapshot()
 
 
 @router.get("/api/usage/history", dependencies=[Depends(require_auth)])

@@ -171,7 +171,7 @@ def test_no_retired_key_name_is_an_account_any_more(env):
 # ---------------------------------------------------------------------------
 
 def test_refresh_updates_the_same_dict_in_place(env):
-    """eo.panel, eo.dynamic_chain and others bind `AGENT_CAPABILITIES` at import
+    """eo.panel and others bind `AGENT_CAPABILITIES` at import
     time, so a refresh must change the object they hold, not replace it."""
     import eo.panel
     import eo.dynamic_chain
@@ -181,7 +181,6 @@ def test_refresh_updates_the_same_dict_in_place(env):
     assert registry.AGENT_CAPABILITIES is held
     assert returned is held
     assert eo.panel.AGENT_CAPABILITIES is held
-    assert eo.dynamic_chain.AGENT_CAPABILITIES is held
     assert "PROD_GEMINI_KEY_2" in eo.panel.AGENT_CAPABILITIES
 
 

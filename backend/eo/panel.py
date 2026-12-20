@@ -430,8 +430,8 @@ def _get_or_write_role_prompt(role_name: str, task_text: str, session_id: str = 
 def _usage_fraction(key_env: str, quota_status: dict) -> float:
     """0.0-1.0+ fraction of this account's estimated daily quota already
     used, read directly from get_quota_snapshot()'s own {"pct": ...}
-    field. Missing usage data, an unknown key, or a provider with no
-    verified QUOTA_CONFIG entry (cloudflare, mistral) all read as 0.0 —
+    field. Since PV-15 `pct` is always None (no free-tier quota), so this
+    always reads 0.0, as it does for missing usage data or an unknown key —
     fail toward "treat it as available" rather than toward excluding an
     account we simply have no data on yet."""
     if not quota_status:
@@ -439,26 +439,25 @@ def _usage_fraction(key_env: str, quota_status: dict) -> float:
     return quota_status.get(key_env, {}).get("pct") or 0.0
 
 
-def _is_cooling_down(key_env: str, quota_status: dict) -> bool:
-    """Fix B (reliability guide, §3 "Fix B"): quota_status now carries a
-    per-account "cooling_down" bool (see
-    eo.quota_sentinel.get_quota_snapshot()'s docstring) — True only when
-    that account's own cooldown_until timestamp is still in the future.
-    This is checked SEPARATELY from _usage_fraction()'s 80%-cutoff
-    logic below: an account can be well under its daily token quota and
-    still be mid-cooldown from a 429 a moment ago (the exact case this
-    fix addresses — Groq's "try again in 8m5.568s" being treated as
-    "out of tokens until midnight"). Missing quota_status, an unknown
-    key, or no recorded cooldown all read as False — fail toward
-    "treat it as available," same posture _usage_fraction() already
-    takes for missing data."""
-    if not quota_status:
+def _is_cooling_down(key_env: str, quota_status: dict = None) -> bool:
+    """True while the key balancer holds `key_env` out of rotation (a 429 block or
+    an auth/billing failure). PV-15: this reads the balancer
+    (utils/key_balancer.is_blocked) instead of the old per-account cooldown
+    record in `quota_status`, which is accepted only so the callers keep their
+    signature. Fails toward "available" on any error: a key that is really
+    broken just fails again and is blocked again."""
+    try:
+        from utils import key_balancer
+        return bool(key_balancer.is_blocked(key_env))
+    except Exception:
         return False
-    return bool(quota_status.get(key_env, {}).get("cooling_down"))
 
 
 def _sorted_by_quota(candidates: list, quota_status: dict) -> list:
-    return sorted(candidates, key=lambda k: _usage_fraction(k, quota_status))
+    """PV-15: nothing is ranked by quota any more (there is no free-tier quota);
+    the candidates come back in the order they were given. Kept because three
+    modules import it."""
+    return list(candidates)
 
 
 def staff_task(classification: dict, quota_status: dict = None,

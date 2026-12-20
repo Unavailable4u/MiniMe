@@ -56,7 +56,7 @@ from eo import run_guard  # NEW — audit fix 2026-09-25: cancels the orphaned w
 # api/server.py's APP_THREAD_POOL_SIZE. Deliberately much smaller than
 # that default (20) -- these are long-lived runs, not brief request
 # handlers, and each one already fans out its own LLM calls (rate-limited
-# separately via utils/llm_client.py's rate_ledger); this bounds how many
+# separately by the key balancer, utils/key_balancer.py); this bounds how many
 # can be *mid-run* at once, not how much LLM throughput each gets.
 # Tune based on /api/system/agent-pool-stats' queued/saturated numbers
 # under real traffic, same as DB_POOL_MAX / APP_THREAD_POOL_SIZE.

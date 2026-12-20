@@ -44,7 +44,7 @@ import httpx2
 import pytest
 
 from eo import model_catalog
-from tests.unit.pool_testkit import FakeBus as _FakeBus, pool_harness
+from tests.unit.pool_testkit import pool_harness
 from utils import key_balancer as kb
 from utils import llm_client
 from utils.llm_client import ChainExhaustedError
@@ -781,7 +781,10 @@ def test_the_real_getter_is_registered_for_both_walkers():
     source_walk = inspect.getsource(llm_client._walk_chain_once)
     source_stream = inspect.getsource(llm_client._walk_chain_once_stream)
     assert '"anthropic": _get_anthropic' in source_walk
-    assert '"anthropic": _get_anthropic' in source_stream
+    # The stream walker resolves its client through _client_for(), which holds
+    # the registration (PV-14 moved it out of the walker's own source).
+    assert "_client_for(" in source_stream
+    assert '"anthropic": _get_anthropic' in inspect.getsource(llm_client._client_for)
 
 
 # ---------------------------------------------------------------------------

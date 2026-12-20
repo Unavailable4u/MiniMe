@@ -613,43 +613,6 @@ def _zero_results_notice(role_key: str, prior) -> str | None:
     )
 
 
-def _cloudflare_token_env_for(account_id_env: str) -> str:
-    """Base slots: CLOUDFLARE_ACCOUNT_ID_N -> CLOUDFLARE_API_KEY_N.
-    Reserve slots: CF_SCANNER_RESERVE_N_ACCOUNT_ID -> CF_SCANNER_RESERVE_N_API_TOKEN.
-    Same two-family naming pattern (and same reasoning for not being a
-    single blind substitution) as agents/security_scanner.py used before
-    PV-11c -- kept here rather than imported, since this
-    module is loaded very early (see the circular-import note at the
-    top of this file) and importing agents/security_scanner here would
-    risk reintroducing that same cycle.
-
-    BUGFIX: this used to be a single `agent_key.replace("ACCOUNT_ID",
-    "API_TOKEN")` call, which turns "CLOUDFLARE_ACCOUNT_ID_4" into
-    "CLOUDFLARE_API_TOKEN_4" -- a plausible-looking but WRONG env var
-    name. The actual configured name (env(example).txt,
-    security_scanner.py's own pool) is "CLOUDFLARE_API_KEY_4". Every
-    generic_worker role with no natural_roles match (fact_detector,
-    flashcard_writer, quiz_writer, study_guide_writer,
-    workflow_suggester) ranks the FULL account pool by quota, so it can
-    easily land on one of these Cloudflare security-scanner slots even
-    though it isn't tagged for them -- and with the old wrong name,
-    utils/llm_client.py's generate_text() would ALWAYS report that slot
-    as "not set" and skip it, no matter how it was actually configured,
-    silently burning one of the chain's few fallback steps every time
-    and pushing the real generation onto a worse-matched provider
-    (a very plausible cause of quiz_writer output that drifts from the
-    required '- [ ]' / '- [x]' checkbox format).
-    """
-    if account_id_env.startswith("CLOUDFLARE_ACCOUNT_ID_"):
-        n = account_id_env.rsplit("_", 1)[-1]
-        return f"CLOUDFLARE_API_KEY_{n}"
-    if account_id_env.startswith("CF_SCANNER_RESERVE_") and account_id_env.endswith("_ACCOUNT_ID"):
-        n = account_id_env[len("CF_SCANNER_RESERVE_"):-len("_ACCOUNT_ID")]
-        return f"CF_SCANNER_RESERVE_{n}_API_TOKEN"
-    raise ValueError(f"Don't know how to derive a token_env for account_id_env {account_id_env!r} "
-                     f"— add its naming pattern to _cloudflare_token_env_for().")
-
-
 def _chain_step_for(agent_key: str) -> dict:
     """PV-10: a thin wrapper over eo.dynamic_chain.chain_step_for (deferred
     import, see the module-level note above about the registry cycle). Any key
@@ -667,37 +630,6 @@ def _chain_step_for(agent_key: str) -> dict:
 # account plus one full provider-wide outage/quota event without needing a
 # fourth hop; raise it later if that ever isn't enough in practice.
 MAX_CHAIN_STEPS = 3
-
-# Fix 4a (reliability audit, follow-up to Fix A): MAX_CHAIN_STEPS above
-# was a flat constant -- always exactly 3 accounts tried, no matter how
-# many working keys are actually configured across however many
-# providers. If those first 3 picks happen to all be unavailable (rate-
-# limited, quota-exhausted, or on a Fix-3 permanent cooldown) the whole
-# call fails even when a 4th/5th/6th configured account would have
-# worked fine.
-#
-# _dynamic_max_chain_steps() below computes the chain length at call
-# time instead: count how many DISTINCT providers currently have at
-# least one non-cooling-down account anywhere in AGENT_CAPABILITIES (a
-# cheap proxy for "how many genuinely different fallback options exist
-# right now"), and use that -- floored at the old MAX_CHAIN_STEPS so
-# behavior never gets WORSE than before this fix, and capped at
-# MAX_CHAIN_STEPS_CEILING so a large multi-provider roster doesn't turn
-# one failed call into a dozen sequential HTTP round-trips before
-# finally giving up.
-MAX_CHAIN_STEPS_CEILING = 6
-
-
-def _dynamic_max_chain_steps(quota_status: dict) -> int:
-    from eo.panel import _is_cooling_down  # deferred — see module-level note above
-
-    live_providers = {
-        info.get("provider")
-        for key, info in AGENT_CAPABILITIES.items()
-        if not _is_cooling_down(key, quota_status)
-    }
-    return max(MAX_CHAIN_STEPS, min(MAX_CHAIN_STEPS_CEILING, len(live_providers)))
-
 
 def _build_fallback_chain(role: str, quota_status: dict, max_steps: int = MAX_CHAIN_STEPS) -> list:
     """PV-10: a thin wrapper over eo.dynamic_chain.build_fallback_chain (deferred
@@ -940,7 +872,7 @@ def run(role: str, task_text: str, input_keys: list = None, session_id: str = No
     else:
         # PV-10: the role's slot chain (its preferred models, then every other
         # catalog model). The chain length is no longer computed from live
-        # provider health (_dynamic_max_chain_steps): the whole chain is the
+        # provider health: the whole chain is the
         # point of the tail rule (PD-11).
         quota_status = get_quota_snapshot()
         chain = _build_fallback_chain(role, quota_status, max_steps=None)
@@ -1147,4 +1079,4 @@ def run(role: str, task_text: str, input_keys: list = None, session_id: str = No
 # every other name this module defines, guarantees eo.registry always
 # sees a fully-formed module by the time it needs one, regardless of
 # which of the two modules a given process happens to import first.
-from eo.registry import AGENT_CAPABILITIES, get_role_prompt  # noqa: E402
+from eo.registry import get_role_prompt  # noqa: E402

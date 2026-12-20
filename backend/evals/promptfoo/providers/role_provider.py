@@ -163,27 +163,24 @@ def _build_live_chain(role_name: str) -> list:
     itself can't be read (same Redis-unreachable case as the brief
     lookup above), rather than raising and failing every test case in
     a CI run with no Upstash secrets configured."""
-    from agents.generic_worker import (
-        _build_fallback_chain,
-        _chain_step_for,
-        _dynamic_max_chain_steps,
-    )
+    from agents.generic_worker import _build_fallback_chain, _chain_step_for
     from eo.quota_sentinel import get_quota_snapshot
     from eo.registry import AGENT_CAPABILITIES
 
     try:
         quota_status = get_quota_snapshot()
-        chain_keys = _build_fallback_chain(
-            role_name, quota_status, max_steps=_dynamic_max_chain_steps(quota_status))
-        if chain_keys:
-            return [_chain_step_for(k) for k in chain_keys]
+        # PV-10/PV-15: _build_fallback_chain returns ready-to-use chain STEPS
+        # (the role's whole slot chain with max_steps=None), not key names.
+        chain = _build_fallback_chain(role_name, quota_status, max_steps=None)
+        if chain:
+            return chain
         logger.warning(
-            "_build_fallback_chain('%s') returned no candidates; falling back to "
+            "_build_fallback_chain('%s') returned no steps; falling back to "
             "an unranked pool of every account tagged for this role.", role_name)
     except Exception as exc:
         logger.warning(
             "Could not read a live quota snapshot (%s: %s); falling back to an "
-            "unranked account pool instead of quota/cooldown-ranked chain.",
+            "unranked account pool instead of the role's catalog chain.",
             type(exc).__name__, exc)
 
     # Degraded fallback: prefers accounts whose natural_roles/strengths

@@ -84,14 +84,12 @@ def test_build_fallback_chain_keeps_the_leading_steps_when_max_steps_caps_it():
     assert len({step["provider"] for step in two}) == 2
 
 
-def test_build_fallback_chain_ignores_quota_and_live_headroom(monkeypatch):
+def test_build_fallback_chain_ignores_quota_and_live_headroom():
     """The old test proved that live headroom beat daily quota when two accounts
-    tied. There is no ranking any more: whatever quota_status says, and whatever
-    the headroom helper (left in place until PV-15) would answer, the public chain
-    is the same."""
+    tied. There is no ranking any more (the headroom helper is deleted, PV-15):
+    whatever quota_status says, the public chain is the same."""
     calm = {"PROD_GROQ_120B_KEY_1": {"cooling_down": False, "pct": 0.0}}
     stormy = {"PROD_GROQ_120B_KEY_1": {"cooling_down": True, "pct": 1.0}}
-    monkeypatch.setattr(dynamic_chain, "_headroom_score", lambda key: 1.0)
 
     assert (dynamic_chain.build_fallback_chain(ROLE, quota_status=calm)
             == dynamic_chain.build_fallback_chain(ROLE, quota_status=stormy)
