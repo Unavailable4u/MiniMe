@@ -143,7 +143,7 @@ class TestUserContent:
 # ---------------------------------------------------------------------------
 class TestChainSelection:
     def test_uses_dynamic_chain_when_it_returns_something(self, mock_llm):
-        dynamic_chain = [{"provider": "groq", "model": "custom", "key_env": "GROQ_API_KEY_9"}]
+        dynamic_chain = [{"provider": "groq", "model": "custom", "key_env": "PROD_GROQ_120B_KEY_9"}]
         build_mock = _fake_dynamic_chain(dynamic_chain)
         write(KEYS["original_idea"], "an app")
         mock_llm.set_json_response(

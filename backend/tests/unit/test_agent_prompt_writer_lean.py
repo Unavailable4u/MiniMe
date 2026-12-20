@@ -107,7 +107,7 @@ class TestChainComposition:
             assert not hasattr(prompt_writer_lean, name), name
 
     def test_run_prefers_the_dynamic_chain_for_its_own_role(self, fake_bus, mock_llm, monkeypatch):
-        dynamic = [{"provider": "groq", "model": "m", "key_env": "GROQ_API_KEY"}]
+        dynamic = [{"provider": "groq", "model": "m", "key_env": "PROD_GROQ_120B_KEY_1"}]
         roles_asked = []
 
         def _fake_build(role, *a, **k):

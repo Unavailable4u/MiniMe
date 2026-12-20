@@ -55,12 +55,12 @@ accepts for its relationship to notebookCapabilities.js.
 Records/replays via a vcrpy cassette (tests/manual/cassettes/ -- see the
 README.md there for the full recording workflow) instead of re-hitting
 the live API and re-spending REPEATS x len(TEST_CASES) calls every run.
-First run needs a real GROQ_API_KEY to record; every run after that
+First run needs a real groq-120b key (PROD_GROQ_120B_KEY_1) to record; every run after that
 replays the cassette and needs no key and no network call at all.
 
 Usage:
     # first time (or to refresh a stale cassette):
-    GROQ_API_KEY=your_key_here pytest tests/manual/test_capability_coverage.py -v -s
+    PROD_GROQ_120B_KEY_1=your_key_here pytest tests/manual/test_capability_coverage.py -v -s
     # every run after that -- no key needed, replays the cassette:
     pytest tests/manual/test_capability_coverage.py -v -s
     (add TOOL_TEST_REPEATS=N to change repeats per message, default 3)
@@ -73,8 +73,25 @@ from typing import Any
 import pytest
 import vcr
 
+from eo import model_catalog
 from utils.capability_tools import manifest_to_tools
 from utils.llm_client import classify_tool_intent
+
+POOL = "groq-120b"        # the pool classify_tool_intent() reads its key from (PV-14, PV-17)
+
+
+def _groq_key_env():
+    """Name of the first configured groq-120b key, or None (names only, never a value)."""
+    names = model_catalog.pool_keys(POOL)
+    return names[0] if names else None
+
+
+def _set_replay_placeholder(monkeypatch):
+    """Cassette replay never sends the key, but classify_tool_intent() returns early without one: set a
+    placeholder under the name the pool reads (the DEV_* name with MINIME_USE_DEV_KEYS=1)."""
+    spec = model_catalog.POOLS[POOL]
+    name = spec["dev_key_env"] if model_catalog.use_dev_keys() else spec["key_prefix"] + "1"
+    monkeypatch.setenv(name, "sk-cassette-replay-placeholder")
 
 pytestmark = pytest.mark.manual
 
@@ -295,18 +312,18 @@ def _classify_with_retries(message: str, tools: list) -> dict[str, Any]:
 
 
 @pytest.mark.skipif(
-    not (os.getenv("GROQ_API_KEY") or _cassette_exists()),
-    reason="GROQ_API_KEY not set and no recorded cassette found -- see tests/manual/cassettes/README.md",
+    not (_groq_key_env() or _cassette_exists()),
+    reason="no groq-120b key set (PROD_GROQ_120B_KEY_<n>) and no recorded cassette found -- see tests/manual/cassettes/README.md",
 )
 @my_vcr.use_cassette(CASSETTE_NAME, allow_playback_repeats=True)
 def test_capability_coverage_classification(monkeypatch):
-    # classify_tool_intent() -> _get_groq() reads GROQ_API_KEY directly
-    # and bails out early with an "error" result if it's unset, before
+    # classify_tool_intent() reads the first key of the groq-120b pool and
+    # bails out early with an "error" result if there is none, before
     # ever reaching the (vcrpy-intercepted) HTTP call -- so replay needs
     # a syntactically-valid key present even though it's never actually
     # sent anywhere once vcrpy intercepts the request.
-    if not os.getenv("GROQ_API_KEY"):
-        monkeypatch.setenv("GROQ_API_KEY", "sk-cassette-replay-placeholder")
+    if not _groq_key_env():
+        _set_replay_placeholder(monkeypatch)
     repeats = int(os.environ.get("TOOL_TEST_REPEATS", "3"))
 
     tools = manifest_to_tools(REAL_MANIFEST)

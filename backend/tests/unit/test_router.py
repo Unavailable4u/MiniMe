@@ -11,17 +11,17 @@ from eo.router import build_execution_graph_from_hires, validate_registry_covera
 
 def test_duplicate_role_hires_produce_a_list_of_key_overrides():
     hires = [
-        {"role": "implementer", "agent_key": "CEREBRAS_CODE_1", "brief": "part A"},
-        {"role": "implementer", "agent_key": "CEREBRAS_CODE_2", "brief": "part B"},
-        {"role": "verifier", "agent_key": "GROQ_API_KEY", "brief": "check it"},
+        {"role": "implementer", "agent_key": "PROD_GROQ_120B_KEY_1", "brief": "part A"},
+        {"role": "implementer", "agent_key": "PROD_GROQ_120B_KEY_2", "brief": "part B"},
+        {"role": "verifier", "agent_key": "PROD_GROQ_120B_KEY_3", "brief": "check it"},
     ]
     agent_names, role_names, key_overrides = build_execution_graph_from_hires(hires)
 
     assert agent_names == ["code_writers", "code_writers", "reviewer"]
     assert role_names == ["implementer", "implementer", "verifier"]
     assert isinstance(key_overrides["implementer"], list)
-    assert key_overrides["implementer"] == ["CEREBRAS_CODE_1", "CEREBRAS_CODE_2"]
-    assert key_overrides["verifier"] == "GROQ_API_KEY"  # single hire -> plain string
+    assert key_overrides["implementer"] == ["PROD_GROQ_120B_KEY_1", "PROD_GROQ_120B_KEY_2"]
+    assert key_overrides["verifier"] == "PROD_GROQ_120B_KEY_3"  # single hire -> plain string
 
 
 def test_three_way_duplicate_accumulates_in_hire_order():
@@ -47,7 +47,7 @@ def test_key_overrides_are_keyed_by_role_not_by_resolved_module():
     # still use the role name "verifier" as its key (Part 11 §0 fix),
     # not the resolved module name, so distinct roles that happen to
     # share a module never clobber each other's account choice.
-    hires = [{"role": "verifier", "agent_key": "GROQ_API_KEY", "brief": ""}]
+    hires = [{"role": "verifier", "agent_key": "PROD_GROQ_120B_KEY_3", "brief": ""}]
     agent_names, role_names, overrides = build_execution_graph_from_hires(hires)
     assert agent_names == ["reviewer"]
     assert role_names == ["verifier"]

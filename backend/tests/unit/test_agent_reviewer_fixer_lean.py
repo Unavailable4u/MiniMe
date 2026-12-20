@@ -57,7 +57,7 @@ class TestModuleResolution:
 # ---------------------------------------------------------------------------
 class TestChainShape:
     def test_run_prefers_the_dynamic_chain_when_available(self, fake_bus, mock_llm, monkeypatch):
-        dynamic = [{"provider": "mistral", "model": "m", "key_env": "MISTRAL_API_KEY"}]
+        dynamic = [{"provider": "groq", "model": "m", "key_env": "PROD_GROQ_120B_KEY_1"}]
         roles_asked = []
 
         def _fake_build(role, *a, **k):

@@ -102,7 +102,7 @@ class TestStripFences:
 class TestGenerateTextCall:
     def test_the_chain_is_asked_for_by_role(self, monkeypatch):
         # run() asks eo.dynamic_chain.build_fallback_chain("documentation_agent").
-        dynamic = [{"provider": "groq", "model": "m", "key_env": "GROQ_API_KEY"}]
+        dynamic = [{"provider": "groq", "model": "m", "key_env": "PROD_GROQ_120B_KEY_1"}]
         roles_asked = []
         captured = {}
 

@@ -33,13 +33,14 @@ from eo import model_catalog as mc
 
 ROLE = "technical_writer"  # not in ROLE_TO_SLOT yet (PV-11 maps it): runs on `work`
 
-# The old incident's snapshot: three of the four Groq accounts cooling down.
+# The old incident's snapshot, on catalog key names: three of the four Groq keys
+# cooling down.
 QUOTA_STATUS = {
-    "GROQ_API_KEY": {"cooling_down": True, "pct": 0.95},
-    "GROQ_API_KEY_6": {"cooling_down": True, "pct": 0.90},
-    "GROQ_API_KEY_7": {"cooling_down": True, "pct": 0.88},
-    "GROQ_RESERVE_1": {"cooling_down": False, "pct": 0.70},
-    "MISTRAL_API_KEY": {"cooling_down": False, "pct": 0.10},
+    "PROD_GROQ_120B_KEY_1": {"cooling_down": True, "pct": 0.95},
+    "PROD_GROQ_120B_KEY_2": {"cooling_down": True, "pct": 0.90},
+    "PROD_GROQ_120B_KEY_3": {"cooling_down": True, "pct": 0.88},
+    "PROD_GROQ_20B_KEY_1": {"cooling_down": False, "pct": 0.70},
+    "PROD_GEMINI_KEY_1": {"cooling_down": False, "pct": 0.10},
 }
 
 

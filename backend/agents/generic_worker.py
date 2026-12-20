@@ -133,11 +133,7 @@ from eo import model_catalog  # PV-10; pure module, no import cycle
 from eo.quota_sentinel import get_quota_snapshot
 # AGENT_CAPABILITIES/get_role_prompt deliberately NOT imported here at the
 # top of the file -- see the matching import at the BOTTOM of this file
-# for why. (eo.quota_sentinel above is fine at the top: its own
-# generic_worker-reaching name, PROVIDER_DEFAULT_MODEL, is resolved via a
-# deferred import inside _model_for(), not eagerly at eo.quota_sentinel's
-# own top level, so it doesn't need anything from this module to already
-# exist yet.)
+# for why.
 from eo.user_profile import default_format_hint  # NEW — Patch B5
 # NOTE: `from eo.capabilities import get_relevant_skill, ensure_skill_for_task`
 # (Patch C7 — was `from eo.skill_library import (...)` directly, Part 6
@@ -169,106 +165,6 @@ _SKILL_SELF_IMPROVE_TIMEOUT_SECONDS = float(os.getenv("SKILL_SELF_IMPROVE_TIMEOU
 #   eo.registry -> agents.generic_worker -> eo.panel -> eo.registry
 # Deferring this one import to inside run() (below) breaks the cycle: by
 # the time run() is actually CALLED, both modules have finished loading.
-
-PROVIDER_DEFAULT_MODEL = {
-    # llama-3.3-70b-versatile decommissioned by Groq; migrated to
-    # openai/gpt-oss-120b, one of the two models Groq's decommission
-    # notice suggested in its place (the other, qwen/qwen3.6-27b, is
-    # used explicitly in per-agent CHAINs elsewhere -- see e.g.
-    # architecture_diagrammer.py/idea_planner.py). This dict only has
-    # room for a single value per provider (PROVIDER_DEFAULT_MODEL.get()
-    # below feeds exactly one step, not a chain), so gpt-oss-120b was
-    # picked as the default the same way utils/llm_client.py's
-    # CLASSIFY_INTENT_MODEL was: it's the closer capability match of the
-    # two suggested replacements.
-    "groq": "openai/gpt-oss-120b",
-    # FIX — bug audit: "llama-3.3-70b" was retired from Cerebras'
-    # catalog (confirmed via GET /v1/models against a live account:
-    # only gpt-oss-120b/gemma-4-31b/zai-glm-4.7 are served now). Every
-    # generic_worker role with no natural_roles match (fact_detector,
-    # flashcard_writer, quiz_writer, study_guide_writer, workflow_suggester)
-    # falls through to the full account pool ranked by quota, so landing
-    # on ANY Cerebras account 404'd with the exact "model_not_found"
-    # error seen in Notebooks' Facts/Quiz/Flashcards/Study guide/Workflows
-    # generation. gpt-oss-120b is already the proven-working Cerebras
-    # model used directly by idea_planner.py/dataset_analyst.py/
-    # deploy_config_writer.py/reviewer_fixer_lean.py's own CHAINs.
-    "cerebras": "gpt-oss-120b",
-    # OR-3e: added alongside the cerebras entry above (not replacing it --
-    # CEREBRAS_API_KEY_6/7/8 and EO_PANEL_CEREBRAS_KEY are still live
-    # Cerebras accounts in the registry, just outside this pool). Needed
-    # when code_writers.py's fallback tail (removed in PV-11c) used
-    # _chain_step_for(), which builds a chain step from PROVIDER_DEFAULT_MODEL.get(
-    # provider, "") for whatever account eo/panel.py's _best_match() picks
-    # as a "different provider" fallback -- now that the implementer/
-    # content_writer/mech_* pool has OpenRouter accounts in it (see
-    # eo/registry.py), that picker can land on one, and without this entry
-    # the resulting step would carry model="" (empty string) straight into
-    # generate_text(). "openrouter/free" is OpenRouter's own auto-router,
-    # not a pinned slug (see utils/llm_client.py's OR-1 notes), same as
-    # every other OR-3 agent's chain.
-    "openrouter": "openrouter/free",
-    "mistral": "mistral-large-latest",
-    # Quota-reality fix, §4 (2026-07-30): "github" entry removed --
-    # GitHub Models retired in full today and no CHAIN or tag-driven
-    # role anywhere in the repo still resolves to this provider.
-    # PATCH 1 (Gemini/Mistral/HF rollout): flash is the sane default for any
-    # Gemini-tagged AGENT_CAPABILITIES entry that doesn't specify its own
-    # model via a hardcoded CHAIN elsewhere -- cheaper/faster than pro,
-    # capable enough for generic_worker's reasoning-role traffic. Entries
-    # that specifically want flash-lite or pro get that model explicitly
-    # via their own CHAIN step (see structure_architect.py / inspector.py
-    # patches), not through this shared default.
-    #
-    # UPDATED post-Patch-5 field test: gemini-2.5-flash started 404'ing
-    # ("This model ... is no longer available to new users") on
-    # GEMINI_API_KEY_8, a newly-created key -- confirmed against Google's
-    # own current docs that this is a real, general restriction (multiple
-    # 2.5-tier models are now blocked for new API keys/projects), not a
-    # problem with that one key. gemini-3.6-flash was the model Google's
-    # own OpenAI-compatibility docs used as the example at that fix's
-    # time, confirmed GA then. Deliberately NOT using the
-    # "gemini-flash-latest" rolling alias despite the -latest precedent
-    # elsewhere in this file (Mistral) -- Gemini's own "-latest" family
-    # aliases get hot-swapped with as little as 2 weeks' notice and have
-    # themselves been deprecated outright before, which is worse for an
-    # unattended pipeline than a pinned version that fails loudly and
-    # gets fixed deliberately. If a pinned version 404s later, re-check
-    # https://ai.google.dev/gemini-api/docs/models for the current
-    # generation's stable model ID rather than reaching for an alias.
-    #
-    # Quota-reality fix, §2: gemini-3.6-flash's real free-tier RPD turned
-    # out to be 20, not "generous" -- confirmed against Google AI
-    # Studio's Rate Limit page, 2026-07-30. This is
-    # PROVIDER_DEFAULT_MODEL["gemini"], the model every tag-driven Gemini
-    # role runs as (formatter/outliner/brainstormer/writer/editor/
-    # researcher/analyst/fact_checker/final_qa/logic_architect) -- 20
-    # calls/day/account shared across nine unrelated roles is much
-    # thinner than "13 Gemini accounts" sounds like. gemini-3.1-flash-lite's
-    # real RPD is 500 -- a dramatically better fit for this shared
-    # default's actual job (high-frequency, low-stakes, tag-driven
-    # catch-all traffic). Same pinned-version reasoning as above applies
-    # to this string too.
-    #
-    # This is NOT a downgrade for roles where quality matters more than
-    # volume -- gemini-3.6-flash is still reachable for those, just
-    # explicitly, via a hardcoded CHAIN step on that role's own file
-    # (see structure_architect.py / inspector.py / performance_reviewer.py),
-    # not through this shared default that nine unrelated roles inherit.
-    "gemini": "gemini-3.1-flash-lite",  # was gemini-3.6-flash -- RPD 500 vs 20
-    # PATCH 2: HF's router needs an explicit ":provider"/":fastest"/etc.
-    # suffix on the model id (see utils/llm_client.py's HF_ROUTER_BASE_URL
-    # comment) -- this default uses ":fastest" so it always resolves to
-    # *some* live backend rather than pinning one that might get retired.
-    # Confirmed live against HF's own docs at wiring time; re-check
-    # GET https://router.huggingface.co/v1/models if this 404s later.
-    "huggingface": "openai/gpt-oss-120b:fastest",
-    # BUGFIX: was missing entirely, so _chain_step_for()'s cloudflare
-    # branch had no default to fall back on. Same model string already
-    # used for cloudflare steps elsewhere (agents/dependency_mapper.py,
-    # utils/llm_client.py's own docstring example).
-    "cloudflare": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
-}
 
 # FIX (Study tab formatting bug): get_relevant_skill() below embeds
 # task_text -- which for every source-grounded Generate target (slide
