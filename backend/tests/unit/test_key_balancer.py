@@ -907,7 +907,8 @@ def test_only_the_expected_modules_import_the_balancer():
     """PV-13 wired the balancer into the code agent (codeagent/adapters/openai_compat.py, `stream_leased`, which
     anthropic_native.py reuses). PV-14 wired the rest of the call path (utils/llm_client.py). PV-15 added the two
     read-only callers of `is_blocked`: eo/panel.py (_is_cooling_down) and eo/quota_sentinel.py (the snapshot's
-    `cooling_down`). Nothing else may take a lease or read balancer state."""
+    `cooling_down`). PV-16 added the read-only stats route (api/routes/system.py, `snapshot`). Nothing else may
+    take a lease or read balancer state."""
     importers = []
     for path in sorted(BACKEND.rglob("*.py")):
         rel = path.relative_to(BACKEND)
@@ -922,6 +923,7 @@ def test_only_the_expected_modules_import_the_balancer():
         if {"utils.key_balancer", "key_balancer"} & names:
             importers.append(rel.as_posix())
     assert importers == [
+        "api/routes/system.py",
         "codeagent/adapters/openai_compat.py",
         "eo/panel.py",
         "eo/quota_sentinel.py",

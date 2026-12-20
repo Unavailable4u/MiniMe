@@ -4,21 +4,8 @@ import { AreaChart, Area, BarChart, Bar, XAxis, YAxis, Tooltip, Legend, Responsi
 import { useSession, authHeaders } from "../../context/SessionContext";
 import { useUsageStats } from "../../context/UsageStatsContext";   // NEW — Item 2 concern split, slice 2
 import { useIsVisible } from "../../hooks/useIsVisible";   // FIX — defer chart mount until this tab is actually shown (see hook's own comment)
+import { colorFor, formatUsedQuota, isNearLimit, percentDisplay, quotaRows } from "../../lib/quotaRows";   // PV-16 — the per-key row helpers, unit-tested under plain node
 import UsagePanel from "../UsagePanel";   // Patch X02 — the account's credit pool (GET /api/usage), shared by the web app and M2C
-
-// Kept as distinct, saturated per-provider colors on purpose — these
-// identify DATA series in charts, not chrome, so they stay separate from
-// the cyan/magenta UI accent palette rather than being folded into it.
-const PROVIDER_COLOR = {
-  groq: "#f97316",
-  openrouter: "#3b82f6",
-  cloudflare: "#fb923c",
-  mistral: "#ef4444",
-  github: "#a1a1aa",
-  huggingface: "#eab308",
-  gemini: "#10b981",
-};
-const colorFor = (provider) => PROVIDER_COLOR[provider] || "#a78bfa";
 
 const TOOLTIP_STYLE = {
   background: "#0a0f1a",
@@ -31,54 +18,12 @@ const TOOLTIP_STYLE = {
 
 const DAY_RANGES = [7, 14, 30];
 
-// Best-effort provider guess from an agent_key's naming convention
-// (e.g. "EO_INSPECTOR_GROQ_KEY_1" -> "groq"), purely for a color accent
-// in the list below — get_quota_snapshot()'s response deliberately
-// doesn't include a provider field per-entry, so this is display-only
-// and never used for any actual grouping/calculation.
-function guessProvider(agentKey) {
-  const upper = (agentKey || "").toUpperCase();
-  return Object.keys(PROVIDER_COLOR).find((p) => upper.includes(p.toUpperCase())) || null;
-}
-
-// Patch I.2 follow-up: get_quota_snapshot() used to signal cloudflare's
-// request-count/neuron-ceiling unit mismatch with `unit_mismatch: true`
-// and always render the word "requests" everywhere else. Now that
-// backend/eo/quota_sentinel.py reports a real per-row `unit` ("neurons"
-// for cloudflare, "requests" for every other metered provider) and a
-// separate `unmetered` flag (huggingface's credit pool — genuinely no
-// ceiling to render, not just an unpublished one), this reads those
-// fields instead of assuming "requests" everywhere and hardcoding the
-// old mismatch string. `unit` defaults to "requests" for safety against
-// a stale/older snapshot shape that predates this field.
-//
-// Math.round() on `r.used`: unlike every other provider's `used` (a
-// plain request count, always a whole number already), a "neurons" row
-// is rate_ledger's tracked ESTIMATE (see quota_sentinel.py's own
-// docstring) — input tokens × a published per-token rate, so it's a
-// float like 3456.789 that would otherwise render with an ugly decimal
-// tail no other row has. Rounding here is purely a display concern; the
-// backend's own accounting keeps the unrounded float.
-function formatUsedQuota(r) {
-  const unit = r.unit || "requests";
-  const usedDisplay = Math.round(r.used).toLocaleString();
-  if (r.unmetered) {
-    return `${usedDisplay} ${unit} — unmetered (credit pool, no daily ceiling)`;
-  }
-  if (!r.quota) {
-    return `${usedDisplay} ${unit} — no verified limit`;
-  }
-  const pctDisplay = r.pct !== null && r.pct !== undefined ? Math.min(100, Math.round(r.pct * 100)) : null;
-  const pctSuffix = pctDisplay !== null ? ` (${pctDisplay}%)` : "";
-  return `${usedDisplay} / ${r.quota.toLocaleString()} ${unit}${pctSuffix}`;
-}
-
-// The real thing quota_sentinel.py computes and no UI ever showed
-// (§3 of the audit): TODAY's usage per account, cross-session,
-// verified against utils/llm_client.py's QUOTA_CONFIG — not the
-// client-side, session-only, guessed-limit numbers OverallRollup below
-// shows. Kept as a clearly separate, clearly labeled panel rather than
-// merged into OverallRollup, so "today, verified, everyone" is never
+// TODAY's request count per configured key (and the Perplexity key),
+// cross-session, from GET /api/quota. PV-16: there is no free-tier ceiling any
+// more (the backend sends quota/pct as null and unmetered as true), so this is
+// a plain "requests today" list with a "paused" tag for a key the balancer is
+// holding out of rotation. It stays a clearly separate, clearly labeled panel
+// rather than merged into OverallRollup, so "today, every session" is never
 // confused with "this session, live, on this device".
 function QuotaPanel({ apiUrl }) {
   const [snapshot, setSnapshot] = useState(null);
@@ -108,18 +53,13 @@ function QuotaPanel({ apiUrl }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [apiUrl]);
 
-  const rows = useMemo(() => {
-    if (!snapshot) return [];
-    return Object.entries(snapshot)
-      .map(([agentKey, info]) => ({ agentKey, provider: guessProvider(agentKey), ...info }))
-      .sort((a, b) => (b.pct ?? -1) - (a.pct ?? -1));
-  }, [snapshot]);
+  const rows = useMemo(() => quotaRows(snapshot), [snapshot]);
 
-  const anyNearLimit = rows.some((r) => r.pct !== null && r.pct >= 0.8);
+  const anyNearLimit = rows.some((r) => isNearLimit(r.pct));
 
   return (
     <Card
-      title="Quota (today, verified, cross-session)"
+      title="Requests today (per key, cross-session)"
       action={
         <button
           onClick={load}
@@ -148,8 +88,8 @@ function QuotaPanel({ apiUrl }) {
           )}
           <div className="space-y-1.5">
             {rows.map((r) => {
-              const near = r.pct !== null && r.pct >= 0.8;
-              const pctDisplay = r.pct !== null ? Math.min(100, Math.round(r.pct * 100)) : null;
+              const near = isNearLimit(r.pct);
+              const pctDisplay = percentDisplay(r.pct);
               return (
                 <div key={r.agentKey} className="text-[11px] font-mono">
                   <div className="flex items-center justify-between gap-2">
@@ -161,6 +101,11 @@ function QuotaPanel({ apiUrl }) {
                         />
                       )}
                       <span className="truncate text-cyber-text" title={r.agentKey}>{r.agentKey}</span>
+                      {r.cooling && (
+                        <span className="shrink-0 text-[9px] uppercase tracking-wide text-amber-500" title="The key balancer is holding this key out of rotation for now">
+                          paused
+                        </span>
+                      )}
                     </span>
                     <span className={`shrink-0 ${near ? "text-amber-500" : "text-cyber-dim"}`}>
                       {formatUsedQuota(r)}
@@ -508,17 +453,10 @@ function groupByProvider(usageStats) {
 
 function OverallRollup({ byProvider }) {
   let totalUsed = 0;
-  let totalLimit = 0;   // only sums keys that HAVE a numeric daily_limit — see footnote below
-  let unmeasuredProviders = [];
-  for (const [provider, keys] of Object.entries(byProvider)) {
-    const providerUsed = keys.reduce((s, k) => s + (k.tokens_used_today || 0), 0);
-    totalUsed += providerUsed;
-    const limited = keys.filter((k) => k.daily_limit);
-    if (limited.length > 0) {
-      totalLimit += limited.reduce((s, k) => s + k.daily_limit, 0);
-    } else {
-      unmeasuredProviders.push(provider);
-    }
+  let totalLimit = 0;   // only sums keys that HAVE a numeric daily_limit (none do since PV-15; the usage_update event still carries the field, as null)
+  for (const keys of Object.values(byProvider)) {
+    totalUsed += keys.reduce((s, k) => s + (k.tokens_used_today || 0), 0);
+    totalLimit += keys.filter((k) => k.daily_limit).reduce((s, k) => s + k.daily_limit, 0);
   }
   const pct = totalLimit ? Math.min(100, Math.round((totalUsed / totalLimit) * 100)) : null;
   return (
@@ -539,14 +477,10 @@ function OverallRollup({ byProvider }) {
           />
         </div>
       )}
-      {unmeasuredProviders.length > 0 && (
-        <p className="text-[11px] text-cyber-dim mt-2">
-          This session&apos;s estimate excludes {unmeasuredProviders.join(", ")} — no verified
-          daily limit configured for {unmeasuredProviders.length === 1 ? "it" : "them"} yet
-          (see <code className="font-mono">utils/llm_client.py</code>&apos;s <code className="font-mono">QUOTA_CONFIG</code>).
-          For real cross-session numbers, see the Quota panel above.
-        </p>
-      )}
+      <p className="text-[11px] text-cyber-dim mt-2">
+        Counted on this device since the page opened. For today&apos;s requests per key across every session, see the
+        &quot;Requests today&quot; panel above.
+      </p>
     </Card>
   );
 }
