@@ -1410,14 +1410,20 @@ Four steps, as the guide orders them, one commit each (13c first because it was 
    `evals/promptfoo/providers/output_organizer_provider.py` (`GROQ_API_KEY`) and `role_provider.py` (`GROQ_API_KEY`, `OPENROUTER_API_KEY`,
    `MISTRAL_API_KEY`, `GEMINI_API_KEY`). 8 new gate tests (a hit outside the list fails; a stale entry fails; the scan covers scripts and evals; the list
    names only existing files; an allowed name does not allow another retired name in the same file; a whole-file entry still needs a hit).
-2. **Judgment call, please check against the guide.** The allowlist as handed over did not name the two eval providers, `scripts/test_digikey_debug_fix.py`
-   or `scripts/embedding_parity.py`. They are allowed with an "until PV-18/PV-20" comment instead of migrating the CI secrets
-   (`.github/workflows/ci.yml` names `GROQ_API_KEY: ${{ secrets.CI_GROQ_API_KEY_2 }}` and `GROQ_API_KEY_GRADING`; the promptfoo configs and README
-   name them too), which the author could not verify. If the guide places them elsewhere, move the entries. **When PV-18 and PV-20 move those files,
-   delete the matching entries or the gate fails (by design).**
+2. **Allowlist against the guide (checked 2026-12-21).** PV-17 step 1 lists `eo/model_catalog.py`, `component_spec_lookup.py` (`DIGIKEY`), `utils/web_search.py`,
+   `utils/embedding.py` and `check_hf_embedding.py` "and nothing else", but the guide gives five more files with retired names to PV-18 or PV-20 (section
+   "Files with retired names that belong to other patches", PV-18 steps 4 and 7): the two promptfoo eval providers (PV-18, they move to `slot_chain` with the
+   CI secrets), `scripts/test_digikey_debug_fix.py` (PV-18 says leave it as it is), and `scripts/embedding_parity.py` (needs `HUGGINGFACE_API_KEY`, the PV-04
+   parity gate). A gate that must pass in PV-17 cannot fail on them, so they are allowlisted with an "until PV-18/PV-20" comment: this is the author's
+   reading, not a line of the guide. **Two things for later patches:** (a) PV-20 step 3 says to delete every allowlist entry except `model_catalog.py` and
+   the `DIGIKEY` entry for `component_spec_lookup.py`, but `scripts/test_digikey_debug_fix.py` still names `DIGIKEY` and PV-18 leaves it: PV-20 must either
+   delete that script with its entry, or keep the entry. (b) PV-18 deletes the two eval-provider entries when it moves those files; PV-20 deletes the
+   `web_search`, `embedding`, `check_hf_embedding` and `embedding_parity` entries. The gate fails if an entry is left behind, by design.
 3. **`scripts/test_all_keys.py` rewritten.** It finds keys through `model_catalog.POOLS` / `pool_keys` (the `PROD_*` names, or each pool's `DEV_*` key
    with `MINIME_USE_DEV_KEYS=1`), pings groq and gemini (OpenAI-shaped) and anthropic, and prints names only. Its test-looking functions are now `ping_*`
-   so pytest cannot collect them. **Not run against live keys.**
+   so pytest cannot collect them. **Not run against live keys.** The guide gives this script to PV-18 step 7, which also wants a `PERPLEXITY_API_KEY` ping
+   and the three `DEV_*` keys and a `FAIL <http status>` line; this script has no Perplexity ping yet and prints `FAIL` with a detail, not the status code. It was
+   rewritten here only because the gate would otherwise fail on its old key patterns, so PV-18 extends it rather than starting again.
 4. **Behaviour change: `classify_tool_intent()`.** With no key in the groq-120b pool it now returns
    `{"tool_calls": [], "ambiguous": False, "content": None, "error": "no groq-120b key configured"}` and never builds a client; before, it fell back to
    the retired `GROQ_API_KEY`. With a key it uses the pool's first one. Pinned by `test_pv17_classify_intent_key.py` (3 tests).
