@@ -20,13 +20,14 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, Query
 
 from api.deps import require_auth
-from eo import agent_task_pool, chat_page_cache, conversation_memory, db, laya_routing, sga, tool_budget  # NEW — sga: perf audit follow-up (#1); tool_budget: perf audit follow-up (#6); conversation_memory: perf audit follow-up (#3b); laya_routing: Laya migration Tier 3
+from eo import agent_task_pool, chat_page_cache, conversation_memory, db, laya_routing, run_settings, sga, tool_budget  # NEW — sga: perf audit follow-up (#1); tool_budget: perf audit follow-up (#6); conversation_memory: perf audit follow-up (#3b); laya_routing: Laya migration Tier 3
 from eo.quota_sentinel import (
     get_quota_snapshot,
     get_usage_history,
     get_usage_history_scoped,
 )
 from memory import bus
+from utils import key_balancer  # PV-16: read-only snapshot for /api/system/key-balancer-stats
 from utils.llm_client import get_ledger_event_stats  # NEW — perf audit follow-up (#5)
 
 router = APIRouter()
@@ -241,13 +242,34 @@ def ledger_event_stats():
     return get_ledger_event_stats()
 
 
+@router.get("/api/system/key-balancer-stats", dependencies=[Depends(require_auth)])
+def key_balancer_stats():
+    # PV-16: the live state of the key balancer (utils/key_balancer.py), the
+    # effort the agents ran at, and how often a call was re-routed or had to
+    # wait. Same posture as the other /api/system/*-stats routes: aggregate
+    # counters, no per-user scoping beyond logged-in.
+    #   balancer       per pool and key: in_flight, concurrency_limit,
+    #                  requests_60s, tokens_60s, rate_limited_count, avg_wait_s,
+    #                  blocked, unhealthy; plus a `settings` dict of numbers.
+    #                  Key NAMES only, never a key value.
+    #   effort_calls   {"<mode>/<level>": calls} since the process started.
+    #   ledger_events  just the `reroute` and `wait` counters of
+    #                  get_ledger_event_stats().
+    events = get_ledger_event_stats()
+    return {
+        "balancer": key_balancer.snapshot(),
+        "effort_calls": run_settings.effort_counts(),
+        "ledger_events": {"reroute": events.get("reroute", 0), "wait": events.get("wait", 0)},
+    }
+
+
 @router.get("/api/quota", dependencies=[Depends(require_auth)])
 def quota():
     # PV-15: today's request counts per configured key (and the Perplexity key).
     # There is no free-tier ceiling any more, so `quota` and `pct` are None and
     # `unmetered` is True. The old `rate_windows` section (live minute/daily
-    # headroom from the retired rate ledger) is gone; PV-16 reworks this route
-    # and the Token Usage tab.
+    # headroom from the retired rate ledger) is gone. The live balancer state is
+    # on /api/system/key-balancer-stats (PV-16); the Token Usage tab reads both.
     return get_quota_snapshot()
 
 

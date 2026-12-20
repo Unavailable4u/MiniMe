@@ -29,6 +29,12 @@
 //      network and unreadable cases; nothing from a response is echoed.
 //   8. Wiring (static, because the JSX cannot load under plain node): the panel
 //      calls GET /api/usage and TokenUsageTab mounts it.
+//   9. PV-16, lib/quotaRows.js (the per-key "Requests today" list of the Token
+//      Usage tab): provider colours (the old ones kept, anthropic and
+//      perplexity added), provider guess from a key variable's name, a
+//      snapshot of one row per configured key plus Perplexity in the PV-15
+//      shape, no "NaN" anywhere, row order, the "paused" flag, null or garbage
+//      input gives no rows, and static wiring of TokenUsageTab to the module.
 //
 // Loads the REAL lib/usage.js through loadSource.mjs (no pasted copy). No
 // `imports` are passed on purpose: the helper must stay dependency-free, and
@@ -377,6 +383,104 @@ assertTrue(existsSync(resolve(appRoot, "components/UsagePanel.jsx")), "wiring: c
   const tab = code("components/tabs/TokenUsageTab.jsx");
   assertEqual((tab.match(/import\s+UsagePanel\s+from\s+"\.\.\/UsagePanel"/g) || []).length, 1, "wiring: TokenUsageTab imports UsagePanel once");
   assertEqual((tab.match(/<UsagePanel\b/g) || []).length, 2, "wiring: mounted at the top of both views (the first-visit view and the main view)");
+}
+
+// ------------------------------------------------------------------ PV-16: lib/quotaRows.js
+// Loaded with no `imports` on purpose: the module stays dependency-free.
+{
+  const {
+    PROVIDER_COLOR,
+    FALLBACK_COLOR,
+    colorFor,
+    guessProvider,
+    usedCount,
+    percentDisplay,
+    isNearLimit,
+    formatUsedQuota,
+    quotaRows,
+  } = loadSource("../../quotaRows.js");
+
+  // The PV-15 shape of GET /api/quota (eo/quota_sentinel.get_quota_snapshot):
+  // one row per configured key plus Perplexity; quota and pct are always null.
+  const row = (used, over = {}) => ({
+    used,
+    quota: null,
+    pct: null,
+    unit: "requests",
+    unit_mismatch: false,
+    unmetered: true,
+    cooldown_until: null,
+    cooling_down: false,
+    ...over,
+  });
+  const snapshot = {
+    PROD_GROQ_120B_KEY_1: row(12),
+    PROD_GEMINI_KEY_1: row(40),
+    PROD_ANTHROPIC_KEY_1: row(7, { cooling_down: true }),
+    PERPLEXITY_API_KEY: row(0),
+  };
+
+  // colours
+  assertEqual(
+    ["groq", "openrouter", "cloudflare", "mistral", "github", "huggingface", "gemini"].map((p) => PROVIDER_COLOR[p]),
+    ["#f97316", "#3b82f6", "#fb923c", "#ef4444", "#a1a1aa", "#eab308", "#10b981"],
+    "quotaRows: every colour that existed before PV-16 is unchanged (old usage history keeps its colours)",
+  );
+  assertEqual([PROVIDER_COLOR.anthropic, PROVIDER_COLOR.perplexity], ["#ec4899", "#84cc16"], "quotaRows: anthropic and perplexity have their own colours");
+  assertEqual(new Set(Object.values(PROVIDER_COLOR)).size, Object.keys(PROVIDER_COLOR).length, "quotaRows: no two providers share a colour");
+  assertEqual(colorFor("groq"), "#f97316", "colorFor: a known provider");
+  assertEqual(colorFor("nobody"), FALLBACK_COLOR, "colorFor: an unknown provider gets the fallback");
+  assertEqual(colorFor(null), FALLBACK_COLOR, "colorFor: null gets the fallback");
+
+  // provider guess from the key variable's name
+  assertEqual(guessProvider("PROD_GROQ_120B_KEY_2"), "groq", "guessProvider: groq pool key");
+  assertEqual(guessProvider("PROD_GEMINI_KEY_1"), "gemini", "guessProvider: gemini key");
+  assertEqual(guessProvider("PROD_ANTHROPIC_KEY_1"), "anthropic", "guessProvider: anthropic key");
+  assertEqual(guessProvider("PERPLEXITY_API_KEY"), "perplexity", "guessProvider: perplexity key");
+  assertEqual(guessProvider("SOMETHING_ELSE"), null, "guessProvider: no match is null");
+  assertEqual([guessProvider(null), guessProvider(undefined), guessProvider(42)], [null, null, null], "guessProvider: garbage is null");
+
+  // numbers
+  assertEqual([usedCount(12), usedCount("7"), usedCount(null), usedCount(undefined), usedCount(-3), usedCount(NaN), usedCount("x")], [12, 7, 0, 0, 0, 0, 0], "usedCount: whole non-negative count, else 0");
+  assertEqual([percentDisplay(null), percentDisplay(undefined), percentDisplay("x"), percentDisplay(0.48), percentDisplay(2), percentDisplay(-1)], [null, null, null, 48, 100, 0], "percentDisplay: null without a figure, clamped to 0..100");
+  assertEqual([isNearLimit(null), isNearLimit(0.79), isNearLimit(0.8), isNearLimit(1)], [false, false, true, true], "isNearLimit: from 80% of a real ceiling, never without one");
+
+  // the right-hand text
+  assertEqual(formatUsedQuota(snapshot.PROD_GROQ_120B_KEY_1), "12 requests today", "formatUsedQuota: unmetered row");
+  assertEqual(formatUsedQuota(row(1234)), "1,234 requests today", "formatUsedQuota: thousands separator");
+  assertEqual(formatUsedQuota(row(480, { unmetered: false, quota: 1000, pct: 0.48 })), "480 / 1,000 requests (48%)", "formatUsedQuota: an older row that carries a ceiling");
+  assertEqual(formatUsedQuota(null), "0 requests today", "formatUsedQuota: null row");
+  assertEqual(formatUsedQuota({}), "0 requests today", "formatUsedQuota: empty row");
+  assertEqual(formatUsedQuota({ used: null, quota: undefined, pct: undefined }), "0 requests today", "formatUsedQuota: null and undefined fields");
+
+  // rows
+  const rows = quotaRows(snapshot);
+  assertEqual(rows.map((r) => r.agentKey), ["PROD_GEMINI_KEY_1", "PROD_GROQ_120B_KEY_1", "PROD_ANTHROPIC_KEY_1", "PERPLEXITY_API_KEY"], "quotaRows: one row per key, busiest first (no pct anywhere, so by today's count)");
+  assertEqual(rows.map((r) => r.provider), ["gemini", "groq", "anthropic", "perplexity"], "quotaRows: provider per row");
+  assertEqual(rows.map((r) => colorFor(r.provider)), ["#10b981", "#f97316", "#ec4899", "#84cc16"], "quotaRows: colour per row");
+  assertEqual(rows.map((r) => r.cooling), [false, false, true, false], "quotaRows: the paused flag follows cooling_down");
+  assertEqual(rows.map((r) => r.used), [40, 12, 7, 0], "quotaRows: used per row");
+  assertTrue(!JSON.stringify(rows.map(formatUsedQuota)).includes("NaN"), "quotaRows: no NaN in any row text");
+  assertTrue(!JSON.stringify(rows).includes("NaN") && !JSON.stringify(rows).includes("undefined"), "quotaRows: no NaN or undefined in the rows");
+  assertEqual(quotaRows({ B_KEY: row(5), A_KEY: row(5) }).map((r) => r.agentKey), ["A_KEY", "B_KEY"], "quotaRows: equal counts are ordered by name, so the order is stable");
+  assertEqual(quotaRows({ LOW: row(50, { pct: 0.1 }), HIGH: row(1, { pct: 0.9 }) }).map((r) => r.agentKey), ["HIGH", "LOW"], "quotaRows: a row with a real percentage sorts first by it");
+
+  // bad input
+  assertEqual([quotaRows(null), quotaRows(undefined), quotaRows([]), quotaRows("x"), quotaRows(7), quotaRows({})], [[], [], [], [], [], []], "quotaRows: null, undefined, an array, a string, a number or {} give no rows");
+  assertEqual(quotaRows({ OK_KEY: row(3), BAD_KEY: null, WORSE_KEY: "x" }).map((r) => r.agentKey), ["OK_KEY"], "quotaRows: entries that are not objects are dropped");
+  const sparse = quotaRows({ PROD_GROQ_120B_KEY_1: {} });
+  assertEqual([sparse[0].used, sparse[0].pct, sparse[0].quota, sparse[0].cooling], [0, null, null, false], "quotaRows: an empty entry becomes zero and null, not NaN");
+
+  // static wiring (the JSX cannot load under plain node)
+  const tabSource = code("components/tabs/TokenUsageTab.jsx");
+  assertTrue(/from\s+"\.\.\/\.\.\/lib\/quotaRows"/.test(tabSource), "wiring: TokenUsageTab imports lib/quotaRows");
+  assertTrue(!/const\s+PROVIDER_COLOR\b/.test(tabSource), "wiring: TokenUsageTab has no local PROVIDER_COLOR any more");
+  assertTrue(!/function\s+guessProvider\b|const\s+guessProvider\b/.test(tabSource), "wiring: TokenUsageTab has no local guessProvider any more");
+  assertTrue(!/function\s+formatUsedQuota\b|const\s+formatUsedQuota\b/.test(tabSource), "wiring: TokenUsageTab has no local formatUsedQuota any more");
+  assertTrue(/\/api\/quota(?![\w/])/.test(tabSource), "wiring: the tab still reads GET /api/quota");
+  assertTrue(/paused/.test(tabSource), "wiring: the tab shows a paused tag");
+  const rowsSource = readFileSync(resolve(appRoot, "lib/quotaRows.js"), "utf8");
+  assertTrue(!/^\s*import\s/m.test(rowsSource), "wiring: lib/quotaRows.js imports nothing");
 }
 
 if (failures) {

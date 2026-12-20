@@ -33,7 +33,7 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | PV-13 | Code agent endpoints, leases and effort | 2026-12-20 | _(this commit)_ | _(your run; 9,076 expected)_ |
 | PV-14 | Gut the retry engine; wire in the balancer and the effort | 2026-12-20 | _(this commit)_ | _(your run; nothing was run by the author)_ |
 | PV-15 | Retire the pool machinery (13a gate, 13b quota_sentinel, 13c dead helpers, 13d rate_ledger) | 2026-12-20 | _(this commit)_ | _(your run; the author's sandbox run: 9,047 passed, 0 failed, 107 skipped, 9 xfailed)_ |
-| PV-16 | API routes, Token Usage tab, frontend | | | |
+| PV-16 | API routes, Token Usage tab, frontend | 2026-12-21 | _(this commit)_ | _(your run; the author's sandbox run: 9,053 passed, 0 failed, 107 skipped, 9 xfailed; frontend `npm test` 52 passed)_ |
 | PV-17 | Residue gate and test cleanup | | | |
 | PV-18 | Env, CI, MCP, docs; flip defaults; remove keys except rollback ones | | | |
 | PV-19 | Staging soak, canary, rate-limit measurement, spend limits, go-live | | | |
@@ -402,6 +402,7 @@ Every deletion is listed here by file, with the date and the commit.
 | `backend/tests/unit/test_eo_quota_sentinel.py` | Rewritten: the tests of `_model_for`, the Tavily helpers, `get_rate_window_snapshot`, `check_and_alert` and the Cloudflare, unmetered, cooldown-record and Tavily snapshot branches are deleted; tests for the kept functions stay and new ones pin the slim snapshot and the Perplexity row | 2026-12-20 | _(this commit)_ | the code they tested is gone | same run |
 | `backend/utils/rate_ledger.py` (1,401 lines), `backend/tests/unit/test_rate_ledger_neurons.py` (266 lines) | The free-tier ledger and its only test file | 2026-12-20 | _(this commit)_ | the importer gate `grep -rnE '(from\|import) .*rate_ledger' backend --include=*.py \| grep -v '^backend/tests/'` prints nothing | PV-15 note 8 |
 | `backend/utils/llm_client.py` | `QUOTA_CONFIG` (the per-model free-tier table, 117 lines) and its one live read (the `daily_limit` of the `usage_update` event, which is now always `None`) | 2026-12-20 | _(this commit)_ | `grep -rn QUOTA_CONFIG backend --include=*.py` shows only comments and tests that assert its absence | PV-15 note 8 |
+| `frontend/app/components/tabs/TokenUsageTab.jsx` | The local `PROVIDER_COLOR` table, `colorFor`, `guessProvider` and `formatUsedQuota` (all moved, with changes, to the new `frontend/app/lib/quotaRows.js`), the "excludes X, no verified daily limit (QUOTA_CONFIG)" footnote of `OverallRollup`, and the "Quota (today, verified, cross-session)" title | 2026-12-21 | _(this commit)_ | `grep -nE "const PROVIDER_COLOR|function guessProvider|function formatUsedQuota|QUOTA_CONFIG" frontend/app/components/tabs/TokenUsageTab.jsx` prints nothing; `usage.test.mjs` asserts it | PV-16 note 2 |
 
 ## Notes PV-03 (2026-12-11)
 
@@ -1349,3 +1350,46 @@ Four steps, as the guide orders them, one commit each (13c first because it was 
 10. **Checks to run** (yours), from `backend/`: the greps in note 8; `ruff check .`;
     `pytest tests/unit/test_concurrency_gate_characterization.py tests/unit/test_eo_quota_sentinel.py tests/unit/test_pv15_quota_surfaces.py tests/integration/test_reliability_overhaul_gate.py tests/static -q`;
     then `pytest tests/unit tests/integration tests/static -rs`. **Rollback:** revert the last step's commit only (they are separate).
+
+
+## Notes PV-16 (2026-12-21): API route, Token Usage tab, frontend
+
+1. **New route `GET /api/system/key-balancer-stats`** (`api/routes/system.py`, same `Depends(require_auth)` as its neighbours). It returns
+   `{"balancer": key_balancer.snapshot(), "effort_calls": run_settings.effort_counts(), "ledger_events": {"reroute": n, "wait": n}}`. `balancer` is
+   per pool and key (`in_flight`, `concurrency_limit`, `requests_60s`, `tokens_60s`, `rate_limited_count`, `avg_wait_s`, `blocked`, `unhealthy`, ...)
+   plus a `settings` dict of numbers; key NAMES only, never a value. `effort_calls` is `{"<mode>/<level>": calls}`; `ledger_events` takes only
+   `reroute` and `wait` from `get_ledger_event_stats()` (not `provider_failure` or `reroute_rate`). `tests/unit/test_pv16_key_balancer_stats_route.py`
+   (6 tests): 401 without a login, the shape, a configured key shows live numbers under its name, the effort keys, only the two ledger counters, and
+   **a recognisable secret set as a pool key never appears in the response text** (the key's name does). `tests/unit/test_key_balancer.py`'s importer
+   pin now lists `api/routes/system.py` (a read-only caller of `snapshot`). The `/api/quota` comment that said "PV-16 reworks this route" now points
+   at the new route; `/api/quota` itself is unchanged.
+2. **Token Usage tab.** The pure helpers moved out of the `.jsx` into the new, import-free `frontend/app/lib/quotaRows.js` so plain `node` can test them:
+   `PROVIDER_COLOR` (every old colour unchanged, so usage history from before the switch still shows; **`anthropic` `#ec4899` and `perplexity`
+   `#84cc16` added**, chosen as the two colours furthest in CIE Lab distance from every existing one and from each other), `colorFor`, `guessProvider`
+   (by upper-case substring of the key variable's name), `usedCount`, `percentDisplay`, `isNearLimit`, `formatUsedQuota`, `quotaRows`. All are null-safe:
+   no "NaN" can reach the page. `TokenUsageTab.jsx` imports them; the quota panel is titled "Requests today (per key, cross-session)", rows are sorted
+   by pct, then today's count, then name, and a key the balancer has blocked (`cooling_down`) shows a "paused" tag. `OverallRollup` lost its footnote
+   about providers "excluded for lack of a verified daily limit" (every provider is listed now) and has one line pointing at the per-key panel.
+   Behaviour kept: the history chart, the per-session rollup and the `UsagePanel` mounts are untouched.
+3. **Frontend test.** `app/lib/__tests__/usage.test.mjs` gained a section (40 assertions) that loads the REAL `lib/quotaRows.js` with `loadSource` and no
+   `imports`: colours (old ones unchanged, new ones present, no two equal, fallback), provider guess for the four key families (`PROD_GROQ_120B_KEY_n`,
+   `PROD_GEMINI_KEY_n`, `PROD_ANTHROPIC_KEY_n`, `PERPLEXITY_API_KEY`), a snapshot in the PV-15 shape (one row per configured key plus Perplexity, `quota`/`pct`
+   `null`, `unmetered` true), row text, order, the paused flag, no "NaN" or "undefined", and `null`, `[]`, a string, a number or garbage entries giving no rows;
+   plus static wiring checks that `TokenUsageTab.jsx` imports `lib/quotaRows`, has none of the three local helpers, still reads `/api/quota` and shows
+   "paused". (`loadSource` paths are relative to `workbench/__tests__`, so the file is `"../../quotaRows.js"`.)
+4. **Guide item 1, checked.** `AppShell.jsx`, `NotebooksTab.jsx` and `SessionContext.jsx` do not read `/api/quota` or `/api/usage/history` (their "quota"
+   mentions are a `quota_alert` event comment and localStorage quota); only `TokenUsageTab.jsx` consumes `/api/quota`. `/api/usage/history` keeps its
+   `{dates, providers, accounts}` shape and includes a Perplexity row (PV-15).
+5. **Known, left on purpose.** `usage_update` still carries `daily_limit`, always `null` (the tab treats it as "no limit"). `check_and_alert` is gone, so
+   the `quota_alert` event is never emitted and its handler in `AppShell.jsx` is dead but harmless. `cooldown_until` is always `null` (the balancer does
+   not publish when a block ends). `agents/generic_worker.PROVIDER_DEFAULT_MODEL`, `tests/manual/test_openrouter.py`, `backend/.env.example` and
+   `scripts/pv00_baseline.py` stay for PV-17 and PV-18, as PV-15 note 7 says.
+6. **What the author ran** (Linux sandbox, Python 3.12, Node 22, no database, no provider keys): `ruff check .` clean; three slices covering
+   `tests/unit`, `tests/integration` and `tests/static`: 3,096 passed / 100 skipped, 1,525 passed, 4,432 passed / 7 skipped / 9 xfailed (0 failed; 6 more
+   than PV-15's 4,426, the new route tests); frontend `node app/lib/__tests__/usage.test.mjs` all assertions passed, `npm test` 52 passed, 0 failed;
+   `npx next lint --file app/components/tabs/TokenUsageTab.jsx --file app/lib/quotaRows.js` no warnings or errors. **Not run:** `next build`, the whole-repo
+   `next lint`, and anything in a browser.
+7. **Checks to run** (yours): from `backend/`: `ruff check .`; `pytest tests/unit/test_pv16_key_balancer_stats_route.py tests/unit/test_key_balancer.py tests/unit/test_pv15_quota_surfaces.py -q`;
+   from `frontend/`: `npm ci; npx next lint; npm test`. **Visual check in staging** (the author could not): one row per configured production key plus
+   Perplexity, the right colours, no "NaN", the seven-day history chart includes Perplexity, and `GET /api/system/key-balancer-stats` shows live numbers after
+   a few calls. **Rollback:** revert this commit (it touches only the route, the tab, the new helper and tests).
