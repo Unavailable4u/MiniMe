@@ -73,7 +73,7 @@ class TestWriteOneVariant:
         monkeypatch.setattr(content_adapter_pool.conversation_memory, "get_full_context",
                              lambda session_id, owner_id=None: "")
         mock_llm.set_response("adapted tweet")
-        content_adapter_pool._write_one_variant("twitter", "core msg", "GROQ_API_KEY", 1)
+        content_adapter_pool._write_one_variant("twitter", "core msg", "PROD_GROQ_120B_KEY_1", 1)
         system_prompt = mock_llm.mock.call_args.args[0]
         assert "X/Twitter" in system_prompt
         assert "280 characters" in system_prompt
@@ -82,7 +82,7 @@ class TestWriteOneVariant:
         monkeypatch.setattr(content_adapter_pool.conversation_memory, "get_full_context",
                              lambda session_id, owner_id=None: "")
         mock_llm.set_response("adapted content")
-        content_adapter_pool._write_one_variant("reddit_post", "core msg", "GROQ_API_KEY", 1)
+        content_adapter_pool._write_one_variant("reddit_post", "core msg", "PROD_GROQ_120B_KEY_1", 1)
         system_prompt = mock_llm.mock.call_args.args[0]
         assert "Platform: reddit_post" in system_prompt
         assert "No specific format rules are on file" in system_prompt
@@ -92,7 +92,7 @@ class TestWriteOneVariant:
                              lambda session_id, owner_id=None: "")
         mock_llm.set_response("```\nclean content\n```")
         platform, content = content_adapter_pool._write_one_variant(
-            "linkedin", "core msg", "GROQ_API_KEY", 1
+            "linkedin", "core msg", "PROD_GROQ_120B_KEY_1", 1
         )
         assert platform == "linkedin"
         assert content == "clean content"
@@ -102,7 +102,7 @@ class TestWriteOneVariant:
                              lambda session_id, owner_id=None: "")
         mock_llm.set_response("x")
         content_adapter_pool._write_one_variant("facebook", "launch our new widget",
-                                                  "GROQ_API_KEY", 1)
+                                                  "PROD_GROQ_120B_KEY_1", 1)
         user_content = mock_llm.mock.call_args.args[1]
         assert "CORE MESSAGE:\nlaunch our new widget" in user_content
 
@@ -110,7 +110,7 @@ class TestWriteOneVariant:
         monkeypatch.setattr(content_adapter_pool.conversation_memory, "get_full_context",
                              lambda session_id, owner_id=None: "we are playful and bold")
         mock_llm.set_response("x")
-        content_adapter_pool._write_one_variant("facebook", "core msg", "GROQ_API_KEY", 1,
+        content_adapter_pool._write_one_variant("facebook", "core msg", "PROD_GROQ_120B_KEY_1", 1,
                                                   session_id="sess1")
         user_content = mock_llm.mock.call_args.args[1]
         assert user_content.index("we are playful and bold") < user_content.index("CORE MESSAGE:")
@@ -119,7 +119,7 @@ class TestWriteOneVariant:
         monkeypatch.setattr(content_adapter_pool.conversation_memory, "get_full_context",
                              lambda session_id, owner_id=None: "")
         mock_llm.set_response("x")
-        content_adapter_pool._write_one_variant("facebook", "core msg", "GROQ_API_KEY", 1)
+        content_adapter_pool._write_one_variant("facebook", "core msg", "PROD_GROQ_120B_KEY_1", 1)
         user_content = mock_llm.mock.call_args.args[1]
         assert "Brand voice" not in user_content
 
@@ -128,7 +128,7 @@ class TestWriteOneVariant:
                              lambda session_id, owner_id=None: "")
         mock_llm.set_response("   ")
         platform, content = content_adapter_pool._write_one_variant(
-            "twitter", "core msg", "GROQ_API_KEY", 1
+            "twitter", "core msg", "PROD_GROQ_120B_KEY_1", 1
         )
         assert "CONTENT ADAPTER FAILED" in content
         assert "twitter" in content
@@ -138,7 +138,7 @@ class TestWriteOneVariant:
                              lambda session_id, owner_id=None: "")
         mock_llm.raise_on_call(RuntimeError("every provider in the chain failed"))
         platform, content = content_adapter_pool._write_one_variant(
-            "twitter", "core msg", "GROQ_API_KEY", 1
+            "twitter", "core msg", "PROD_GROQ_120B_KEY_1", 1
         )
         assert platform == "twitter"
         assert "CONTENT ADAPTER FAILED" in content
@@ -206,7 +206,7 @@ class TestRun:
         monkeypatch.setattr(content_adapter_pool.conversation_memory, "get_full_context",
                              lambda session_id, owner_id=None: "")
         monkeypatch.setattr(content_adapter_pool, "_select_workers_for_role",
-                             lambda role_tag, count, key_override, **kw: ["GROQ_API_KEY"])
+                             lambda role_tag, count, key_override, **kw: ["PROD_GROQ_120B_KEY_1"])
         write(KEYS["content_targets"], {"core_message": "existing brief", "platforms": ["twitter"]})
         mock_llm.set_response("adapted")
         results = content_adapter_pool.run()
@@ -218,7 +218,7 @@ class TestRun:
         monkeypatch.setattr(content_adapter_pool.conversation_memory, "get_full_context",
                              lambda session_id, owner_id=None: "")
         monkeypatch.setattr(content_adapter_pool, "_select_workers_for_role",
-                             lambda role_tag, count, key_override, **kw: ["GROQ_API_KEY"])
+                             lambda role_tag, count, key_override, **kw: ["PROD_GROQ_120B_KEY_1"])
         # First call (brief derivation) returns a brief; subsequent calls
         # (per-platform variant writes) return plain content.
         mock_llm.set_sequence([
@@ -236,7 +236,7 @@ class TestRun:
         def fake_select(role_tag, count, key_override, **kw):
             captured["role_tag"] = role_tag
             captured["count"] = count
-            return ["GROQ_API_KEY"]
+            return ["PROD_GROQ_120B_KEY_1"]
 
         monkeypatch.setattr(content_adapter_pool, "_select_workers_for_role", fake_select)
         write(KEYS["content_targets"], {"core_message": "m", "platforms": ["twitter"]})
@@ -251,7 +251,7 @@ class TestRun:
         captured = {}
         monkeypatch.setattr(content_adapter_pool, "_select_workers_for_role",
                              lambda role_tag, count, key_override, **kw: (
-                                 captured.__setitem__("count", count), ["GROQ_API_KEY"])[1])
+                                 captured.__setitem__("count", count), ["PROD_GROQ_120B_KEY_1"])[1])
         write(KEYS["content_targets"], {"core_message": "m", "platforms": ["twitter"]})
         mock_llm.set_response("x")
         content_adapter_pool.run(expanded=True)

@@ -2,8 +2,8 @@
 tests/manual/smoke_tool_calling.py -- S05's 20-call tool-calling smoke test (build plan decision D3).
 
     python backend/tests/manual/smoke_tool_calling.py                       # first provider that has a key
-    python backend/tests/manual/smoke_tool_calling.py --provider mistral --models mistral-medium-latest
-    python backend/tests/manual/smoke_tool_calling.py --models openai/gpt-oss-120b,qwen/qwen3.6-27b --calls 40
+    python backend/tests/manual/smoke_tool_calling.py --provider gemini --models gemini-3.1-flash-lite
+    python backend/tests/manual/smoke_tool_calling.py --models openai/gpt-oss-120b,openai/gpt-oss-20b --calls 40
     python backend/tests/manual/smoke_tool_calling.py --list                # show the probes, spend nothing
 
 WHAT IT ANSWERS: "which OpenAI-compatible model should M2C use while it is being built?" It sends 20 real,
@@ -14,11 +14,13 @@ and is never collected by pytest. Based on MiniLocker's bake-off (draft repo 545
 bakeoff.py): same idea (probes, "usable" vs "clean", a verdict), rewritten for streaming, the P00 tools and this
 repo's key conventions. No code is imported from that repo.
 
-KEYS. Selected by the environment variables the repo already uses, and loaded from backend/.env if present:
-GROQ_API_KEY[_N], MISTRAL_API_KEY[_N], GEMINI_API_KEY[_N], OPENROUTER_API_KEY[_N], HUGGINGFACE_API_KEY[_N]. With no
-key set the script prints a SKIPPED message and exits 0 without making a request. `--provider` picks the provider,
-`--key-env` a specific variable, and `--base-url` (with `--key-env`) any other OpenAI-compatible endpoint.
-Provider clients come from utils/llm_client.py's own factories (the same ones the chains use).
+KEYS. Found through the model catalog's key pools (eo/model_catalog.py `pool_keys`), loaded from backend/.env if
+present: PROD_GROQ_120B_KEY_<n> and PROD_GROQ_20B_KEY_<n> (provider groq), PROD_GEMINI_KEY_<n> (provider gemini), or,
+with MINIME_USE_DEV_KEYS=1, the pool's one DEV_* key. Anthropic is not offered here: it has its own adapter, not this
+OpenAI-compatible one. With no key set the script prints a SKIPPED message and exits 0 without making a request.
+`--provider` picks the provider, `--key-env` a specific variable (that key is used as named, not leased from the key
+balancer), and `--base-url` (with `--key-env`) any other OpenAI-compatible endpoint. Provider clients come from
+utils/llm_client.py's own factories (the same ones the chains use). Names only are printed, never a key's value.
 
 HOW TO READ THE REPORT
   * Each call is ONE attempt: no retries, no nudges. That is deliberate. The adapter's repairs are part of what is
@@ -58,6 +60,7 @@ if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
 from codeagent.adapters.openai_compat import OpenAICompatAdapter  # noqa: E402
+from eo import model_catalog  # noqa: E402
 from codeagent.model_adapter import (  # noqa: E402
     Completion,
     Message,
@@ -74,11 +77,12 @@ ABORT_AFTER = 4
 MAX_TOKENS = 1500
 DEFAULT_CALLS = 20
 
-PROVIDER_ORDER = ("groq", "mistral", "gemini", "openrouter", "huggingface")
-KEY_PREFIX = {"groq": "GROQ_API_KEY", "mistral": "MISTRAL_API_KEY", "gemini": "GEMINI_API_KEY",
-              "openrouter": "OPENROUTER_API_KEY", "huggingface": "HUGGINGFACE_API_KEY"}
-DEFAULT_MODEL = {"groq": "openai/gpt-oss-120b", "mistral": "mistral-medium-latest", "gemini": "gemini-3.6-flash",
-                 "openrouter": "openrouter/free", "huggingface": "openai/gpt-oss-120b:fastest"}
+# PV-17: the providers this adapter serves (OpenAI-compatible: groq and gemini), the catalog key pools that hold
+# each one's keys, and the model each defaults to (the catalog's own model id).
+PROVIDER_ORDER = ("groq", "gemini")
+PROVIDER_POOLS = {"groq": ("groq-120b", "groq-20b"), "gemini": ("gemini",)}
+DEFAULT_MODEL = {"groq": model_catalog.MODELS["gpt-oss-120b"]["id"],
+                 "gemini": model_catalog.MODELS["gemini-3-1-flash-lite"]["id"]}
 
 SYSTEM = ("You are M2C, a coding agent working in the user's project directory. Use the provided tools to act; "
           "call a tool whenever the task needs one, and answer in plain text only when no tool is needed. "
@@ -389,22 +393,32 @@ def render(results) -> str:
 # ---------------------------------------------------------------------------------------------
 
 def _key_env_names(environ, provider):
-    """Environment variable names for a provider's keys that hold a value, base name first then _1, _2 ..."""
-    prefix = KEY_PREFIX[provider]
-    rx = re.compile(rf"^{prefix}(?:_(\d+))?$")
+    """Names of a provider's configured keys (the catalog pools' `pool_keys`), in pool order, then number."""
     found = []
-    for name, value in environ.items():
-        m = rx.match(name)
-        if m and str(value).strip():
-            found.append((int(m.group(1)) if m.group(1) else -1, name))
-    return [n for _, n in sorted(found)]
+    for pool in PROVIDER_POOLS[provider]:
+        for name in model_catalog.pool_keys(pool, environ):
+            if name not in found:                    # groq-120b and groq-20b share one dev key
+                found.append(name)
+    return found
+
+
+def _provider_for_key_env(key_env):
+    """The provider whose pool owns a key variable (a PROD_ key by prefix, a DEV_ key by name), or None."""
+    for provider in PROVIDER_ORDER:
+        for pool in PROVIDER_POOLS[provider]:
+            spec = model_catalog.POOLS[pool]
+            if key_env == spec["dev_key_env"] or key_env.startswith(spec["key_prefix"]):
+                return provider
+    return None
 
 
 def _skip(out, err, why):
-    names = ", ".join(f"{KEY_PREFIX[p]}[_N]" for p in PROVIDER_ORDER)
+    names = ", ".join(model_catalog.POOLS[pool]["key_prefix"] + "<n>"
+                      for p in PROVIDER_ORDER for pool in PROVIDER_POOLS[p])
     print(f"SKIPPED: {why}", file=out)
-    print(f"Set one of these (in the environment or backend/.env): {names}; or pass --base-url with --key-env "
-          f"for another OpenAI-compatible endpoint. No request was made.", file=out)
+    print(f"Set one of these (in the environment or backend/.env): {names} (or, with MINIME_USE_DEV_KEYS=1, a "
+          f"DEV_* key); or pass --base-url with --key-env for another OpenAI-compatible endpoint. No request was "
+          f"made.", file=out)
     return 0
 
 
@@ -468,7 +482,7 @@ def main(argv=None, *, environ=None, out=None, err=None, adapter_factory=None) -
             return _skip(out, err, "--base-url needs --key-env naming the variable that holds its key.")
         provider = provider or "openai_compat"
     elif key_env:
-        provider = provider or next((p for p in PROVIDER_ORDER if key_env.startswith(KEY_PREFIX[p])), None)
+        provider = provider or _provider_for_key_env(key_env)
         if provider is None:
             ap.error("--key-env does not look like a known provider key; add --provider")
     else:

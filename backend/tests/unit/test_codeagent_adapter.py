@@ -1234,14 +1234,14 @@ def test_smoke_script_skips_cleanly_without_any_key(monkeypatch):
     code = smoke.main([], environ={}, out=out, err=err)
     text = out.getvalue() + err.getvalue()
     assert code == 0
-    assert "SKIPPED" in text and "GROQ_API_KEY" in text and "MISTRAL_API_KEY" in text
+    assert "SKIPPED" in text and "PROD_GROQ_120B_KEY_" in text and "PROD_GEMINI_KEY_" in text
 
 
 def test_smoke_script_skips_cleanly_when_the_named_key_is_empty():
     smoke = _load_smoke()
     out, err = io.StringIO(), io.StringIO()
-    assert smoke.main(["--provider", "groq", "--key-env", "GROQ_API_KEY"], environ={"GROQ_API_KEY": "  "},
-                      out=out, err=err) == 0
+    assert smoke.main(["--provider", "groq", "--key-env", "PROD_GROQ_120B_KEY_1"],
+                      environ={"PROD_GROQ_120B_KEY_1": "  "}, out=out, err=err) == 0
     assert "SKIPPED" in out.getvalue() + err.getvalue()
 
 

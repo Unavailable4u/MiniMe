@@ -34,7 +34,7 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | PV-14 | Gut the retry engine; wire in the balancer and the effort | 2026-12-20 | _(this commit)_ | _(your run; nothing was run by the author)_ |
 | PV-15 | Retire the pool machinery (13a gate, 13b quota_sentinel, 13c dead helpers, 13d rate_ledger) | 2026-12-20 | _(this commit)_ | _(your run; the author's sandbox run: 9,047 passed, 0 failed, 107 skipped, 9 xfailed)_ |
 | PV-16 | API routes, Token Usage tab, frontend | 2026-12-21 | _(this commit)_ | _(your run; the author's sandbox run: 9,053 passed, 0 failed, 107 skipped, 9 xfailed; frontend `npm test` 52 passed)_ |
-| PV-17 | Residue gate and test cleanup | | | |
+| PV-17 | Residue gate and test cleanup | 2026-12-21 | _(this commit)_ | _(your run; the author's sandbox run: 9,066 passed, 0 failed, 107 skipped, 9 xfailed)_ |
 | PV-18 | Env, CI, MCP, docs; flip defaults; remove keys except rollback ones | | | |
 | PV-19 | Staging soak, canary, rate-limit measurement, spend limits, go-live | | | |
 | PV-20 | Remove rollback paths, revoke old keys (14 days after go-live) | | | |
@@ -403,6 +403,10 @@ Every deletion is listed here by file, with the date and the commit.
 | `backend/utils/rate_ledger.py` (1,401 lines), `backend/tests/unit/test_rate_ledger_neurons.py` (266 lines) | The free-tier ledger and its only test file | 2026-12-20 | _(this commit)_ | the importer gate `grep -rnE '(from\|import) .*rate_ledger' backend --include=*.py \| grep -v '^backend/tests/'` prints nothing | PV-15 note 8 |
 | `backend/utils/llm_client.py` | `QUOTA_CONFIG` (the per-model free-tier table, 117 lines) and its one live read (the `daily_limit` of the `usage_update` event, which is now always `None`) | 2026-12-20 | _(this commit)_ | `grep -rn QUOTA_CONFIG backend --include=*.py` shows only comments and tests that assert its absence | PV-15 note 8 |
 | `frontend/app/components/tabs/TokenUsageTab.jsx` | The local `PROVIDER_COLOR` table, `colorFor`, `guessProvider` and `formatUsedQuota` (all moved, with changes, to the new `frontend/app/lib/quotaRows.js`), the "excludes X, no verified daily limit (QUOTA_CONFIG)" footnote of `OverallRollup`, and the "Quota (today, verified, cross-session)" title | 2026-12-21 | _(this commit)_ | `grep -nE "const PROVIDER_COLOR|function guessProvider|function formatUsedQuota|QUOTA_CONFIG" frontend/app/components/tabs/TokenUsageTab.jsx` prints nothing; `usage.test.mjs` asserts it | PV-16 note 2 |
+| `backend/utils/llm_client.py` | `CLASSIFY_INTENT_KEY_ENV` (the retired `GROQ_API_KEY` fallback of `classify_tool_intent()`) | 2026-12-21 | _(this commit)_ | `grep -rn CLASSIFY_INTENT_KEY_ENV backend --include=*.py` finds only the test that pins its absence (`test_the_retired_fallback_constant_is_gone`) | PV-17 note 7 |
+| `backend/agents/generic_worker.py` | `PROVIDER_DEFAULT_MODEL` (a 100-line table of seven providers' default models; its one reader, `eo/quota_sentinel._model_for`, went in PV-15) and the comment that described that reader | 2026-12-21 | _(this commit)_ | `grep -rn PROVIDER_DEFAULT_MODEL backend --include=*.py` finds only comments and test docstrings, `eo/dynamic_chain.py`'s own catalog-backed table (kept, pinned by `test_dynamic_chain_catalog.py`) and a comment in `evals/promptfoo/providers/role_provider.py` (PV-18); `tests/unit/test_pv17_generic_worker_defaults.py` pins the absence | PV-17 note 7 |
+| `backend/tests/manual/test_groq2.py`, `backend/tests/manual/test_openrouter.py` | Two hand-run scripts: one pinged `GROQ_API_KEY_2` (a retired concept, the pool has no "second key"), the other the OpenRouter API | 2026-12-21 | _(this commit)_ | `grep -rn _get_openrouter backend --include=*.py` finds nothing; `grep -rn "test_openrouter\|test_groq2" . ` finds only the two files themselves, `PATCHES.md` and the name of a different, older file in a docstring of `test_retry_policy_regression.py`; neither file is collected (`pytest.ini` testpaths) or run by CI | not collected by the suite; PV-17 note 7 |
+| `backend/scripts/test_all_keys.py` | Rewritten, not deleted: the Cloudflare, OpenRouter, Mistral and Hugging Face pings and the regex key patterns (259 lines to about 150) | 2026-12-21 | _(this commit)_ | `scripts/test_all_keys.py` is run by hand; nothing imports it | not run against live keys (PV-17 note 3) |
 
 ## Notes PV-03 (2026-12-11)
 
@@ -1393,3 +1397,64 @@ Four steps, as the guide orders them, one commit each (13c first because it was 
    from `frontend/`: `npm ci; npx next lint; npm test`. **Visual check in staging** (the author could not): one row per configured production key plus
    Perplexity, the right colours, no "NaN", the seven-day history chart includes Perplexity, and `GET /api/system/key-balancer-stats` shows live numbers after
    a few calls. **Rollback:** revert this commit (it touches only the route, the tab, the new helper and tests).
+
+## Notes PV-17 (2026-12-21): the residue gate over the whole backend, and test cleanup
+
+1. **The gate** (`tests/unit/_legacy_key_lint.py`, `tests/unit/test_no_legacy_keys.py`). `ALLOWED_IN_FILE` is the single allowlist. It scans every
+   non-test `.py` under `backend/` (`production_files()`: it skips `tests`, `node_modules`, `venv`, `.venv`, `__pycache__`, `.git`), so `scripts/` and
+   `evals/` are covered, and a retired name used as code (a string literal or an identifier; docstrings and comments do not count) outside the list fails.
+   It fails the other way too: an entry whose file is missing, has no hit, or lists a name the file no longer uses is stale. Entries and why:
+   `eo/model_catalog.py` (the whole file: its refusal patterns write the retired names down); `agents/component_spec_lookup.py` and
+   `scripts/test_digikey_debug_fix.py` (`DIGIKEY`: parts-catalog lookups, not LLM providers); **until PV-20** `utils/web_search.py` (`TAVILY`,
+   `EXA_API_KEY`), `utils/embedding.py`, `check_hf_embedding.py`, `scripts/embedding_parity.py` (`HUGGINGFACE_API_KEY`); **until PV-18**
+   `evals/promptfoo/providers/output_organizer_provider.py` (`GROQ_API_KEY`) and `role_provider.py` (`GROQ_API_KEY`, `OPENROUTER_API_KEY`,
+   `MISTRAL_API_KEY`, `GEMINI_API_KEY`). 8 new gate tests (a hit outside the list fails; a stale entry fails; the scan covers scripts and evals; the list
+   names only existing files; an allowed name does not allow another retired name in the same file; a whole-file entry still needs a hit).
+2. **Judgment call, please check against the guide.** The allowlist as handed over did not name the two eval providers, `scripts/test_digikey_debug_fix.py`
+   or `scripts/embedding_parity.py`. They are allowed with an "until PV-18/PV-20" comment instead of migrating the CI secrets
+   (`.github/workflows/ci.yml` names `GROQ_API_KEY: ${{ secrets.CI_GROQ_API_KEY_2 }}` and `GROQ_API_KEY_GRADING`; the promptfoo configs and README
+   name them too), which the author could not verify. If the guide places them elsewhere, move the entries. **When PV-18 and PV-20 move those files,
+   delete the matching entries or the gate fails (by design).**
+3. **`scripts/test_all_keys.py` rewritten.** It finds keys through `model_catalog.POOLS` / `pool_keys` (the `PROD_*` names, or each pool's `DEV_*` key
+   with `MINIME_USE_DEV_KEYS=1`), pings groq and gemini (OpenAI-shaped) and anthropic, and prints names only. Its test-looking functions are now `ping_*`
+   so pytest cannot collect them. **Not run against live keys.**
+4. **Behaviour change: `classify_tool_intent()`.** With no key in the groq-120b pool it now returns
+   `{"tool_calls": [], "ambiguous": False, "content": None, "error": "no groq-120b key configured"}` and never builds a client; before, it fell back to
+   the retired `GROQ_API_KEY`. With a key it uses the pool's first one. Pinned by `test_pv17_classify_intent_key.py` (3 tests).
+5. **Tests rewritten to catalog names** (opaque fixture strings; each file re-run): `test_agent_code_writer_lean`, `test_agent_documentation_agent`,
+   `test_agent_prompt_writer_lean`, `test_agent_idea_planner`, `test_agent_reviewer_fixer_lean`, `test_agent_content_adapter_pool`, `test_router`,
+   `tests/integration/test_usage_logging.py` and `test_dynamic_chain_redundancy_gate.py` (kept: it still proves `build_fallback_chain` ignores
+   `quota_status` and never returns an all-Groq chain). `tests/integration/test_eo_inspector.py`: its live-fixture skip now asks for a groq-20b pool key
+   (the Inspector's first model since PV-11a), not `EO_INSPECTOR_GROQ_KEY_1`; the `import os` that left unused is gone. Manual (`tests/manual/`, hand-run,
+   not in CI): `smoke_tool_calling.py` now serves groq and gemini through the catalog pools (`--key-env` still pins one key, which is used as named, not
+   leased) with its two unit tests in `test_codeagent_adapter.py` changed to match; `test_groq.py` uses the first groq-120b key;
+   `test_capability_coverage.py` and `test_tool_calling.py` read the pool key and set the cassette-replay placeholder under the pool's name
+   (the `DEV_*` name with dev keys), as `classify_tool_intent()` needs; `cassettes/README.md` follows. **No cassette is recorded in the repo, so the replay
+   path of those two scripts was not run** (they skip).
+6. **Kept as they are** (the retired name is what is tested): `test_model_catalog`, `test_eo_panel_legacy_hints`, `test_dynamic_chain_catalog`,
+   `test_pv11a/b/d_chains`, `test_pv13_code_agent`, `test_codeagent_hello`, `test_agent_responder` (an old key name resolved to the key it now means),
+   `test_registry_catalog_view` (no retired name is an account), `test_eo_quota_sentinel` (line 155, an absence check), `test_no_legacy_keys`,
+   `_legacy_key_lint`, `test_eval_output_organizer_provider` (pins the allowlisted `PINNED_STEP`; revisit in PV-18). **Left for PV-20:**
+   `test_agent_duplication_checker`, `test_agent_memory_search`, `test_embedding_local`, `test_web_search_perplexity`. After this patch the scan of
+   `tests/` finds 177 hits, all in the files named here.
+7. **Deletions** are in the table above: `CLASSIFY_INTENT_KEY_ENV`; `agents/generic_worker.PROVIDER_DEFAULT_MODEL` (PV-15 note 7 left it to this gate: no
+   reader remains; `eo/dynamic_chain.PROVIDER_DEFAULT_MODEL`, read from the catalog, is a different table and stays); `tests/manual/test_groq2.py` and
+   `test_openrouter.py`. Test docstrings in a few `test_agent_*` files still talk about `generic_worker.PROVIDER_DEFAULT_MODEL` and `quota_sentinel._model_for`
+   as an import hazard; they are comments only and were left.
+8. **What the author ran** (Linux sandbox, Python 3.12.3, `backend/requirements.txt`, no database, no provider keys): `ruff check .` clean. Four slices that
+   together cover `tests/unit`, `tests/integration` and `tests/static` (the same three-way split as PV-15/16, with the `test_eo_*` and `test_codeagent_adapter`
+   slice kept under 300 s): 753 passed / 100 skipped (integration, static, `test_key_balancer`, `test_effort`, `test_llm_client_anthropic`); 2,474 passed
+   (`test_eo_*`, `test_codeagent_adapter`); 1,525 passed (`test_agent_*`); 4,314 passed / 7 skipped / 9 xfailed (everything else). **Total 9,066 passed,
+   0 failed, 107 skipped, 9 xfailed.** A Windows checkout can differ; run the suite once yourself.
+9. **Why the count moved** (PV-16 sandbox run: 9,053 passed, 107 skipped, 9 xfailed; PV-00: 7,551 passed, 107 skipped, 9 xfailed over the same three
+   directories): +13 passed, nothing skipped or lost. +8 gate tests (note 1), +3 `classify_tool_intent` tests (note 4), +2 pin tests
+   (`test_pv17_generic_worker_defaults.py`). No collected test was deleted: the two deleted scripts were never collected, and the redundancy-gate test was
+   kept. The skip and xfail counts are unchanged.
+10. **Left for PV-18 and PV-20, not touched here:** `backend/.env.example`, the `.github/workflows/ci.yml` secrets, the promptfoo configs and README (PV-18);
+    `utils/web_search.py`, `utils/embedding.py`, `check_hf_embedding.py`, `scripts/embedding_parity.py` (PV-20). `scripts/pv00_baseline.py` (repo root) is the
+    PV-00 measuring tool; it names the retired keys on purpose and skips missing files, so it is unchanged.
+11. **Checks to run** (yours), from `backend/`: `ruff check .`; `pytest tests/unit/test_no_legacy_keys.py tests/unit/test_pv17_classify_intent_key.py
+    tests/unit/test_pv17_generic_worker_defaults.py tests/unit/test_codeagent_adapter.py tests/integration -q`; then `pytest tests/unit tests/integration
+    tests/static -rs`. Greps: `grep -rn CLASSIFY_INTENT_KEY_ENV backend --include=*.py` (only the pin test);
+    `grep -rn PROVIDER_DEFAULT_MODEL backend --include=*.py` (no `agents/generic_worker.py` line). Optional, with live keys: `python scripts/test_all_keys.py`
+    and `python tests/manual/smoke_tool_calling.py --list`. **Rollback:** revert this commit.

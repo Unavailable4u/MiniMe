@@ -1249,7 +1249,7 @@ def _stream_anthropic_step(client, model: str, system_prompt: str, user_content:
 #
 # This function is written to NEVER raise. A classification-only,
 # log-only feature must not be able to break (or even slow down) the
-# real send path if GROQ_API_KEY is unset, Groq is down, or the model
+# real send path if the groq-120b key is unset, Groq is down, or the model
 # emits something unparseable -- any of those just means "no
 # classification this turn," not a failed message send. Callers get back
 # a dict with an "error" key instead of an exception.
@@ -1260,7 +1260,6 @@ def _stream_anthropic_step(client, model: str, system_prompt: str, user_content:
 # model, so openai/gpt-oss-120b was picked as the closer capability match
 # of the two suggested replacements -- qwen/qwen3.6-27b is used elsewhere.
 CLASSIFY_INTENT_MODEL = "openai/gpt-oss-120b"
-CLASSIFY_INTENT_KEY_ENV = "GROQ_API_KEY"  # PV-14: compatibility only; classify_tool_intent() uses the groq-120b pool
 
 
 # CHANGED — Phase 2 step 2.4 revisit, surfaced by Phase 5 step 5.8's
@@ -1360,18 +1359,22 @@ def classify_tool_intent(message: str, tools: list) -> dict:
     if not tools:
         return {"tool_calls": [], "ambiguous": False, "content": None, "error": "no tools available"}
 
-    # PV-14: the key comes from the groq-120b pool (the pool of
-    # CLASSIFY_INTENT_MODEL) -- its first configured key; CLASSIFY_INTENT_KEY_ENV
-    # stays only for compatibility and as the fallback when the pool is empty.
+    # PV-14/PV-17: the key comes from the groq-120b pool (the pool of
+    # CLASSIFY_INTENT_MODEL) -- its first configured key. With none configured the
+    # call fails open like every other failure here (the retired fallback name
+    # was removed in PV-17).
     try:
         _pool_key_names = _model_catalog.pool_keys("groq-120b")
     except Exception:
         _pool_key_names = []
-    _classify_key = _pool_key_names[0] if _pool_key_names else CLASSIFY_INTENT_KEY_ENV
+    if not _pool_key_names:
+        return {"tool_calls": [], "ambiguous": False, "content": None,
+                "error": "no groq-120b key configured"}
+    _classify_key = _pool_key_names[0]
     client = _get_groq(_classify_key)
     if client is None:
         return {"tool_calls": [], "ambiguous": False, "content": None,
-                 "error": f"{_classify_key} not set"}
+                "error": f"{_classify_key} not set"}
 
     try:
         response = client.chat.completions.create(

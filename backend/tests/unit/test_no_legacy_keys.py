@@ -1,16 +1,22 @@
 """
-tests/unit/test_no_legacy_keys.py -- PV-11 of the provider consolidation.
+tests/unit/test_no_legacy_keys.py -- PV-11 and PV-17 of the provider consolidation.
 
 After PV-11 no file names a retired key as code (a string literal or an
-identifier; docstrings and comments do not count). Each PV-11 batch appends its
-files to CLEAN_FILES, and this test asserts the lint finds nothing in them. The
-lint is tests/unit/_legacy_key_lint.py (guide, PV-11).
+identifier; docstrings and comments do not count). Each PV-11 batch appended its
+files to CLEAN_FILES, and the first test asserts the lint finds nothing in them.
+
+PV-17 is the residue gate: EVERY non-test .py file under backend/ is scanned, not
+only the files someone remembered to list. A file may name a retired key only if
+tests/unit/_legacy_key_lint.ALLOWED_IN_FILE says so, and the gate fails both
+ways: on a hit outside the allowlist, and on an allowlist entry that has no hit
+any more (a stale entry would hide the next regression). The lint is
+tests/unit/_legacy_key_lint.py (guide, PV-11 and PV-17).
 """
 import pathlib
 
 import pytest
 
-from tests.unit._legacy_key_lint import code_hits
+from tests.unit._legacy_key_lint import ALL_NAMES, ALLOWED_IN_FILE, code_hits, production_files, residue_report
 
 BACKEND = pathlib.Path(__file__).resolve().parents[2]
 
@@ -117,3 +123,93 @@ def test_digikey_is_allowed_in_component_spec_lookup_and_nowhere_else(tmp_path):
 
     assert [text for _line, text in code_hits(spec_lookup)] == ["GROQ_API_KEY"]
     assert len(code_hits(other)) == 4
+
+
+# ---------------------------------------------------------------------------
+# PV-17: the residue gate over the whole backend
+# ---------------------------------------------------------------------------
+
+def test_no_production_file_outside_the_allowlist_names_a_retired_key():
+    """Every non-test .py under backend/ (scripts and evals included). A hit here is a file that
+    still reads a retired key variable or provider: move it to the catalog's names, or, only if
+    the file is replaced in a named later patch, add it to ALLOWED_IN_FILE with that patch."""
+    offenders = residue_report(BACKEND)["offenders"]
+    assert offenders == {}, "retired key names used as code: " + "; ".join(
+        f"{rel}: {[text for _line, text in hits][:3]}" for rel, hits in sorted(offenders.items()))
+
+
+def test_every_allowlist_entry_is_still_needed():
+    """An entry whose file is gone, or whose names are no longer used, must be deleted: a
+    stale entry would let the next regression in that file through."""
+    assert residue_report(BACKEND)["stale"] == []
+
+
+def test_the_gate_scans_the_whole_backend():
+    """The scan is not a hand-kept list: it sees the directories that PV-11 never listed."""
+    files = production_files(BACKEND)
+    assert len(files) > 100
+    for expected in ("eo/model_catalog.py", "utils/llm_client.py", "scripts/test_all_keys.py",
+                     "evals/promptfoo/providers/role_provider.py", "codeagent/providers.py"):
+        assert expected in files
+    assert not any(f.startswith("tests/") for f in files)
+    assert not any("node_modules" in f.split("/") or "__pycache__" in f.split("/") for f in files)
+
+
+def test_the_allowlist_is_small_and_names_only_existing_files():
+    for rel, names in ALLOWED_IN_FILE.items():
+        assert (BACKEND / rel).is_file(), f"{rel} is allowlisted but does not exist"
+        assert names == ALL_NAMES or (isinstance(names, tuple) and names), f"{rel}: names must be a non-empty tuple"
+    assert [rel for rel, names in ALLOWED_IN_FILE.items() if names == ALL_NAMES] == ["eo/model_catalog.py"]
+
+
+def _tree(tmp_path, files):
+    for rel, source in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+    return tmp_path
+
+
+def test_the_gate_fails_on_a_hit_outside_the_allowlist(tmp_path):
+    root = _tree(tmp_path, {
+        "agents/clean.py": 'KEY = "PROD_GROQ_120B_KEY_1"\n',
+        "scripts/dirty.py": 'KEY = "GROQ_API_KEY"\n',
+        "tests/unit/test_x.py": 'KEY = "GROQ_API_KEY"\n',          # tests are not scanned
+        "node_modules/pkg/x.py": 'KEY = "GROQ_API_KEY"\n',           # nor are vendored trees
+    })
+    report = residue_report(root, table={})
+    assert sorted(report["offenders"]) == ["scripts/dirty.py"]
+    assert report["stale"] == []
+
+
+def test_the_gate_fails_on_an_allowlist_entry_with_no_hit(tmp_path):
+    root = _tree(tmp_path, {
+        "utils/uses_it.py": 'URL = "TAVILY_URL"\n',
+        "utils/cleaned_up.py": 'KEY = "PROD_GROQ_120B_KEY_1"\n',
+        "utils/half.py": 'URL = "TAVILY_URL"\n',
+    })
+    table = {
+        "utils/uses_it.py": ("TAVILY",),
+        "utils/cleaned_up.py": ("TAVILY",),            # no hit at all: stale
+        "utils/half.py": ("TAVILY", "EXA_API_KEY"),     # one name used, one not: the unused one is stale
+        "utils/gone.py": ("TAVILY",),                   # file missing: stale
+    }
+    report = residue_report(root, table=table)
+    assert report["offenders"] == {}
+    assert sorted(report["stale"]) == [
+        ("utils/cleaned_up.py", "TAVILY"), ("utils/gone.py", "(file missing)"), ("utils/half.py", "EXA_API_KEY"),
+    ]
+
+
+def test_an_allowed_name_does_not_allow_another_retired_name_in_the_same_file(tmp_path):
+    root = _tree(tmp_path, {"utils/web.py": 'A = "TAVILY_URL"\nB = "GROQ_API_KEY"\n'})
+    report = residue_report(root, table={"utils/web.py": ("TAVILY",)})
+    assert [text for _line, text in report["offenders"]["utils/web.py"]] == ["GROQ_API_KEY"]
+    assert report["stale"] == []
+
+
+def test_a_whole_file_entry_needs_a_hit_too(tmp_path):
+    root = _tree(tmp_path, {"eo/model_catalog.py": 'P = "^GROQ_API_KEY$"\n', "eo/other.py": "X = 1\n"})
+    assert residue_report(root, table={"eo/model_catalog.py": ALL_NAMES}) == {"offenders": {}, "stale": []}
+    root2 = _tree(tmp_path / "second", {"eo/model_catalog.py": "X = 1\n"})
+    assert residue_report(root2, table={"eo/model_catalog.py": ALL_NAMES})["stale"] == [("eo/model_catalog.py", ALL_NAMES)]

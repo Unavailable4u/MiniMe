@@ -9,8 +9,9 @@ Three layers, cheapest/most-deterministic first:
    the primary" scenario is reproducible without needing an actually-bad
    real key or real network access. Always run.
 3. Live fixtures (Part 8.4's actual task list) — real classify() calls
-   against real providers. Skipped automatically if EO_INSPECTOR_GROQ_KEY_1
-   isn't set, since these need real credentials and real network access,
+   against real providers. Skipped automatically if no key of the Groq 20B
+   pool (PROD_GROQ_20B_KEY_<n>, the Inspector's first model) is set, since
+   these need real credentials and real network access,
    and their point is calibrating against real model behavior, not CI
    hygiene. Run these yourself once your .env has real keys:
 
@@ -28,16 +29,15 @@ migrations that landed since the original file was written:
 
   - Quota-reality fix §4 (2026-07-30, see eo/inspector.py's own module
     docstring): GitHub Models retired -- utils/llm_client.py's
-    _get_github no longer exists at all. The Inspector's live CHAIN is
-    now Groq x2 (EO_INSPECTOR_GROQ_KEY_1/_2) -> Gemini x2
-    (GEMINI_API_KEY_10/_11), so the fallback-chain tests below mock
-    _get_groq and _get_gemini, not _get_groq and _get_github.
+    _get_github no longer exists at all. Since PV-11a the Inspector's CHAIN
+    is the `fast` slot of the model catalog (Groq 20B, then Gemini, then
+    Groq 120B), so the fallback-chain tests below mock _get_groq and
+    _get_gemini, not _get_groq and _get_github.
 """
-import os
-
 import pytest
 
 from eo import inspector
+from eo import model_catalog
 from tests.unit.pool_testkit import use_pool_keys
 from utils import key_balancer as kb
 
@@ -293,12 +293,12 @@ FIXTURES = [
      "obviously adaptive — ongoing multi-cycle project"),
 ]
 
-_HAS_REAL_KEY = bool(os.getenv("EO_INSPECTOR_GROQ_KEY_1"))
+_HAS_REAL_KEY = bool(model_catalog.pool_keys("groq-20b"))
 
 
 def test_live_fixtures():
     if not _HAS_REAL_KEY:
-        print("\n  SKIPPED (no EO_INSPECTOR_GROQ_KEY_1 set — set it in .env "
+        print("\n  SKIPPED (no PROD_GROQ_20B_KEY_<n> set — set one in .env "
               "and rerun with -s to see live classification results)")
         return
 

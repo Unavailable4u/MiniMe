@@ -120,9 +120,9 @@ def _patch_bus_and_emitter(monkeypatch):
 def test_usage_key_written_with_correct_provider_key_id_date(monkeypatch):
     fake_bus, _ = _patch_bus_and_emitter(monkeypatch)
 
-    llm_client.log_usage("groq", "GROQ_API_KEY_6", 150, agent_name="Test Agent")
+    llm_client.log_usage("groq", "PROD_GROQ_120B_KEY_6", 150, agent_name="Test Agent")
 
-    key = f"usage:groq:GROQ_API_KEY_6:{TODAY}"
+    key = f"usage:groq:PROD_GROQ_120B_KEY_6:{TODAY}"
     assert key in fake_bus.store
     assert fake_bus.store[key] == {"requests": 1, "tokens": 150}
 
@@ -130,33 +130,32 @@ def test_usage_key_written_with_correct_provider_key_id_date(monkeypatch):
 def test_usage_increments_on_repeated_calls(monkeypatch):
     fake_bus, _ = _patch_bus_and_emitter(monkeypatch)
 
-    # OR-4 (reliability_overhaul_plan.md): was "cerebras"/"CEREBRAS_API_KEY_1" --
-    # log_usage() is provider-agnostic, this is arbitrary test data, renamed to
-    # match Cerebras' full retirement rather than testing a retired provider.
-    llm_client.log_usage("openrouter", "OPENROUTER_API_KEY_1", 100, agent_name="Test Agent")
-    llm_client.log_usage("openrouter", "OPENROUTER_API_KEY_1", 200, agent_name="Test Agent")
+    # PV-17: log_usage() is provider-agnostic, this is arbitrary test data; it names a
+    # catalog key rather than a retired provider's.
+    llm_client.log_usage("gemini", "PROD_GEMINI_KEY_1", 100, agent_name="Test Agent")
+    llm_client.log_usage("gemini", "PROD_GEMINI_KEY_1", 200, agent_name="Test Agent")
 
-    key = f"usage:openrouter:OPENROUTER_API_KEY_1:{TODAY}"
+    key = f"usage:gemini:PROD_GEMINI_KEY_1:{TODAY}"
     assert fake_bus.store[key] == {"requests": 2, "tokens": 300}
 
 
 def test_tokens_none_only_increments_requests(monkeypatch):
-    """The Cloudflare/HF caveat (module docstring): a request with no
+    """The no-usage-object caveat (module docstring): a request with no
     usage object still counts as a request, but must not corrupt the
     token total by adding None to it."""
     fake_bus, _ = _patch_bus_and_emitter(monkeypatch)
 
-    llm_client.log_usage("huggingface", "HUGGINGFACE_API_KEY", None, agent_name="Duplication Checker")
-    llm_client.log_usage("huggingface", "HUGGINGFACE_API_KEY", None, agent_name="Duplication Checker")
+    llm_client.log_usage("gemini", "PROD_GEMINI_KEY_2", None, agent_name="Duplication Checker")
+    llm_client.log_usage("gemini", "PROD_GEMINI_KEY_2", None, agent_name="Duplication Checker")
 
-    key = f"usage:huggingface:HUGGINGFACE_API_KEY:{TODAY}"
+    key = f"usage:gemini:PROD_GEMINI_KEY_2:{TODAY}"
     assert fake_bus.store[key] == {"requests": 2, "tokens": 0}
 
 
 def test_usage_update_event_fires_with_correct_payload(monkeypatch):
     fake_bus, fake_emitter = _patch_bus_and_emitter(monkeypatch)
 
-    llm_client.log_usage("groq", "GROQ_API_KEY_6", 150, session_id="sess_abc",
+    llm_client.log_usage("groq", "PROD_GROQ_120B_KEY_6", 150, session_id="sess_abc",
                           tier=3, agent_name="Reviewer")
 
     assert len(fake_emitter.calls) == 1
@@ -168,7 +167,7 @@ def test_usage_update_event_fires_with_correct_payload(monkeypatch):
     # with (event_type, session_id, agent, payload) from log_usage().
     assert call["payload"]["tier"] == 3
     assert call["payload"]["provider"] == "groq"
-    assert call["payload"]["key_id"] == "GROQ_API_KEY_6"
+    assert call["payload"]["key_id"] == "PROD_GROQ_120B_KEY_6"
     assert call["payload"]["tokens_used_today"] == 150
     # No `model` was passed to this log_usage() call, so daily_limit can't
     # be resolved (QUOTA_CONFIG is keyed by [provider][model], not a flat
@@ -183,9 +182,9 @@ def test_no_session_id_still_writes_usage(monkeypatch):
     already covered in test_event_emission.py) is session-gated."""
     fake_bus, fake_emitter = _patch_bus_and_emitter(monkeypatch)
 
-    llm_client.log_usage("github", "GITHUB_MODELS_PAT", 42, agent_name="Test Writer")
+    llm_client.log_usage("gemini", "PROD_GEMINI_KEY_1", 42, agent_name="Test Writer")
 
-    key = f"usage:github:GITHUB_MODELS_PAT:{TODAY}"
+    key = f"usage:gemini:PROD_GEMINI_KEY_1:{TODAY}"
     assert fake_bus.store[key]["tokens"] == 42
     # emit_event is still CALLED (log_usage doesn't branch on session_id
     # itself), just with session_id=None -- confirm that, rather than
@@ -204,29 +203,29 @@ def test_log_usage_never_raises_on_bus_failure(monkeypatch):
 
     # Must not raise -- log_usage wraps its body in try/except per its
     # own docstring ("Never raises").
-    llm_client.log_usage("groq", "GROQ_API_KEY_6", 100, agent_name="Test Agent")
+    llm_client.log_usage("groq", "PROD_GROQ_120B_KEY_6", 100, agent_name="Test Agent")
 
 
 def test_log_usage_adapter_extracts_from_dict_shaped_usage(monkeypatch):
-    """Cloudflare's response returns usage as a plain dict, not an SDK
-    object with attributes -- _log_usage() must handle both shapes."""
+    """A response can return usage as a plain dict, not an SDK object
+    with attributes -- _log_usage() must handle both shapes."""
     fake_bus, _ = _patch_bus_and_emitter(monkeypatch)
 
     # Migration Part 27 §1 inserted `path` as its own positional param,
     # between `tier` and `agent_name` -- session_id, tier, path, agent_name.
-    llm_client._log_usage("cloudflare", "CLOUDFLARE_ACCOUNT_ID_2",
+    llm_client._log_usage("groq", "PROD_GROQ_20B_KEY_2",
                            {"total_tokens": 88}, None, None, None, "Reviewer")
 
-    key = f"usage:cloudflare:CLOUDFLARE_ACCOUNT_ID_2:{TODAY}"
+    key = f"usage:groq:PROD_GROQ_20B_KEY_2:{TODAY}"
     assert fake_bus.store[key] == {"requests": 1, "tokens": 88}
 
 
 def test_log_usage_adapter_handles_missing_usage_entirely(monkeypatch):
     fake_bus, _ = _patch_bus_and_emitter(monkeypatch)
 
-    llm_client._log_usage("cloudflare", "CLOUDFLARE_ACCOUNT_ID_2", None, None, None, None, "Reviewer")
+    llm_client._log_usage("groq", "PROD_GROQ_20B_KEY_2", None, None, None, None, "Reviewer")
 
-    key = f"usage:cloudflare:CLOUDFLARE_ACCOUNT_ID_2:{TODAY}"
+    key = f"usage:groq:PROD_GROQ_20B_KEY_2:{TODAY}"
     assert fake_bus.store[key] == {"requests": 1, "tokens": 0}
 
 

@@ -2,7 +2,7 @@
 
 vcrpy cassettes for `test_tool_calling.py` and `test_capability_coverage.py`.
 Both hit a live Groq LLM; recording a cassette here lets them replay
-deterministically afterward without a real `GROQ_API_KEY` or a live network
+deterministically afterward without a real groq-120b key (`PROD_GROQ_120B_KEY_1`) or a live network
 call, which is what makes them cheap enough to run routinely instead of only
 by hand.
 
@@ -10,7 +10,7 @@ by hand.
 
 Each test is wrapped in `my_vcr.use_cassette(...)` with `record_mode="once"`:
 
-- **Cassette file doesn't exist yet** → a real `GROQ_API_KEY` is required.
+- **Cassette file doesn't exist yet** → a real groq-120b key (`PROD_GROQ_120B_KEY_1`) is required.
   The test hits the live API, and vcrpy records every request/response pair
   into a new `.yaml` file here on success.
 - **Cassette file exists** → no API key needed. The test replays the
@@ -24,10 +24,10 @@ written to disk, so cassette files are safe to commit.
 ```bash
 # first recording, or to intentionally refresh stale responses:
 rm -f tests/manual/cassettes/test_tool_calling_classification_coverage.yaml
-GROQ_API_KEY=your_key_here pytest tests/manual/test_tool_calling.py -v -s
+PROD_GROQ_120B_KEY_1=your_key_here pytest tests/manual/test_tool_calling.py -v -s
 
 rm -f tests/manual/cassettes/test_capability_coverage_classification.yaml
-GROQ_API_KEY=your_key_here pytest tests/manual/test_capability_coverage.py -v -s
+PROD_GROQ_120B_KEY_1=your_key_here pytest tests/manual/test_capability_coverage.py -v -s
 ```
 
 ## Why `allow_playback_repeats=True`
