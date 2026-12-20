@@ -32,7 +32,7 @@ Format: `PV-xx | date | commit | tests passed/failed`. Fill the commit and test 
 | PV-12 | Committees, reviewers and the role-coverage test | 2026-12-20 | _(this commit)_ | _(your run; 9,006 expected)_ |
 | PV-13 | Code agent endpoints, leases and effort | 2026-12-20 | _(this commit)_ | _(your run; 9,076 expected)_ |
 | PV-14 | Gut the retry engine; wire in the balancer and the effort | 2026-12-20 | _(this commit)_ | _(your run; nothing was run by the author)_ |
-| PV-15 | Retire the pool machinery | | | |
+| PV-15 | Retire the pool machinery (13a gate, 13b quota_sentinel, 13c dead helpers, 13d rate_ledger) | 2026-12-20 | _(this commit)_ | _(your run; the author's sandbox run: 9,047 passed, 0 failed, 107 skipped, 9 xfailed)_ |
 | PV-16 | API routes, Token Usage tab, frontend | | | |
 | PV-17 | Residue gate and test cleanup | | | |
 | PV-18 | Env, CI, MCP, docs; flip defaults; remove keys except rollback ones | | | |
@@ -393,6 +393,15 @@ Every deletion is listed here by file, with the date and the commit.
 | `backend/eo/hw_reference.py` | The `log_usage("huggingface", ...)` call after the embedding, and its import | 2026-12-14 | _(this commit)_ | the only reader of that line was the function it sat in; no test patched it | same run |
 | `backend/agents/reviewer.py`, `extraction_table_builder.py`, `note_table_builder.py`, `security_scanner.py` | The four private `_eligible_pool()` / `_select_workers()` pickers (quota-ranked) and each module's `get_quota_snapshot` import; `_select_workers` stays as a thin wrapper over `eo/worker_pool.py` | 2026-12-20 | _(this commit)_ | `grep -rnE "(reviewer\|extraction_table_builder\|note_table_builder\|security_scanner)\._eligible_pool" backend --include=*.py` finds only the tests that pin their absence | _(your run; PV-12 note 8)_ |
 | `backend/codeagent/hello.py` | `_PROVIDERS` (the private tuple of three free-tier providers) and `_MAX_KEY_SUFFIX` | 2026-12-20 | _(this commit)_ | `grep -rn "_PROVIDERS\|_MAX_KEY_SUFFIX" backend/codeagent backend/tests` finds only the test that pins their absence (`test_hello_no_longer_has_a_private_provider_list`) | _(your run; PV-13 note 8)_ |
+| `backend/eo/dynamic_chain.py`, `backend/agents/generic_worker.py` | `_rank_accounts`, `_candidate_pool`, `_ensure_cross_org_redundancy`, `_rank_by_live_headroom`, `_headroom_score`, `_org_for`, `_cloudflare_token_env_for`, `_dynamic_max_chain_steps`, `MAX_CHAIN_STEPS_CEILING` (both modules) and `MAX_CHAIN_STEPS` (`dynamic_chain` only; `generic_worker.MAX_CHAIN_STEPS` stays) | 2026-12-20 | _(this commit)_ | `grep -rnE "_rank_accounts|_candidate_pool|_ensure_cross_org_redundancy|_rank_by_live_headroom|_headroom_score|_org_for|_cloudflare_token_env_for|_dynamic_max_chain_steps|MAX_CHAIN_STEPS_CEILING" backend --include=*.py` finds nothing but explanatory comments | PV-15 note 8 |
+| `backend/tests/unit/test_dynamic_chain_headroom_score.py`, `test_dynamic_chain_rank_by_headroom.py`, `test_dynamic_chain_cross_org_redundancy.py` | Tests of the helpers deleted above | 2026-12-20 | _(this commit)_ | the code they tested is gone | same run |
+| `backend/eo/concurrency_gate.py` | `_candidate_identity`, `_gating_mode_for_step`, `_outer_reservation_size`, `_admit`, `_release`, the admission loop and the `rate_ledger` import (`GatedTask` and `run_gated` stay, same signature) | 2026-12-20 | _(this commit)_ | `tests/unit/test_concurrency_gate_characterization.py` (14 tests, written first, green on the old and the new gate) | PV-15 note 8 |
+| `backend/tests/unit/test_eo_concurrency_gate.py`, `test_concurrency_gate_neurons.py` | Reservation, admission and neuron-booking behaviour of the old gate | 2026-12-20 | _(this commit)_ | every test asserted a `rate_ledger.reserve()` or `release_reservation()` call; the contract that is kept (order, errors, context, pool cap, cancel) is pinned by the characterization file | same run |
+| `backend/tests/integration/test_reliability_overhaul_gate.py` | Rewritten, not deleted: the two ledger-budget assertions (`MockLedger`, `max_concurrent_in_any_window`) are gone; the file now proves the 7-task batch and `_populate_prices` complete through the real `run_gated` | 2026-12-20 | _(this commit)_ | the ledger it measured is gone | same run |
+| `backend/eo/quota_sentinel.py` | `check_and_alert`, `get_rate_window_snapshot`, `_tavily_usage_this_month`, `TAVILY_MONTHLY_QUOTA`, `_model_for`, `_CLOUDFLARE_DEFAULT_MODEL` and the Tavily and Cloudflare branches of `get_quota_snapshot` (`get_usage_history`, `get_usage_history_scoped`, `get_ledger_event_counts` kept; `get_quota_snapshot` kept by name and shape) | 2026-12-20 | _(this commit)_ | `grep -rnE "check_and_alert|get_rate_window_snapshot|_tavily_usage_this_month" backend --include=*.py` finds nothing outside comments | PV-15 note 8 |
+| `backend/tests/unit/test_eo_quota_sentinel.py` | Rewritten: the tests of `_model_for`, the Tavily helpers, `get_rate_window_snapshot`, `check_and_alert` and the Cloudflare, unmetered, cooldown-record and Tavily snapshot branches are deleted; tests for the kept functions stay and new ones pin the slim snapshot and the Perplexity row | 2026-12-20 | _(this commit)_ | the code they tested is gone | same run |
+| `backend/utils/rate_ledger.py` (1,401 lines), `backend/tests/unit/test_rate_ledger_neurons.py` (266 lines) | The free-tier ledger and its only test file | 2026-12-20 | _(this commit)_ | the importer gate `grep -rnE '(from\|import) .*rate_ledger' backend --include=*.py \| grep -v '^backend/tests/'` prints nothing | PV-15 note 8 |
+| `backend/utils/llm_client.py` | `QUOTA_CONFIG` (the per-model free-tier table, 117 lines) and its one live read (the `daily_limit` of the `usage_update` event, which is now always `None`) | 2026-12-20 | _(this commit)_ | `grep -rn QUOTA_CONFIG backend --include=*.py` shows only comments and tests that assert its absence | PV-15 note 8 |
 
 ## Notes PV-03 (2026-12-11)
 
@@ -1284,3 +1293,59 @@ the commands are at the end.
    tests/unit/test_effort.py tests/unit/test_codeagent_adapter.py tests/unit/test_dynamic_chain_catalog.py tests/integration -q`;
    then `pytest tests/unit tests/integration tests/static -rs`. Assertions worth a look if one fails: the exact backoff lists
    (`[1.0, 2.0, 1.0, 2.0]` in `test_effort.py`), the waited seconds on a Retry-After, and the 400 depleted-balance case.
+
+## Notes PV-15 (2026-12-20): retire the pool machinery
+
+Four steps, as the guide orders them, one commit each (13c first because it was already done and proven): 13c dead helpers,
+13a the gate, 13b `quota_sentinel`, 13d `rate_ledger`.
+
+1. **13c, dead helpers.** Deleted from `eo/dynamic_chain.py`: `_headroom_score`, `_cloudflare_token_env_for`, `_dynamic_max_chain_steps`,
+   `_rank_by_live_headroom`, `_candidate_pool`, `_rank_accounts`, `_org_for`, `_ensure_cross_org_redundancy`, and the `MAX_CHAIN_STEPS` /
+   `MAX_CHAIN_STEPS_CEILING` constants; from `agents/generic_worker.py`: `_cloudflare_token_env_for`, `_dynamic_max_chain_steps`,
+   `MAX_CHAIN_STEPS_CEILING` and the unused `AGENT_CAPABILITIES` name (`MAX_CHAIN_STEPS = 3` stays: it is `_build_fallback_chain`'s default and
+   `role_provider.py` reads it). `eo/dynamic_chain.py` no longer imports `eo.registry`. `evals/promptfoo/providers/role_provider.py` also fixes
+   a PV-10 leftover: `_build_live_chain` fed the *steps* `_build_fallback_chain` now returns into `_chain_step_for`, which raises for a dict, so
+   the live path always fell into the degraded fallback; it now returns the steps. The grep proof is in note 8.
+2. **13a, `eo/concurrency_gate.py`.** Characterization tests first (`tests/unit/test_concurrency_gate_characterization.py`, 14 tests: result order
+   equals task order and the futures are plain `Future`s; `run_gated` returns before the tasks finish; one failing task, `BaseException` included,
+   does not cancel the others and its exception comes out of its own future; a future cancelled before it runs never runs its call; the caller's
+   usage scope and run mode follow the call onto the pool thread; the pool cap holds; `GatedTask` keeps `call`, `step`, `label`; `session_id` is optional).
+   They are green on the old file (committed first) and unchanged on the new one. Then the rewrite: `GatedTask` and `run_gated(tasks, session_id=None)`
+   keep their fields, signature and return type; every task goes to a `ThreadPoolExecutor` bounded by `min(len(tasks), _MAX_POOL_WORKERS)` (32, the cap
+   the old file already used); the reservation, admission loop and `rate_ledger` code are gone. `GatedTask.step` is still accepted (both callers pass it)
+   and ignored. The tests that asserted reservations (`test_eo_concurrency_gate.py`, `test_concurrency_gate_neurons.py`) are deleted; the Phase 4
+   acceptance test is reworked to prove completion instead of ledger budgets; the `_candidate_identity` test in `test_dynamic_chain_catalog.py` is gone
+   with the function.
+3. **13b, `eo/quota_sentinel.py`: slim, not deleted.** Kept as they were: `get_usage_history`, `get_usage_history_scoped`, `get_ledger_event_counts`
+   (plus `_key_id_for`). `get_quota_snapshot()` keeps its name and every field (`used`, `quota`, `pct`, `unit`, `unit_mismatch`, `unmetered`,
+   `cooldown_until`, `cooling_down`) for each `AGENT_CAPABILITIES` account and adds one `PERPLEXITY_API_KEY` entry (`unit` `requests`): `quota` and `pct`
+   are `None`, `unmetered` is `True`, `used` is today's request count from `usage:{provider}:{key_id}:{date}`, `cooling_down` is
+   `key_balancer.is_blocked(key)`. **`cooldown_until` is always `None`**: the balancer does not publish when a block ends. `get_usage_history` now also
+   walks `("perplexity", "PERPLEXITY_API_KEY")`, so search shows in the Token Usage tab. Deleted: `check_and_alert`, `get_rate_window_snapshot`,
+   `_tavily_usage_this_month`, the Tavily account special case, the Cloudflare neuron code, `_model_for`, and the imports of `rate_ledger` and
+   `QUOTA_CONFIG`. **`GET /api/quota` lost its `rate_windows` section** (nothing in the frontend reads it; PV-16 reworks the route).
+4. **13c, the Panel.** `eo/panel._is_cooling_down(key_env, quota_status=None)` reads `key_balancer.is_blocked` (the snapshot argument is accepted and
+   ignored); `_sorted_by_quota` returns its input in the given order. `eo/worker_pool.py` had no `get_quota_snapshot` import left to remove.
+5. **13d, `utils/rate_ledger.py` deleted (1,401 lines)** together with `tests/unit/test_rate_ledger_neurons.py` once the importer gate printed
+   nothing. `QUOTA_CONFIG` is deleted from `utils/llm_client.py`; its one live read was the `daily_limit` field of the `usage_update` event, which stays in
+   the payload as `None` (`TokenUsageTab.jsx` reads it and treats a missing figure as "no limit"). Stale comments that named the ledger were reworded.
+6. **Fixed on the way** (red on `main` before this patch): `test_llm_client_anthropic.py::test_the_real_getter_is_registered_for_both_walkers` (the stream walker
+   goes through `_client_for` since PV-14), `tests/static/test_wiring_logging.py` (`codeagent/wiring.py` imports `providers` since PV-13), and two PV-14
+   unused imports (`FakeBus`, `os`). `tests/unit/test_key_balancer.py` now lists `eo/panel.py` and `eo/quota_sentinel.py` as read-only importers of the
+   balancer. `tests/unit/test_registry_catalog_view.py` no longer expects `eo.dynamic_chain.AGENT_CAPABILITIES`.
+7. **Left on purpose.** `agents/generic_worker.PROVIDER_DEFAULT_MODEL` has no reader now (only `quota_sentinel` read it) but the guide does not name it and
+   comments in many agent tests mention it; PV-17's residue gate should decide. `frontend/.../TokenUsageTab.jsx` (a comment names the ledger),
+   `backend/.env.example` (a comment) and `tests/manual/test_openrouter.py` belong to PV-16, PV-18 and PV-17. `scripts/pv00_baseline.py` still lists the
+   deleted file but skips missing files.
+8. **Proof of no callers and gates**, from the repository root: the importer gate
+   `grep -rnE '(from|import) .*rate_ledger' backend --include=*.py | grep -v '^backend/tests/'` prints nothing;
+   `grep -rn QUOTA_CONFIG backend --include=*.py` shows only comments and the test that asserts the absence;
+   `grep -rnE "_rank_accounts|_candidate_pool|_ensure_cross_org_redundancy|_rank_by_live_headroom|_headroom_score|_org_for|_cloudflare_token_env_for|_dynamic_max_chain_steps|MAX_CHAIN_STEPS_CEILING|check_and_alert|get_rate_window_snapshot" backend --include=*.py`
+   shows only explanatory comments and tests that assert absence.
+9. **What the author ran** (a Linux sandbox, Python 3.12.3, `backend/requirements.txt`, no database, no provider keys), three slices that together cover
+   `tests/unit`, `tests/integration` and `tests/static`: 3,096 passed / 100 skipped (`test_eo_*`, `test_key_balancer`, `test_effort`,
+   `test_llm_client_anthropic`, `test_codeagent_adapter`, `tests/integration`); 1,525 passed (`test_agent_*`); 4,426 passed / 7 skipped / 9 xfailed
+   (everything else). 0 failed. `ruff check .` is clean. A Windows checkout can differ; run the suite once yourself.
+10. **Checks to run** (yours), from `backend/`: the greps in note 8; `ruff check .`;
+    `pytest tests/unit/test_concurrency_gate_characterization.py tests/unit/test_eo_quota_sentinel.py tests/unit/test_pv15_quota_surfaces.py tests/integration/test_reliability_overhaul_gate.py tests/static -q`;
+    then `pytest tests/unit tests/integration tests/static -rs`. **Rollback:** revert the last step's commit only (they are separate).

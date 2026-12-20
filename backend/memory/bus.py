@@ -227,8 +227,8 @@ def write_many(items: dict, ex: int = None) -> None:
     a single native command the way read_many()'s MGET is.
 
     Perf audit follow-up (#3c): this exists because several hot paths
-    (eo/conversation_memory.py's append_turn()/_route_to_thread(),
-    utils/rate_ledger.py's reserve()) were issuing 2-3 sequential,
+    (eo/conversation_memory.py's append_turn()/_route_to_thread(), and the
+    retired rate ledger's reserve()) were issuing 2-3 sequential,
     independent write() calls per request -- each one its own
     round trip to Upstash, stacking latency instead of overlapping it.
     Those call sites now collect everything they need to persist into

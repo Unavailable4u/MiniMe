@@ -28,7 +28,8 @@ below), each cell describing the model class that role is allowed to
 route to and its ceiling/decomposition posture at that product tier.
 
 WHAT THIS IS NOT (yet)
-1. Not wired into routing. eo/dynamic_chain.py's _rank_accounts() and
+1. Not wired into routing. eo/dynamic_chain.py's chain builders (the
+   quota ranking they once had, _rank_accounts(), was deleted in PV-15) and
    agents/generic_worker.py's own fallback-chain builder don't read
    this yet, deliberately — see Roadmap Part 3.5/3.6's gates.
    AGENT_PRODUCT_TIER_MAP is read by nothing at runtime right now.
@@ -185,8 +186,8 @@ def get_agent_product_tier_profile(role: str, product_tier: str = "basic") -> di
     """Look up `role`'s profile at `product_tier`.
 
     Not called from any live routing code yet -- this is the read
-    path Roadmap Part 3.2 describes eo/dynamic_chain.py's
-    _rank_accounts() eventually using, once Phase 3a's Moderate build
+    path Roadmap Part 3.2 described for eo/dynamic_chain.py's
+    ranking (_rank_accounts(), deleted in PV-15) eventually using, once Phase 3a's Moderate build
     starts populating real cells (see module docstring point 1).
     Wiring this into actual routing is deliberately out of scope for
     this patch.

@@ -17,11 +17,10 @@ import inspect
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import MagicMock
 
 import pytest
 
-from eo import concurrency_gate, executor, model_catalog, panel
+from eo import executor, model_catalog, panel
 from eo import run_settings as rs
 from eo.concurrency_gate import GatedTask, run_gated
 
@@ -387,7 +386,6 @@ def test_every_task_runner_entry_point_applies_the_run_mode():
 
 
 def test_run_gated_carries_the_run_mode_onto_its_pool_threads(monkeypatch):
-    monkeypatch.setattr(concurrency_gate.rate_ledger, "release_reservation", MagicMock())
     tasks = [GatedTask(call=(lambda: rs.current()), step=None) for _ in range(3)]
     with rs.scope("gate-sess", "expert"):
         futures = run_gated(tasks)

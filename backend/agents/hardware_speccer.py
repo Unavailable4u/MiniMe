@@ -754,13 +754,11 @@ def _populate_prices(parts: list, session_id: str = None, archetype: dict = None
 
     Reliability-overhaul fix (Phase 4, Patch C): dispatch no longer goes
     through a raw ThreadPoolExecutor sized to a fixed worker count.
-    Every task now goes through eo/concurrency_gate.py's run_gated(),
-    which reserves each worker's designated (provider, key, model)
-    candidate against utils/rate_ledger.py BEFORE starting its thread,
-    and re-admits queued tasks the instant a slot frees up -- so actual
-    in-flight concurrency tracks live ledger headroom instead of
-    starting all `len(key_envs)` threads at once and letting each one
-    individually discover there wasn't room.
+    Every task now goes through eo/concurrency_gate.py's run_gated(), a
+    plain bounded thread pool (PV-15). Capacity is the key balancer's job:
+    each task's own LLM call leases a key and waits a bounded time for a
+    free one (utils/key_balancer.py), so starting all the threads at once
+    is safe.
 
     Patch K.2 (pricing-audit): a `category == "3D_PRINT"` part (housing,
     lid, bracket, sensor holder -- anything printed, not purchased) is

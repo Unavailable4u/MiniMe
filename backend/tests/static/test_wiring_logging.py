@@ -53,4 +53,4 @@ def test_wiring_imports_nothing_from_the_other_patches_of_this_wave():
     tree = ast.parse(WIRING.read_text(encoding="utf-8"))
     imported = {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module == "codeagent"
                 for a in n.names}
-    assert imported <= {"broker", "buffer", "context", "hello", "loop", "metering", "run_handlers", "emitter"}
+    assert imported <= {"broker", "buffer", "context", "hello", "loop", "metering", "run_handlers", "emitter", "providers"}
