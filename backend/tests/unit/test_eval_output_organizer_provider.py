@@ -6,7 +6,7 @@ pinning. In CI that eval hung on every case until promptfoo's 120s
 per-test timeout because organize_final_answer() was building a
 quota-ranked chain over the whole production account pool (see the
 provider's own PINNED_STEP comment). The provider now forces one
-deterministic Groq step -- same approach role_provider.py's
+deterministic Groq step (built from the model catalog, PV-18) -- same approach role_provider.py's
 provider_override uses for the Role Library evals -- unless a case/
 config opts back in with `live_chain: true`.
 
@@ -72,11 +72,17 @@ def test_default_run_uses_the_single_pinned_groq_step(provider, captured, monkey
     assert result["metadata"]["role_count"] == 2
 
 
-def test_pinned_step_matches_the_ci_scoped_generation_key(provider):
-    # GROQ_API_KEY is the CI-scoped *generation* secret; GROQ_API_KEY_GRADING
-    # is reserved for llm-rubric grading, so generation must not use it.
-    assert provider.PINNED_STEP["provider"] == "groq"
-    assert provider.PINNED_STEP["key_env"] == "GROQ_API_KEY"
+def test_pinned_step_is_the_catalogs_groq_step(provider):
+    # PV-18: generation runs on Groq (DEV_GROQ_API_KEY in CI) and llm-rubric grading
+    # on Gemini, so a case's output is not graded by its own model family. The step is
+    # built from the catalog, with no model id or key variable name written in the provider.
+    from eo import model_catalog
+
+    step = provider.PINNED_STEP
+    assert step["provider"] == "groq" and step["model"] == "openai/gpt-oss-120b"
+    assert step["pool"] == "groq-120b"
+    assert step["key_env"] == model_catalog.primary_key("groq-120b")
+    assert step == model_catalog.slot_chain("work")[0]
 
 
 def test_pin_is_restored_after_the_call(provider, captured):

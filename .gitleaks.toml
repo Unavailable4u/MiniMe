@@ -2,16 +2,33 @@
 #
 # Extends gitleaks' own built-in rule set (covers the common provider key
 # formats already: OpenAI, Groq, Cerebras, HuggingFace, generic high-
-# entropy strings, etc.) rather than replacing it — MiniMe's own env slots
-# (CLOUDFLARE_API_KEY_4..8, CF_SCANNER_RESERVE_N_API_TOKEN, and friends,
-# see backend/agents/security_scanner.py) are plain high-entropy tokens
-# gitleaks' generic-api-key rule already catches; no custom regex needed
-# for them specifically.
+# entropy strings, etc.) rather than replacing it. The retired env slots
+# (CLOUDFLARE_API_KEY_4..8, CF_SCANNER_RESERVE_N_API_TOKEN, and friends;
+# the provider consolidation removed them) were plain high-entropy tokens
+# gitleaks' generic-api-key rule already caught, so they still count if an
+# old key leaks. PV-18 adds a rule for Perplexity keys (pplx-...) and one
+# for Anthropic keys (sk-ant-...), see the [[rules]] blocks below.
 
 title = "gitleaks config"
 
 [extend]
 useDefault = true
+
+# PV-18: the Perplexity Search key (PERPLEXITY_API_KEY). Not in gitleaks' default rules.
+[[rules]]
+id = "perplexity-api-key"
+description = "Perplexity API key"
+regex = '''\bpplx-[A-Za-z0-9]{20,}\b'''
+keywords = ["pplx-"]
+
+# PV-18: Anthropic keys (PROD_ANTHROPIC_KEY_n, DEV_ANTHROPIC_API_KEY). Newer gitleaks
+# versions ship their own anthropic rule; this one keeps the repo independent of the
+# installed version.
+[[rules]]
+id = "anthropic-api-key-minime"
+description = "Anthropic API key"
+regex = '''\bsk-ant-[A-Za-z0-9_-]{20,}\b'''
+keywords = ["sk-ant-"]
 
 [allowlist]
 description = "Global allowlist"

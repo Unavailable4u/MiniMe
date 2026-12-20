@@ -34,13 +34,14 @@ PD-7: Perplexity becomes the only search provider). The signature and the
 return shape do not change; only which provider answers does, chosen by the
 SEARCH_BACKEND environment variable:
 
-    legacy      Tavily first, Exa if Tavily returns nothing (the code above,
-                untouched). This is the default until PV-18 flips it, so
-                merging PV-05 changes nothing in production by itself.
-    perplexity  Perplexity's Search API (POST https://api.perplexity.ai/search),
-                key PERPLEXITY_API_KEY, read through eo/model_catalog.py. It is
-                the ONLY provider in this mode: no fall-through to Tavily or
-                Exa, and a missing key gives an empty list and one warning.
+    perplexity  The DEFAULT since PV-18. Perplexity's Search API (POST
+                https://api.perplexity.ai/search), key PERPLEXITY_API_KEY, read
+                through eo/model_catalog.py. It is the ONLY provider in this
+                mode: no fall-through to Tavily or Exa, and a missing key gives
+                an empty list and one warning.
+    legacy      The rollback (SEARCH_BACKEND=legacy): Tavily first, Exa if Tavily
+                returns nothing (the code above, untouched). Needs the retired
+                TAVILY_API_KEY* / EXA_API_KEY names; both go in PV-20.
 
 An unset or empty SEARCH_BACKEND means the default; an unknown value is
 reported once and also means the default. The Tavily/Exa code and its keys
@@ -70,7 +71,7 @@ SEARCH_BACKEND_ENV = "SEARCH_BACKEND"
 BACKEND_LEGACY = "legacy"
 BACKEND_PERPLEXITY = "perplexity"
 _BACKENDS = (BACKEND_LEGACY, BACKEND_PERPLEXITY)
-DEFAULT_SEARCH_BACKEND = BACKEND_LEGACY  # PV-18 changes this one line to BACKEND_PERPLEXITY
+DEFAULT_SEARCH_BACKEND = BACKEND_PERPLEXITY  # PV-18 flipped this (it was BACKEND_LEGACY); SEARCH_BACKEND=legacy is the rollback until PV-20
 
 
 # Audit fix 2026-09-25: Tavily rejects queries beyond a few hundred

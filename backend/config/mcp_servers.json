@@ -20,7 +20,12 @@
     "property of the server config (how much do we trust THIS server's",
     "tools), so it's recorded here now rather than invented later at call",
     "time. 'mutating' is the safe default for any tool not explicitly",
-    "listed as read_only -- see eo/mcp_registry.py's classify_tool()."
+    "listed as read_only -- see eo/mcp_registry.py's classify_tool().",
+    "",
+    "PV-18: the 'web_search' (Brave) entry is DISABLED, not deleted. Perplexity",
+    "is the only search provider (utils/web_search.py) and BRAVE_API_KEY is no",
+    "longer in .env.example. Set enabled to true and BRAVE_API_KEY to bring it",
+    "back; PV-20 decides whether the entry goes."
   ],
   "servers": [
     {
@@ -57,7 +62,7 @@
     },
     {
       "name": "web_search",
-      "enabled": true,
+      "enabled": false,
       "transport": "stdio",
       "command": ["npx", "-y", "@modelcontextprotocol/server-brave-search"],
       "env": {

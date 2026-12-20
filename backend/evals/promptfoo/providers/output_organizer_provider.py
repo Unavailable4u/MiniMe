@@ -60,21 +60,35 @@ logging.basicConfig(level=logging.INFO, format="[output_organizer_provider] %(le
 # WHY A PINNED CHAIN (CI fix): organize_final_answer() asks
 # eo.dynamic_chain.build_fallback_chain("output_organizer") for a quota-
 # ranked chain over the whole production account pool (no account is
-# tagged for this role, so it degrades to the full pool). In CI only two
-# CI-scoped Groq keys exist and the pool-wide quota snapshot/ledger
-# lookups go to a fresh CI Upstash -- every one of the 5 cases then hung
-# until promptfoo's 120s per-test timeout ("Evaluation timed out after
-# 120000ms", then "Worker pool shutting down"). The Role Library evals
-# (role_provider.py) avoid exactly this by forcing a single deterministic
-# step via PROVIDER_OVERRIDE_DEFAULTS["groq"]; this does the same here,
-# with the identical model/key_env pair (GROQ_API_KEY is the CI-scoped
-# *generation* key; GROQ_API_KEY_GRADING is reserved for llm-rubric
-# grading -- see output_organizer.promptfooconfig.yaml).
+# tagged for this role, so it degrades to the full pool). In CI only a
+# free-tier dev key per provider exists and the pool-wide quota
+# snapshot/ledger lookups go to a fresh CI Upstash -- every one of the 5
+# cases then hung until promptfoo's 120s per-test timeout ("Evaluation
+# timed out after 120000ms", then "Worker pool shutting down"). The Role
+# Library evals (role_provider.py) avoid exactly this by forcing a single
+# deterministic step; this does the same here, with the same step: the
+# catalog's first Groq model (PV-18: built from eo/model_catalog.py, no
+# model id or key variable name is written down here). CI generates on
+# Groq (DEV_GROQ_API_KEY) and grades on Gemini (DEV_GEMINI_API_KEY, see
+# output_organizer.promptfooconfig.yaml), so a case's own output is never
+# graded by the model family that wrote it.
 #
 # Eval-only: production's chain selection in agents/output_organizer.py
 # is untouched. To exercise the real quota-ranked chain locally, set
 # `live_chain: true` in this provider's config (or as a test var).
-PINNED_STEP = {"provider": "groq", "model": "openai/gpt-oss-120b", "key_env": "GROQ_API_KEY"}
+def _groq_step() -> dict:
+    """The catalog's first Groq step ({"provider", "model", "pool", "key_env",
+    "effort_class"}); `key_env` is a hint, the balancer picks the key at call
+    time (with MINIME_USE_DEV_KEYS=1 it holds only DEV_GROQ_API_KEY)."""
+    from eo import model_catalog
+
+    for step in model_catalog.slot_chain("work"):
+        if step["provider"] == "groq":
+            return step
+    raise RuntimeError("the model catalog has no Groq model")
+
+
+PINNED_STEP = _groq_step()
 
 
 @contextlib.contextmanager

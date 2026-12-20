@@ -153,6 +153,11 @@ def huggingface_token(rng):
     return _fake(f"hub login {token}", token, "huggingface_token")
 
 
+def perplexity_key(rng):
+    token = _cat("pp", "lx-", _mixed(rng, 48))
+    return _fake(f"search key {token}", token, "perplexity_key")
+
+
 def jwt(rng):
     token = ".".join([_b64url({"alg": "HS256", "typ": "JWT"}), _b64url({"sub": _rnd(rng, 8), "n": rng.randint(1, 99)}),
                       _rnd(rng, 43, B64URL)])
@@ -233,7 +238,7 @@ BUILDERS: dict[str, Callable[[random.Random], Fake]] = {
     f.__name__: f for f in (
         aws_access_key, aws_secret_key, google_api_key, gcp_oauth_token, github_token, github_fine_grained,
         gitlab_token, openai_style_key, anthropic_style_key, stripe_key, slack_token, slack_webhook, npm_token,
-        pypi_token, sendgrid_key, huggingface_token, jwt, private_key_block, bearer_header, basic_header, password_env,
+        pypi_token, sendgrid_key, huggingface_token, perplexity_key, jwt, private_key_block, bearer_header, basic_header, password_env,
         password_yaml, password_json, password_code, secret_assignment_env, secret_assignment_ini,
         secret_assignment_cli, url_credentials, azure_account_key, high_entropy_near_keyword)
 }

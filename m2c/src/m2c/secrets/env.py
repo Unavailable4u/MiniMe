@@ -104,6 +104,11 @@ _DENY_PREFIXES = (
     "NOMAD_", "TF_", "TERRAFORM_", "HEROKU_", "NETLIFY_", "VERCEL_", "FIREBASE_", "SUPABASE_", "MYSQL_", "POSTGRES_",
     "PGHOST", "PGUSER", "PGDATABASE", "REDIS_", "MONGO", "DB_", "DATABASE_", "AMQP_", "RABBITMQ_", "KAFKA_",
     "ELASTIC_", "SMTP_", "MAILGUN_", "SENDGRID_", "TWILIO_", "GPG_", "GNUPG", "SSH_",
+    # PV-18 (MiniMe provider consolidation): the LLM and search providers' own variables, by name, so a key
+    # that does not carry KEY/TOKEN/SECRET in its name is still stripped.  The old provider prefixes stay: the
+    # retired free-tier names can still sit in an old .env.
+    "PERPLEXITY_", "GROQ_", "GEMINI_", "MISTRAL_", "OPENROUTER_", "CLOUDFLARE_", "CF_", "TAVILY_", "EXA_", "BRAVE_",
+    "DIGIKEY_", "MOUSER_", "PROD_", "DEV_", "MINIME_USE_DEV_KEYS",
 )
 _DENY_SUBSTRINGS = ("AUTH", "COOKIE", "PRIVATE", "PASSPHRASE", "PASSFILE", "SIGNING", "DSN", "WEBHOOK",
                     "CONNECTION_STRING", "CONN_STR")

@@ -44,7 +44,7 @@ What is detected (kinds)
 Cloud keys: ``aws_access_key``, ``google_api_key``, ``gcp_oauth_token``, ``gcp_client_secret``, ``azure_key``,
 ``azure_sas_signature``.  Tokens with well-known prefixes: ``github_token``, ``gitlab_token``, ``slack_token``,
 ``slack_webhook``, ``stripe_key``, ``api_key`` (``sk-...``: OpenAI/Anthropic style), ``npm_token``, ``pypi_token``,
-``sendgrid_key``, ``huggingface_token``, ``digitalocean_token``, ``docker_token``, ``shopify_token``,
+``sendgrid_key``, ``huggingface_token``, ``perplexity_key``, ``digitalocean_token``, ``docker_token``, ``shopify_token``,
 ``databricks_token``, ``telegram_bot_token``, ``age_secret_key``.  ``jwt``.  ``private_key`` (the whole block).
 ``bearer_token`` and ``authorization_header`` (the value, not the word ``Bearer``).  ``password_assignment`` and
 ``secret_assignment`` (``name=value``, ``name: value``, JSON, ``.env``, ``--password value``).  ``url_credentials``
@@ -123,6 +123,7 @@ KIND_TEXT = {
     "pypi_token": "a PyPI token",
     "sendgrid_key": "a SendGrid key",
     "huggingface_token": "a Hugging Face token",
+    "perplexity_key": "a Perplexity API key",
     "digitalocean_token": "a DigitalOcean token",
     "docker_token": "a Docker access token",
     "shopify_token": "a Shopify token",
@@ -307,6 +308,7 @@ _RULES: tuple[_Rule, ...] = (
     _Rule("pypi_token", _rx(_L + r"pypi-[A-Za-z0-9_-]{50,}")),
     _Rule("sendgrid_key", _rx(_L + r"SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}")),
     _Rule("huggingface_token", _rx(_L + r"hf_[A-Za-z0-9]{30,}")),
+    _Rule("perplexity_key", _rx(_L + r"pplx-[A-Za-z0-9]{20,}")),
     _Rule("digitalocean_token", _rx(_L + r"dop_v1_[a-f0-9]{64}")),
     _Rule("docker_token", _rx(_L + r"dckr_pat_[A-Za-z0-9_-]{20,}")),
     _Rule("shopify_token", _rx(_L + r"shp(?:at|ca|pa|ss)_[a-f0-9]{32}")),

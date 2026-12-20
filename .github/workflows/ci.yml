@@ -621,7 +621,7 @@ jobs:
         run: touch .env
 
       - name: Run Role Library promptfoo evals
-        run: npm run eval:ci
+        run: npm run eval:ci -- --max-concurrency 1
         env:
           # --- envPath is a local-only convenience, not usable here ---
           # promptfooconfig.yaml's commandLineOptions.envPath points at
@@ -634,47 +634,32 @@ jobs:
           # in the process env) -- so this doesn't need a placeholder
           # backend/.env file or a config edit to coexist with envPath.
 
-          # --- CI-only key pool (patch 9) ---
-          # Was: this job exported the full production account pool
-          # (GROQ_API_KEY_6-14, GROQ_RESERVE_1/2, SGA_GROQ_1-3,
-          # CEREBRAS_API_KEY_1, MISTRAL_API_KEY, GEMINI_API_KEY_1) as
-          # job-level secrets, reasoned about in the comment that used to
-          # sit here as "same pool production uses, not CI-only reserved
-          # keys". Reversed that decision now that CI_* secrets actually
-          # exist (repo Settings -> Secrets and variables -> Actions):
-          # production-key reuse in CI was never actually required by
-          # anything below, and splitting the blast radius of a leaked
-          # CI credential from production quota/billing is worth the
-          # one-time setup cost.
+          # --- CI dev keys (PV-18) ---
+          # Evals run on the DEV keys of the provider consolidation, never on
+          # production keys: MINIME_USE_DEV_KEYS=1 makes every chain read each
+          # pool's one DEV_* key (eo/model_catalog.py). The secrets below hold
+          # FREE-TIER keys; create them in repo Settings -> Secrets and
+          # variables -> Actions before this job can pass:
+          #   - CI_DEV_GROQ_API_KEY      generation (providers/role_provider.py and
+          #                              output_organizer_provider.py force the
+          #                              catalog's Groq step)
+          #   - CI_DEV_GEMINI_API_KEY    grading (the llm-rubric grader in both promptfoo
+          #                              configs is Gemini, a different model family
+          #                              from the one that generated the output)
+          #   - CI_DEV_ANTHROPIC_API_KEY optional; with it unset the Haiku steps are
+          #                              skipped (role_provider.py drops a step whose
+          #                              pool has no key)
+          # Replaces the earlier pair CI_GROQ_API_KEY_1 (grading) and
+          # CI_GROQ_API_KEY_2 (generation); those two secrets stay in GitHub
+          # until PV-20, nothing reads them now.
           #
-          # Only 2 CI-scoped Groq keys exist, nowhere near the ~20-account
-          # production pool _build_live_chain() ranks by quota when Redis
-          # IS reachable (see the UPSTASH comment below) -- with a fresh
-          # CI Upstash instance every account ties at 0% usage, so quota
-          # ranking among a pool where only 2 of ~20 key_envs actually
-          # have a CI credential is arbitrary, not deterministic. Rather
-          # than exporting these 2 keys into that pool under production
-          # key_env names (e.g. GROQ_API_KEY_6) and hoping quota ranking
-          # happens to pick one of them, tests/contradiction_detector.yaml
-          # now sets `provider_override: "groq"` on both cases -- see
-          # that file's patch 9 comment -- which makes role_provider.py
-          # skip chain-building entirely via PROVIDER_OVERRIDE_DEFAULTS
-          # (already in this file from patch 5's provider comparison),
-          # for a single deterministic step instead of a pool draw.
-          #
-          # Split by purpose rather than reusing one key for both calls
-          # promptfoo makes per case, so a grading call and a generation
-          # call in flight together don't compete for the same key's
-          # per-minute rate limit:
-          #   - CI_GROQ_API_KEY_1 grades (promptfooconfig.yaml's
-          #     defaultTest llm-rubric provider, Node-side, now reads
-          #     GROQ_API_KEY_GRADING -- see that file's patch 9 comment).
-          #   - CI_GROQ_API_KEY_2 generates (role_provider.py's
-          #     PROVIDER_OVERRIDE_DEFAULTS["groq"]["key_env"], still
-          #     "GROQ_API_KEY" -- unchanged name, just a CI-scoped value
-          #     now instead of a production one).
-          GROQ_API_KEY_GRADING: ${{ secrets.CI_GROQ_API_KEY_1 }}
-          GROQ_API_KEY: ${{ secrets.CI_GROQ_API_KEY_2 }}
+          # Free tiers are small (Groq's free plan: 30 requests and 8K tokens a
+          # minute per model), so the run below uses --max-concurrency 1 and the
+          # case prompts are kept short.
+          MINIME_USE_DEV_KEYS: "1"
+          DEV_GROQ_API_KEY: ${{ secrets.CI_DEV_GROQ_API_KEY }}
+          DEV_GEMINI_API_KEY: ${{ secrets.CI_DEV_GEMINI_API_KEY }}
+          DEV_ANTHROPIC_API_KEY: ${{ secrets.CI_DEV_ANTHROPIC_API_KEY }}
 
           # --- UPSTASH secrets: still not optional for this suite ---
           # Unchanged reasoning from before (see the file history for
@@ -715,17 +700,17 @@ jobs:
       # (output_organizer.promptfooconfig.yaml, not promptfooconfig.yaml;
       # see that file's own header comment for why the two configs are
       # kept separate) via package.json's `eval:organizer` script.
-      # Same CI-scoped keys/timeouts as the eval:ci step above and for
-      # the same reasons (see that step's env comments) -- the grading
-      # side now has somewhere to land because output_organizer.
-      # promptfooconfig.yaml's own defaultTest mirrors promptfooconfig.
-      # yaml's GROQ_API_KEY_GRADING override (patch 9 there; mirrored
-      # here in this same patch).
+      # Same dev keys/timeouts as the eval:ci step above and for the same
+      # reasons (see that step's env comments) -- the grading side lands on
+      # Gemini because output_organizer.promptfooconfig.yaml's own
+      # defaultTest mirrors promptfooconfig.yaml's grader (PV-18).
       - name: Run output_organizer promptfoo evals
-        run: npm run eval:organizer -- --no-cache --no-share
+        run: npm run eval:organizer -- --no-cache --no-share --max-concurrency 1
         env:
-          GROQ_API_KEY_GRADING: ${{ secrets.CI_GROQ_API_KEY_1 }}
-          GROQ_API_KEY: ${{ secrets.CI_GROQ_API_KEY_2 }}
+          MINIME_USE_DEV_KEYS: "1"
+          DEV_GROQ_API_KEY: ${{ secrets.CI_DEV_GROQ_API_KEY }}
+          DEV_GEMINI_API_KEY: ${{ secrets.CI_DEV_GEMINI_API_KEY }}
+          DEV_ANTHROPIC_API_KEY: ${{ secrets.CI_DEV_ANTHROPIC_API_KEY }}
           UPSTASH_REDIS_REST_URL: ${{ secrets.CI_UPSTASH_REDIS_REST_URL }}
           UPSTASH_REDIS_REST_TOKEN: ${{ secrets.CI_UPSTASH_REDIS_REST_TOKEN }}
           PROMPTFOO_EVAL_TIMEOUT_MS: "120000"

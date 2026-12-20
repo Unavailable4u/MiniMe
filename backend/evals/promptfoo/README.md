@@ -40,8 +40,11 @@ Needs the same backend env vars the app itself needs to reach the Role
 Library and the LLM providers under test — point this at your `.env` (or
 export the vars directly): `UPSTASH_REDIS_REST_URL`,
 `UPSTASH_REDIS_REST_TOKEN`, plus whichever provider keys the cases you're
-running exercise (e.g. `GROQ_API_KEY`, `CEREBRAS_API_KEY_1`,
-`MISTRAL_API_KEY`).
+running exercise. From PV-18 the evals run on the dev keys: set
+`MINIME_USE_DEV_KEYS=1`, `DEV_GROQ_API_KEY` (generation), `DEV_GEMINI_API_KEY`
+(grading) and, optionally, `DEV_ANTHROPIC_API_KEY` (free-tier keys). Run with
+`--max-concurrency 1` (free tiers are small, a prompt over 8K tokens can never
+pass on Groq's free plan) and keep case prompts short.
 
 ## Running in CI
 
@@ -107,13 +110,10 @@ role's chain uses, not whether role_provider.py can run that role at
 all -- see `providers/role_provider.py`'s module docstring / this
 package's `tests/_template.yaml`).
 
-Only Groq/Cerebras/Mistral/Gemini are wired up (all four are
-OpenAI-SDK-shaped in `utils/llm_client.py`, so they share the same
-step shape). Cloudflare and HuggingFace aren't included -- Cloudflare
-in particular needs a different step shape (`account_id_env` +
-`token_env` instead of a single `key_env`). See
-`providers/role_provider.py`'s `PROVIDER_OVERRIDE_DEFAULTS` comment for
-how to add either.
+Only the catalog's three providers are wired up: Groq, Gemini and
+Anthropic (`providers/role_provider.py`'s `PROVIDER_OVERRIDES`; each step is the
+provider's first model in `eo/model_catalog.py`). To add a provider, add it to
+the catalog first.
 
 ## Layout (filled in by later patches in this series)
 

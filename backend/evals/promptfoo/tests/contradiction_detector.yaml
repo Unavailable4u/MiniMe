@@ -24,9 +24,9 @@
 # that ranking is arbitrary -- and only 2 of the ~20 pool accounts have
 # a real CI credential behind them. provider_override sidesteps this
 # entirely: it forces role_provider.py's single-step
-# PROVIDER_OVERRIDE_DEFAULTS["groq"] chain (key_env "GROQ_API_KEY",
-# wired to CI_GROQ_API_KEY_2 in ci.yml) instead of a pool draw --
-# deterministic, and matches the one provider CI actually has a key for.
+# catalog Groq step (PV-18: eo/model_catalog.py's first Groq model; the key is
+# DEV_GROQ_API_KEY, wired to CI_DEV_GROQ_API_KEY in ci.yml) instead of a pool
+# draw -- deterministic, and matches the provider CI generates on.
 #
 # The brief's own stated failure mode (ROLE_PROMPTS_SEED, Part 3 §3.6):
 # rubber-stamping the pre-filter's candidates instead of actually

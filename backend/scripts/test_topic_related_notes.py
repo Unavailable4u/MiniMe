@@ -7,12 +7,12 @@ covered node ids -- test against a topic with real notes."
 Unlike scripts/test_topic_covered_sources.py (step 6.11.d), this CANNOT
 be a fully seeded/offline unit test: eo/note_candidates.py:
 get_topic_related_notes() calls eo/knowledge_graph.py:search_nodes(),
-which does a real embedding call (utils/embedding.py:embed_text(),
-needs HUGGINGFACE_API_KEY) and a real Upstash Vector query
+which does a real embedding call (utils/embedding.py:embed_text(), which runs the model
+locally since PV-18 and needs no key; it loads torch on first use) and a real Upstash Vector query
 (memory/bus.py:vector_index(), needs UPSTASH_VECTOR_REST_URL /
 UPSTASH_VECTOR_REST_TOKEN) -- there's no local fake for either. This is
 a manual integration check against one of your real workspaces, same
-category as scripts/test_tool_calling.py needing a live GROQ_API_KEY,
+category as scripts/test_tool_calling.py needing a live LLM key (DEV_GROQ_API_KEY),
 not a repeatable CI-style unit test.
 
 You need a workspace_id that already has:
@@ -24,13 +24,11 @@ You need a workspace_id that already has:
 for this to have anything real to find.
 
 Usage (bash):
-    export HUGGINGFACE_API_KEY=your_key_here
     export UPSTASH_VECTOR_REST_URL=your_url_here
     export UPSTASH_VECTOR_REST_TOKEN=your_token_here
     python scripts/test_topic_related_notes.py <workspace_id> <topic_id>
 
 Usage (PowerShell):
-    $env:HUGGINGFACE_API_KEY = "your_key_here"
     $env:UPSTASH_VECTOR_REST_URL = "your_url_here"
     $env:UPSTASH_VECTOR_REST_TOKEN = "your_token_here"
     python scripts/test_topic_related_notes.py <workspace_id> <topic_id>

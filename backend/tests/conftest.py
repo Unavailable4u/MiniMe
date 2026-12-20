@@ -443,8 +443,8 @@ def mock_static_scan(monkeypatch):
 #    Found via a Windows test-run audit: tests/integration/test_gatekeeper.py
 #    and test_resume_graph.py drive agents/web_researcher.py through the real
 #    executor/gatekeeper code, which calls utils.web_search.search() with no
-#    mocking anywhere in this file. On a machine with a real TAVILY_API_KEY
-#    in backend/.env (loaded transitively the same way LANGFUSE_* is above --
+#    mocking anywhere in this file. On a machine with a real search key (PERPLEXITY_API_KEY, or the
+#    retired TAVILY_API_KEY of the rollback path) in backend/.env (loaded transitively the same way LANGFUSE_* is above --
 #    see test_eo_tracing.py's fix), that made REAL calls to Tavily on every
 #    test run. Once that key was already rate-limited, Tavily's retry/
 #    fallback path (per-result-URL classification calls, provider-chain

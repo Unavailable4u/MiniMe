@@ -112,12 +112,18 @@ def test_fallback_returns_the_tuple_shape(local):
     assert who == "local" and len(vec) == DIM
 
 
-@pytest.mark.parametrize("value", [None, "", "hf", "HF", "bogus", "locall"])
-def test_everything_but_local_is_the_hf_path(monkeypatch, value):
+@pytest.mark.parametrize("value", [None, "", "local", "LOCAL", "bogus", "locall"])
+def test_everything_but_hf_is_the_local_path_since_pv18(monkeypatch, value):
     if value is None:
         monkeypatch.delenv("EMBEDDING_BACKEND", raising=False)
     else:
         monkeypatch.setenv("EMBEDDING_BACKEND", value)
+    assert emb._backend() == "local"
+
+
+@pytest.mark.parametrize("value", ["hf", "HF", " hf "])
+def test_hf_is_the_rollback_and_must_be_asked_for(monkeypatch, value):
+    monkeypatch.setenv("EMBEDDING_BACKEND", value)
     assert emb._backend() == "hf"
 
 

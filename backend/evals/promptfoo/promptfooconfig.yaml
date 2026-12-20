@@ -13,20 +13,20 @@
 description: "Role Library regression tests (D2)"
 
 # role_provider.py (a Python subprocess) and promptfoo itself (a Node
-# process) each need GROQ_API_KEY, but only get it independently --
-# there's no shared environment between them. role_provider.py reads
-# it because the backend's own Python code calls load_dotenv() against
-# backend/.env somewhere in its import chain (confirmed: real
-# generation succeeds even with nothing exported in the shell).
-# promptfoo's own Node-side providers (used below for llm-rubric
-# grading) read GROQ_API_KEY from the OS process environment only --
-# they have no visibility into that Python-side .env load, and
-# promptfoo does NOT auto-load .env files on its own (a known gap,
-# still an open feature request upstream as of this writing). Fixed
-# here rather than by asking you to `$env:GROQ_API_KEY = "..."` by hand
-# every session -- that's easy to forget and won't carry into CI later
-# (patch 6) anyway. Path is relative to THIS file's directory (backend/
-# evals/promptfoo/), two levels up to backend/.env.
+# process) each need keys, but only get them independently -- there's no
+# shared environment between them. role_provider.py reads its keys because
+# the backend's own Python code calls load_dotenv() against backend/.env
+# somewhere in its import chain. promptfoo's own Node-side providers (used
+# below for llm-rubric grading) read from the OS process environment only
+# -- they have no visibility into that Python-side .env load, and promptfoo
+# does NOT auto-load .env files on its own. Fixed here rather than by
+# asking you to export vars by hand every session. Path is relative to THIS
+# file's directory (backend/evals/promptfoo/), two levels up to backend/.env.
+#
+# PV-18: evals run on the DEV keys (free tier): MINIME_USE_DEV_KEYS=1,
+# DEV_GROQ_API_KEY, DEV_GEMINI_API_KEY and, optionally, DEV_ANTHROPIC_API_KEY.
+# In CI they come from the secrets CI_DEV_GROQ_API_KEY, CI_DEV_GEMINI_API_KEY
+# and CI_DEV_ANTHROPIC_API_KEY (.github/workflows/ci.yml).
 commandLineOptions:
   envPath: ../../.env
 
@@ -51,34 +51,32 @@ prompts:
 # future case file) need their own grading LLM call -- separate from
 # role_provider.py's call, which only produces the output being graded.
 # promptfoo defaults this grader to OpenAI, which this project doesn't
-# use (see utils/llm_client.py's provider roster: groq/cerebras/mistral/
-# gemini/huggingface, no OpenAI key anywhere in the stack) -- left
-# unset, every llm-rubric assert errors with "OPENAI_API_KEY is not
-# set" even though the actual role_provider.py output generation
-# succeeded. Pointed at the same Groq model utils/llm_client.py's own
-# PROVIDER_CHAIN_DEFAULT already uses (line ~18).
+# use -- left unset, every llm-rubric assert errors with "OPENAI_API_KEY
+# is not set" even though the output generation succeeded.
 #
-# Patch 9: apiKeyEnvar changed from GROQ_API_KEY to a dedicated
-# GROQ_API_KEY_GRADING. Previously this deliberately reused GROQ_API_KEY
-# ("needs no new key beyond what generating the output already
-# required") when both sides drew from the same production account --
-# fine when there was effectively no quota ceiling to worry about in
-# practice. Now that CI wires in two separate CI-scoped keys (ci.yml's
-# patch 9 comment) specifically so a grading call and a generation call
-# in flight together don't compete for one key's per-minute limit, this
-# needs its own var name to actually land on the second key rather than
-# silently colliding with role_provider.py's PROVIDER_OVERRIDE_DEFAULTS
-# ["groq"]["key_env"], which stays "GROQ_API_KEY" (the generation key).
+# PV-18: generation and grading run on DIFFERENT model families. Cases
+# generate on Groq (providers/role_provider.py forces the catalog's Groq step,
+# key DEV_GROQ_API_KEY) and are graded on Gemini (below, key
+# DEV_GEMINI_API_KEY), so a model never grades its own family's output. They
+# also use two different keys, so a grading call and a generation call in
+# flight together do not share one key's per-minute limit. This replaces the
+# earlier split into a generation key and a separate grading key, both Groq.
+#
+# The key is read with `apiKey: "{{ env.DEV_GEMINI_API_KEY }}"` (promptfoo
+# renders its provider config with the process environment), because the
+# Google provider's own variable names are GOOGLE_API_KEY / GEMINI_API_KEY and
+# this project names its key DEV_GEMINI_API_KEY.
+#
+# Free tiers are small (Groq's free plan: 30 requests and 8K tokens a minute
+# per model): keep every case prompt short, and run with concurrency 1 (the CI
+# job passes `--max-concurrency 1`; config/provider_limits.json holds the dev
+# limits the balancer applies).
 defaultTest:
   options:
     provider:
-      # llama-3.3-70b-versatile decommissioned by Groq; migrated to
-      # openai/gpt-oss-120b, same single-model pick as
-      # providers/role_provider.py's own PROVIDER_OVERRIDE_DEFAULTS
-      # ["groq"] (kept in sync deliberately -- see that file's comment).
-      id: groq:openai/gpt-oss-120b
+      id: google:gemini-3.1-flash-lite
       config:
-        apiKeyEnvar: GROQ_API_KEY_GRADING
+        apiKey: "{{ env.DEV_GEMINI_API_KEY }}"
 
 tests:
   - file://tests/contradiction_detector.yaml

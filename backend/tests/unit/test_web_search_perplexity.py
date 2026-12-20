@@ -127,8 +127,8 @@ def _post(monkeypatch, *script):
 # 1. Backend choice.
 # ---------------------------------------------------------------------------
 
-def test_the_default_backend_is_legacy_until_pv18():
-    assert ws.DEFAULT_SEARCH_BACKEND == "legacy"
+def test_the_default_backend_is_perplexity_since_pv18():
+    assert ws.DEFAULT_SEARCH_BACKEND == "perplexity"
 
 
 def test_unset_backend_is_the_default(monkeypatch):
@@ -161,8 +161,10 @@ def test_an_unknown_backend_falls_back_to_the_default_and_warns_once(monkeypatch
 
 
 def test_the_default_is_what_an_unset_variable_selects(monkeypatch):
-    """When PV-18 flips the constant, an unset SEARCH_BACKEND follows it."""
+    """An unset SEARCH_BACKEND follows the constant, whatever it is (PV-18 set it to perplexity)."""
     monkeypatch.delenv("SEARCH_BACKEND", raising=False)
+    monkeypatch.setattr(ws, "DEFAULT_SEARCH_BACKEND", "legacy")
+    assert ws._search_backend() == "legacy"
     monkeypatch.setattr(ws, "DEFAULT_SEARCH_BACKEND", "perplexity")
     assert ws._search_backend() == "perplexity"
 
@@ -219,11 +221,11 @@ def test_legacy_mode_still_falls_through_to_exa(monkeypatch, spies):
     assert spies["calls"]["perplexity"] == []
 
 
-def test_the_unset_default_is_legacy(monkeypatch, spies):
+def test_the_unset_default_is_perplexity_since_pv18(monkeypatch, spies):
     monkeypatch.delenv("SEARCH_BACKEND", raising=False)
     real_search("q")
-    assert spies["calls"]["perplexity"] == []
-    assert len(spies["calls"]["tavily"]) == 1
+    assert len(spies["calls"]["perplexity"]) == 1
+    assert spies["calls"]["tavily"] == []
 
 
 @pytest.mark.parametrize("mode", ["perplexity", "legacy"])

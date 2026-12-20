@@ -13,13 +13,15 @@ This module has exactly the dependencies embed_text() actually needs
 routing_memory.py can import the real thing instead of one of them
 carrying a duplicate.
 
-PV-04 -- EMBEDDING_BACKEND ("hf" or "local"). "hf" (the DEFAULT, and the
-rollback) is the HuggingFace HTTP call below, unchanged. "local" runs the
-SAME model (all-MiniLM-L6-v2, 384 dimensions) in this process with torch +
-transformers, so no HuggingFace key is needed. torch and transformers are
-imported lazily inside _load_local(): importing this module stays as cheap as
-it was. The default only moves to "local" after backend/scripts/
-embedding_parity.py passes in staging (see PATCHES.md, PV-04).
+PV-04 -- EMBEDDING_BACKEND ("local" or "hf"). "local" (the DEFAULT since
+PV-18) runs the SAME model (all-MiniLM-L6-v2, 384 dimensions) in this process
+with torch + transformers, so no HuggingFace key is needed. "hf" (the
+rollback, EMBEDDING_BACKEND=hf) is the HuggingFace HTTP call below, unchanged
+and needing the retired HUGGINGFACE_API_KEY* names; it goes in PV-20. torch and
+transformers are imported lazily inside _load_local(): importing this module
+stays as cheap as it was. The default moved to "local" in PV-18, after
+backend/scripts/embedding_parity.py was to pass in staging (see PATCHES.md,
+PV-04 and PV-18).
 """
 import os
 import threading
@@ -69,9 +71,10 @@ HF_EMBEDDING_KEY_ENVS = [
 
 
 def _backend() -> str:
-    """"local" or "hf" (the default; anything else falls back to "hf")."""
-    value = os.getenv("EMBEDDING_BACKEND", "hf").strip().lower()
-    return value if value in ("local", "hf") else "hf"
+    """"local" (the default) or "hf" (the rollback): anything else, an unset
+    variable included, is "local" (PV-18 flipped the default from "hf")."""
+    value = os.getenv("EMBEDDING_BACKEND", "local").strip().lower()
+    return value if value in ("local", "hf") else "local"
 
 
 _local_lock = threading.Lock()

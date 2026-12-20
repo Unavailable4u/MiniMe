@@ -31,13 +31,8 @@ ALLOWED_IN_FILE = {
     "utils/embedding.py": ("HUGGINGFACE_API_KEY",),
     "check_hf_embedding.py": ("HUGGINGFACE_API_KEY",),
     "scripts/embedding_parity.py": ("HUGGINGFACE_API_KEY",),
-    # PV-17, UNTIL PV-18: the promptfoo eval providers read CI-scoped secrets under
-    # their old names (.github/workflows/ci.yml, the promptfoo configs and its README
-    # name them too); PV-18 moves the secrets and these two files together.
-    "evals/promptfoo/providers/output_organizer_provider.py": ("GROQ_API_KEY",),
-    "evals/promptfoo/providers/role_provider.py": (
-        "GROQ_API_KEY", "OPENROUTER_API_KEY", "MISTRAL_API_KEY", "GEMINI_API_KEY",
-    ),
+    # PV-18 removed the two promptfoo eval providers' entries: they build their steps
+    # from the catalog and name no retired key.
 }
 
 # Directories whose files are not production code. Everything else under backend/ is

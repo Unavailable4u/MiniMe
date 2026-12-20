@@ -293,3 +293,25 @@ def test_logging_names_no_variable_and_no_value(tmp_path, monkeypatch, caplog):
     with caplog.at_level(logging.DEBUG):
         sanitize_environment({secret_name: "v-1234", "PATH": "/b", "HOME": "/h"}, keep=granted_names(tmp_path))
     assert "v-1234" not in caplog.text and secret_name not in caplog.text
+
+
+# ---- PV-18: the provider consolidation's variable names -------------------------------------------------------------
+PV18_PROVIDER_NAMES = [
+    "PROD_GROQ_120B_KEY_1", "PROD_GROQ_20B_KEY_1", "PROD_GEMINI_KEY_1", "PROD_ANTHROPIC_KEY_1", "PERPLEXITY_API_KEY",
+    "DEV_GROQ_API_KEY", "DEV_GEMINI_API_KEY", "DEV_ANTHROPIC_API_KEY", "MINIME_USE_DEV_KEYS",
+    # the retired names can still sit in an old .env
+    "GROQ_API_KEY_6", "GEMINI_API_KEY_12", "MISTRAL_API_KEY_3", "OPENROUTER_API_KEY_1", "CLOUDFLARE_ACCOUNT_ID_1",
+    "CF_SCANNER_RESERVE_1_ACCOUNT_ID", "TAVILY_API_KEY_2", "EXA_API_KEY", "BRAVE_API_KEY", "DIGIKEY_CLIENT_ID",
+    "MOUSER_API_KEY", "HUGGINGFACE_API_KEY_4",
+]
+
+
+@pytest.mark.parametrize("name", PV18_PROVIDER_NAMES)
+def test_every_provider_variable_name_is_stripped_from_a_command_environment(name):
+    out = sanitize_environment({name: "x-1234", "PATH": "/b", "HOME": "/h"})
+    assert name not in out and out["PATH"] == "/b"
+
+
+def test_a_named_grant_still_lets_one_provider_variable_through():
+    out = sanitize_environment({"PERPLEXITY_API_KEY": "x-1234", "PATH": "/b"}, keep=["PERPLEXITY_API_KEY"])
+    assert out.get("PERPLEXITY_API_KEY") == "x-1234"

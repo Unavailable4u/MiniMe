@@ -8,7 +8,7 @@
 # .yaml's one-provider role regression. Opt-in only -- NOT wired into
 # CI (patch 6), run this by hand when you actually want to compare.
 #
-# How the comparison works: four `providers:` entries below all point
+# How the comparison works: three `providers:` entries below all point
 # at the SAME providers/role_provider.py script, each with a different
 # `provider_override` in its config. promptfoo's normal test-case x
 # provider matrix runs every case in `tests:` against every provider
@@ -40,41 +40,33 @@ providers:
     config:
       provider_override: "groq"
   - id: "file://../providers/role_provider.py"
-    label: "cerebras"
-    config:
-      provider_override: "cerebras"
-  - id: "file://../providers/role_provider.py"
-    label: "mistral"
-    config:
-      provider_override: "mistral"
-  - id: "file://../providers/role_provider.py"
     label: "gemini"
     config:
       provider_override: "gemini"
+  # Needs DEV_ANTHROPIC_API_KEY (or a PROD_ANTHROPIC_KEY_<n> with
+  # MINIME_USE_DEV_KEYS unset); without a key this entry reports an error.
+  - id: "file://../providers/role_provider.py"
+    label: "anthropic"
+    config:
+      provider_override: "anthropic"
 
 prompts:
   - "{{task_text}}"
 
 # Same grading-provider fix promptfooconfig.yaml needed -- llm-rubric
 # asserts need their own LLM call, and promptfoo defaults that to
-# OpenAI (not used anywhere in this stack). Reuses the same Groq
-# grader promptfooconfig.yaml uses, for consistency -- worth knowing
-# this is NOT a fully independent judge here: Groq is also one of the
-# four providers being compared below, so Groq-generated output is
-# being graded by a same-family model. If that ever seems to be
-# skewing results (Groq's own outputs scoring suspiciously well), swap
-# the grader to Mistral or Cerebras instead -- same `provider:` shape,
-# different `id`/`apiKeyEnvar`. Left as Groq for now purely for
-# consistency with the main config, not because it's provably neutral.
+# OpenAI (not used anywhere in this stack). Uses the Gemini grader the main
+# config uses (PV-18), for consistency. Worth knowing this is NOT a fully
+# independent judge here: Gemini is also one of the three providers being
+# compared, so Gemini-generated output is graded by a same-family model. If
+# that ever seems to skew the results, swap the grader to the Groq model
+# (`id: groq:openai/gpt-oss-120b`, `apiKeyEnvar: DEV_GROQ_API_KEY`).
 defaultTest:
   options:
     provider:
-      # llama-3.3-70b-versatile decommissioned by Groq; migrated to
-      # openai/gpt-oss-120b, for consistency with the main config's
-      # grader (see promptfooconfig.yaml's own comment).
-      id: groq:openai/gpt-oss-120b
+      id: google:gemini-3.1-flash-lite
       config:
-        apiKeyEnvar: GROQ_API_KEY
+        apiKey: "{{ env.DEV_GEMINI_API_KEY }}"
 
 tests:
   - file://../tests/contradiction_detector.yaml

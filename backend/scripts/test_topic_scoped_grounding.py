@@ -5,8 +5,9 @@ Notebooks Chat-First refinement, Phase 6 step 6.11.h.
 vs. one with none, confirm the response visibly differs."
 
 A REAL end-to-end click-through (through the API, a live LLM call, and
-a real workspace) needs GROQ_API_KEY / HUGGINGFACE_API_KEY /
-UPSTASH_VECTOR_REST_URL+TOKEN and an actual ingested workspace — same
+a real workspace) needs an LLM key (a PROD_*_KEY_<n>, or DEV_GROQ_API_KEY
+with MINIME_USE_DEV_KEYS=1) and UPSTASH_VECTOR_REST_URL+TOKEN (embeddings run in-process
+since PV-18) and an actual ingested workspace — same
 "manual integration check, not CI-repeatable" category
 scripts/test_topic_related_notes.py already documents for itself. This
 script covers the part that CAN be made deterministic and offline: it

@@ -234,41 +234,45 @@ def _build_live_chain(role_name: str) -> list:
 # once multiple `providers:` entries exist; nothing special needed on
 # that side).
 #
-# Model/key_env pairs below are copied directly from real production
-# chains already in this codebase, not guessed -- utils/llm_client.py's
-# own module docstring for groq; agents/documentation_agent.py for
-# mistral; agents/code_writer_lean.py for gemini; agents/idea_planner.py /
-# agents/output_organizer.py / agents/report_writer.py (among others) for
-# openrouter -- so a comparison run exercises models this codebase
-# actually calls in production, not a placeholder that might not even
-# be enabled on your account.
-#
-# OR-4 (reliability_overhaul_plan.md): this dict's "cerebras" entry is
-# SWAPPED to "openrouter" below, not kept alongside it. Cerebras is fully
-# retired -- no CEREBRAS_API_KEY_* left in .env.example, no live CHAIN
-# anywhere in agents/ references it -- so leaving a "cerebras" key here
-# would offer a provider_override that fails with an unset key every
-# time, not a real A/B comparison option. A comparison run that still
-# wants to test the old Cerebras behavior should check out the
-# pre-migration revision instead of resurrecting a config here.
-#
-# Cloudflare and HuggingFace are deliberately NOT included here: both
-# need a different step shape than the other four (Cloudflare needs
-# "account_id_env" + "token_env" instead of a single "key_env" -- see
-# utils/llm_client.py's own module docstring). Add either the same way
-# if you want them in the comparison, using their real step shape
-# rather than forcing them through this key_env-only dict.
-# llama-3.3-70b-versatile decommissioned by Groq; migrated to
-# openai/gpt-oss-120b. Single value per provider here (each entry is one
-# comparison step, not a chain), so gpt-oss-120b was picked as the
-# closer capability match of the two suggested replacements, same as
-# agents/generic_worker.py's PROVIDER_DEFAULT_MODEL.
-PROVIDER_OVERRIDE_DEFAULTS = {
-    "groq":       {"provider": "groq",       "model": "openai/gpt-oss-120b",   "key_env": "GROQ_API_KEY"},
-    "openrouter": {"provider": "openrouter", "model": "openrouter/free",       "key_env": "OPENROUTER_API_KEY_1"},
-    "mistral":    {"provider": "mistral",    "model": "mistral-medium-latest", "key_env": "MISTRAL_API_KEY"},
-    "gemini":     {"provider": "gemini",     "model": "gemini-3.6-flash",      "key_env": "GEMINI_API_KEY_1"},
-}
+# PV-18: the forced step is built from the model catalog (eo/model_catalog.py),
+# not from a dict of model ids and key variable names kept here. Each override
+# names a PROVIDER; the step is that provider's first catalog model, in the shape
+# every chain step has ({"provider", "model", "pool", "key_env", "effort_class"}).
+# `key_env` is only a hint: the key balancer picks the key at call time, and with
+# MINIME_USE_DEV_KEYS=1 (CI, and the dev .env) the pool's DEV_* key is the only
+# one it holds. The providers are the catalog's own: "groq" (gpt-oss-120b),
+# "gemini" (gemini-3.1-flash-lite) and "anthropic" (haiku-5-5). The retired
+# "openrouter" and "mistral" overrides are gone with those providers.
+PROVIDER_OVERRIDES = ("groq", "gemini", "anthropic")
+
+
+def _forced_step(provider_override: str) -> dict | None:
+    """The one-step chain for a `provider_override`, or None for a name that is not
+    one of PROVIDER_OVERRIDES."""
+    from eo import model_catalog
+
+    if provider_override not in PROVIDER_OVERRIDES:
+        return None
+    for step in model_catalog.slot_chain("work"):
+        if step["provider"] == provider_override:
+            return step
+    return None
+
+
+def _keyed_steps(chain: list) -> list:
+    """`chain` without the steps whose pool holds no key at all (PV-18). In CI the
+    dev keys are optional: with no DEV_ANTHROPIC_API_KEY the Haiku steps drop out
+    here and the run goes on with the other families, instead of every case that
+    reaches a Haiku step spending a call on a key that is not there."""
+    from eo import model_catalog
+
+    kept = []
+    for step in chain:
+        pool = step.get("pool")
+        if pool in model_catalog.POOLS and not model_catalog.pool_keys(pool):
+            continue
+        kept.append(step)
+    return kept
 # --------------------------------------------------------------------
 
 
@@ -320,15 +324,21 @@ def call_api(prompt: str, options: dict, context: dict) -> dict:
     # never set this, so their behavior is completely unchanged.
     provider_override = test_vars.get("provider_override") or provider_config.get("provider_override")
     if provider_override:
-        forced_step = PROVIDER_OVERRIDE_DEFAULTS.get(provider_override)
+        forced_step = _forced_step(provider_override)
         if forced_step is None:
             return {"error": f"role_provider: unknown provider_override "
                               f"'{provider_override}' -- must be one of "
-                              f"{sorted(PROVIDER_OVERRIDE_DEFAULTS)} (see this file's "
-                              f"PROVIDER_OVERRIDE_DEFAULTS dict to add another)."}
+                              f"{list(PROVIDER_OVERRIDES)} (see this file's "
+                              f"PROVIDER_OVERRIDES)."}
         chain = [forced_step]
+        from eo import model_catalog
+        if not model_catalog.pool_keys(forced_step["pool"]):
+            return {"error": f"role_provider: provider_override '{provider_override}' has no key "
+                              f"configured (dev keys: {model_catalog.POOLS[forced_step['pool']]['dev_key_env']}; "
+                              f"production: {model_catalog.POOLS[forced_step['pool']]['key_prefix']}<n>). "
+                              f"Skip this case when that key is not set."}
     else:
-        chain = _build_live_chain(role_name)
+        chain = _keyed_steps(_build_live_chain(role_name))
 
     if not chain:
         return {"error": f"role_provider: no usable account found in AGENT_CAPABILITIES "
@@ -384,9 +394,10 @@ def call_api(prompt: str, options: dict, context: dict) -> dict:
 #
 # Patch 6 (CI wiring, .github/workflows/ci.yml) resolved the two items
 # that used to be listed here as "left for patch 6":
-#   4. Cost/quota interaction -- CI reuses the same production account
-#      pool (GROQ_API_KEY_6-14, GROQ_RESERVE_1/2, SGA_GROQ_1-3, etc.),
-#      wired in as job-level secrets rather than separate CI-only keys.
+#   4. Cost/quota interaction -- patch 6 first reused the production
+#      account pool as job-level secrets; patch 9 moved CI to its own keys,
+#      and PV-18 moved them to the dev keys (MINIME_USE_DEV_KEYS=1,
+#      DEV_GROQ_API_KEY, DEV_GEMINI_API_KEY, optional DEV_ANTHROPIC_API_KEY).
 #   5. Per-test timeout -- PROMPTFOO_EVAL_TIMEOUT_MS (120s) /
 #      PROMPTFOO_MAX_EVAL_TIME_MS (600s), verified against promptfoo
 #      0.122.0's own installed source rather than assumed. Set as job
