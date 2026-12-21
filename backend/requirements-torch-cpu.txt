@@ -14,4 +14,4 @@
 # Keep the version in step with what laya/transformers support (torch 2.15.0
 # was the version PATCHES.md's dry-run resolved).
 --index-url https://download.pytorch.org/whl/cpu
-torch==2.15.0
+torch==2.16.0+cpu
